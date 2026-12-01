@@ -46,6 +46,8 @@ export interface VsrPipelineOptions {
   bypassZeroGain?: boolean;
   /** Use false to compare resampling against the fraction table. */
   cubicProducts?: boolean;
+  /** Optional fast native-FP16 mode (approx. 10-20% faster, visually identical; off by default). */
+  fastFp16?: boolean;
 }
 
 /** Base URL of the bundled weights: the extension origin when running inside Chrome. */
@@ -100,7 +102,7 @@ export class VsrPipeline implements SRComputePipeline {
 
   constructor(private readonly options: VsrPipelineOptions) {
     this.model = options.model;
-    this.id = `rtx-vsr-${options.model}`;
+    this.id = `rtx-vsr-${options.model}${options.fastFp16 ? '-fp16' : ''}`;
     this.source = options.source ?? 'texture';
     this.output = options.output ?? 'canvas';
     const w = options.weights;
@@ -160,13 +162,23 @@ export class VsrPipeline implements SRComputePipeline {
     if (!direct) device.queue.writeBuffer(this.buffer('cubic'), 0, products ?? cubicWeightTable());
     this.plan = plan;
     const steps = buildVsrProgram(
-      this.model, plan, (l, k, o) => this.offset(l, k, o), this.source, this.output, this.options.storageFormat, this.options.compactConvolutions, !!products, this.options.optimizedKernels,
+      this.model,
+      plan,
+      (l, k, o) => this.offset(l, k, o),
+      this.source,
+      this.output,
+      this.options.storageFormat,
+      this.options.compactConvolutions,
+      !!products,
+      this.options.optimizedKernels,
+      this.options.fastFp16,
     );
     const headSlot = steps.length - (plan.direct ? 1 : 2);
     const head = steps[headSlot];
     const baselineSpec: HeadSpec | null = this.options.bypassZeroGain !== false && head.spec.kind === 'head'
-      ? { ...head.spec, k0: 0, featStride: 0, baselineOnly: true }
+      ? { ...head.spec, k0: 0, featStride: 0, htx: 8, hty: 8, baselineOnly: true }
       : null;
+    const baselineGroups: [number, number] = [Math.ceil(inWidth / 16), Math.ceil(inHeight / 16)];
     device.pushErrorScope('validation');
     let initialized = false;
     let scopeError: GPUError | null;
@@ -175,7 +187,7 @@ export class VsrPipeline implements SRComputePipeline {
         Promise.all(steps.map((s) => getComputePipeline(device, s.spec))),
         baselineSpec && getComputePipeline(device, baselineSpec),
       ]);
-      this.baselineHead = baseline && baselineSpec ? { ...head, spec: baselineSpec, slot: headSlot, pipeline: baseline } : null;
+      this.baselineHead = baseline && baselineSpec ? { ...head, spec: baselineSpec, groups: baselineGroups, slot: headSlot, pipeline: baseline } : null;
       const params = this.buffers.get('params')!;
       this.steps = steps.map((s, i) => {
         device.queue.writeBuffer(params, i * UNIFORM_SLOT_BYTES, encodeLayerParams(s.params));
@@ -346,6 +358,7 @@ export function buildVsrProgram(
   allowCompact = true,
   cubicProducts = false,
   optimizedKernels = true,
+  fastFp16 = false,
 ): VsrStep[] {
   const K = MODEL_CHANNELS[model];
   const L = plan.levels;
@@ -355,8 +368,7 @@ export function buildVsrProgram(
   const H = plan.input.height;
   const steps: VsrStep[] = [];
   const catName = (l: number) => `cat${l}` as VsrBufferName;
-  // The 1280x720 source aligns to 1280x736 and folds to 640x368.
-  const compactModel = allowCompact && L[0].width * L[0].height <= 640 * 368 ? model : undefined;
+  const compactModel = allowCompact ? model : undefined;
   const conv = (
     label: string,
     spec: Omit<ConvSpec, 'kind' | 'kb' | 'tx' | 'ty' | 'cch'>,
@@ -366,9 +378,16 @@ export function buildVsrProgram(
     op3: TensorOp,
     buffers: BufferRef[],
   ) => {
-    const t = convTiling(spec.k, spec.proj?.cin ?? 0, L[outLevel].width * L[outLevel].height, compactModel);
+    const t = convTiling(spec.k, spec.proj?.cin ?? 0, L[outLevel].width * L[outLevel].height, compactModel, fastFp16);
     const tileIn = spec.upsample ? { w: t.tx / 2, h: t.ty / 2 } : { w: t.tx, h: t.ty };
-    const full: ConvSpec = { kind: 'conv', ...spec, ...t, cch: convChunk(spec.cin, tileIn.w, tileIn.h) };
+    const full: ConvSpec = {
+      kind: 'conv',
+      ...spec,
+      upsampleCse: spec.upsample && t.kb <= 8 ? true : undefined,
+      fastFp16: fastFp16 || undefined,
+      ...t,
+      cch: convChunk(spec.cin, tileIn.w, tileIn.h),
+    };
     const params: LayerParamsData = {
       inW: L[inLevel].width,
       inH: L[inLevel].height,
@@ -467,7 +486,9 @@ export function buildVsrProgram(
     );
   }
   const headOutput: OutputKind = plan.direct ? output : 'buffer';
-  const head: HeadSpec = { kind: 'head', k0: K[0], featStride: cs[0], source, output: headOutput, storageFormat, optimized: optimizedKernels };
+  const headHtx = optimizedKernels ? (model === 'low' ? 8 : 4) : 8;
+  const headHty = optimizedKernels ? 4 : 8;
+  const head: HeadSpec = { kind: 'head', k0: K[0], featStride: cs[0], htx: headHtx, hty: headHty, source, output: headOutput, storageFormat, optimized: optimizedKernels, fastFp16: fastFp16 || undefined };
   steps.push({
     label: 'head',
     spec: head,
@@ -483,10 +504,10 @@ export function buildVsrProgram(
       srcW: W,
       srcH: H,
     },
-    // Each 8x8 feature tile covers 16x16 source pixels. Whole tiles beyond
+    // Each HTX x HTY feature tile covers (2*HTX) x (2*HTY) source pixels. Whole tiles beyond
     // the picture have no writes. The head still reads the padded feature extent.
     groups: optimizedKernels
-      ? [Math.ceil(W / 16), Math.ceil(H / 16)]
+      ? [Math.ceil(W / (2 * headHtx)), Math.ceil(H / (2 * headHty))]
       : [L[0].width / 8, L[0].height / 8],
   });
   if (!plan.direct) {

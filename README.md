@@ -27,7 +27,7 @@ source; otherwise the page's own picture is left as is.
 - GPU processing driven by decoded video frames, without CPU pixel readbacks.
 - Picture-only hiding that preserves native controls, WebVTT captions and pointer input.
 - Player resize, theater mode and container fullscreen support, with a 4K (3840x2160) output ceiling.
-- Automatic quality downgrade when processing misses frame deadlines; native playback on failure.
+- Native playback fallback on failure or unsupported layouts.
 - Popup settings, a per-site switch and an optional performance HUD.
 - A separate native Metal benchmark covering low, medium, high and ultra float models.
 
@@ -130,8 +130,9 @@ Open a video page and click the extension icon:
 - **Enable on this site** controls the current tab's hostname, including embedded players
   when the top-level site is disabled. Disabling globally or for a site removes the canvas
   and HUD and restores native playback.
-- **Quality** selects RTX VSR Low or Medium. Low is the default. The choice is
-  a ceiling for automatic downgrade. The previous Basic setting migrates to Low.
+- **Quality** selects RTX VSR Low or Medium. Low is the default. The session always runs the
+  selected tier without automatic quality downgrade or frame-budget throttling. The previous Basic
+  setting migrates to Low.
 - **Sharpness** controls the learned residual. The default of 0.25 uses half the network's
   residual. Use 0.5 for its native strength or 0 to keep only the source baseline.
 - **Performance HUD** shows the resolution, active model, GPU time, frame rate and drops.
@@ -156,17 +157,16 @@ the pipeline's actual output. A smaller player on a 4K display can still show
 ## How it works
 
 1. Discovery tracks ordinary `<video>` elements, including dynamically inserted players.
-2. A 9-point gate checks DRM, presentation mode, DOM geometry, CORS / taint, upscale need,
-   HDR, user / site settings, WebGPU availability and frame-budget health.
+2. An 8-point gate checks DRM, presentation mode, DOM geometry, CORS / taint, upscale need,
+   HDR, user / site settings and WebGPU availability.
 3. `requestVideoFrameCallback` drives `VideoFrame` creation and `importExternalTexture`.
    One compute pass records the network dispatches and optional resample into a canvas.
 4. The canvas sits immediately before and underneath the video. Once a frame is validated,
    `VideoPictureGuard` moves only the video picture out of view with `object-position`
    and clears its background. Controls and captions stay above the canvas; input reaches
    the video. Teardown restores the original presentation.
-5. A deadline-based controller steps Medium → Low → native playback when
-   sustained late frames, a watchdog timeout or a full frame ring require it. GPU mean
-   time alone does not trigger a downgrade. There is no automatic upgrade.
+5. The session stays on the user's selected quality tier and tracks GPU frame timing (mean and p95)
+   and dropped frames for telemetry and the HUD.
 
 The networks use FP16 weights and stored activations with f32 convolution accumulation
 and explicit half rounding. The internal network output is 2x the source; presentation

@@ -38,7 +38,7 @@ async function storedSettings(worker: Worker): Promise<unknown> {
   return worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings);
 }
 
-const EXPECTED = { enabled: false, qualityLevel: 2, sharpness: 0.8, hudEnabled: true, siteOverrides: { localhost: false } };
+const EXPECTED = { enabled: false, qualityLevel: 2, sharpness: 0.8, hudEnabled: true, fastFp16: true, siteOverrides: { localhost: false } };
 
 async function expectPopupShows(page: Page): Promise<void> {
   await expect(page.locator('#enabled')).not.toBeChecked();
@@ -46,6 +46,7 @@ async function expectPopupShows(page: Page): Promise<void> {
   await expect(page.locator('#sharpness')).toHaveValue('0.8');
   await expect(page.locator('#sharpness-value')).toHaveText('0.80');
   await expect(page.locator('#hud')).toBeChecked();
+  await expect(page.locator('#fast-fp16')).toBeChecked();
   await expect(page.locator('#status')).toHaveText('Off');
 }
 
@@ -72,6 +73,8 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     await expect.poll(async () => ((await storedSettings(worker)) as { sharpness: number }).sharpness).toBe(0.8);
     await popup.locator('#hud').click();
     await expect.poll(async () => ((await storedSettings(worker)) as { hudEnabled: boolean }).hudEnabled).toBe(true);
+    await popup.locator('#fast-fp16').click();
+    await expect.poll(async () => ((await storedSettings(worker)) as { fastFp16: boolean }).fastFp16).toBe(true);
     await popup.locator('#site-enabled').click();
     await expect.poll(async () => ((await storedSettings(worker)) as { siteOverrides: object }).siteOverrides).toEqual({ localhost: false });
     await expect.poll(() => worker.evaluate((id) => chrome.action.getBadgeText({ tabId: id }), tabId)).toBe('OFF');

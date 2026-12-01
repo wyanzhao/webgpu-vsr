@@ -78,8 +78,11 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
    `k = 16*color + 4*(oy % 4) + (ox % 4)`, `T = H((1 + tanh(z[fy,fx,k])) / 2)`.
    Compute tanh as the SASS does: `ep = exp2(z*log2e), em = exp2(-z*log2e)`,
    `t = (ep - em) / (ep + em)` in f32, `T = H(0.5 * (t + 1))`.
-   Each head workgroup covers 32x32 output pixels. Dispatch stops at the last
-   tile intersecting the picture. The 3x3 reads the whole padded feature extent for its halo.
+   Optimized head workgroups cover 32x16 output pixels (8x4 feature tiles, 128 threads) for
+   Low and 16x16 output pixels (4x4 feature tiles, 64 threads) for Medium, keeping workgroup
+   storage below 16 KB while every thread runs both Phase 1 (4 hidden channels) and Phase 2
+   (2 column phases across 2 feature pixels). Dispatch stops at the last tile intersecting the
+   picture. The 3x3 reads the whole padded feature extent for its halo.
 9. **Baseline B** from the ORIGINAL (unfolded, padded) source at scale 2, NOT 4:
    `fxs = (ox + 0.5)/2 - 0.5`, `ix = floor(fxs)`, taps `ix-1..ix+2` clamped to `[0, TW-1]`
    (same for y with TH). Source normalisation `N = H(H(I + 1) * 0.5)` per RGB channel.
@@ -156,10 +159,13 @@ fold(tex→cat0.U) · for ℓ=0..3 { rbA(cat_ℓ.U → mid), rbB(mid + cat_ℓ.U
 cat_{ℓ+1}.U or x4) } · rb4A(x4→mid) · rb4B(mid+x4→b4) · for L=3..0 { up(prev→cat_L.U),
 tbA(cat_L→mid), tbB(mid + cat_L → cat_L.U in place) } · head(cat_0.U + source → canvas | internal)
 · [resample(internal → canvas)].
-Through 235,520 folded pixels (the aligned 1280x720 case), Low uses 16x8 spatial
-tiles at 16 channels and 8x4 at 32 channels. Medium uses 8x4 tiles at 64 channels.
-These tiles process four output channels per thread and preserve the convolution,
-channel order and residual rounding in the network contract.
+Across all resolutions, compact convolution tiling uses 8x4 spatial tiles with four output
+channels per thread so every input-channel count fits in a single <16 KB workgroup-memory
+chunk (zero inner-loop barriers). Standard 3x3 and projection convolutions read each 2x2 tap
+directly from workgroup memory across the four output channels (`DIRECT_TILE`), and decoder
+up-convolutions unroll the nearest-2x 3x3 stencil with exact 25-dot reuse (`UPSAMPLE_CSE`).
+These kernels preserve the convolution, channel order and residual rounding in the network
+contract.
 
 In-place `tbB`/`rbB` writes are race-free because the buffer bound read_write is only read at
 the thread's own pixel (1x1 projection); all 3x3 neighbourhood reads go to a different buffer.
@@ -208,20 +214,21 @@ export interface SRComputePipeline {
 ```
 
 Settings (`src/shared/settings.ts`): `{ enabled: boolean; qualityLevel: 1 | 2;
-sharpness: number; hudEnabled: boolean; siteOverrides: Record<string, boolean> }`,
-defaults `{ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, siteOverrides: {} }`.
+sharpness: number; hudEnabled: boolean; fastFp16: boolean; siteOverrides: Record<string, boolean> }`,
+defaults `{ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, fastFp16: false, siteOverrides: {} }`.
 Quality 1 is Low and 2 is Medium. The former Basic setting (0) migrates to Low on read.
+`fastFp16` is an opt-in native-FP16 compute path (default off so the exact-numerics contract applies by default); when enabled, convolutions use `kb=8` tiling with native `f16` accumulation (`8x8` for Low, `8x4` for Medium) and the SR head uses native `f16` arithmetic, reporting `rtx-vsr-low-fp16` / `rtx-vsr-medium-fp16` in telemetry and the HUD.
 High/ultra (quality 3/4) exist only in the native benchmark: the folded browser path cannot run them in budget. A content-type
 mode (anime / live action) is not exposed: SDK 1.1 has no content-type variants.
 
 Telemetry (`SessionTelemetry`): `inputWidth, inputHeight, outputWidth, outputHeight, fps,
 gpuTimeMeanMs, gpuTimeP95Ms, droppedFrames, activeModel` (+ `timingSource: 'timestamp'|'cpu'`).
 
-## 6. Session & downgrade
+## 6. Session lifecycle
 
 Files: `src/content/session.ts` (VideoSRSession, GpuSessionFactory, pure policy helpers),
-`src/pipeline/timing.ts` (BudgetController, FrameRateEstimator), `src/shared/diagnostics.ts`,
-tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overlay,downgrade}.spec.ts`.
+`src/pipeline/timing.ts` (TimingTracker, RollingWindow),
+tests `tests/unit/{timing,session}.test.ts`, `tests/e2e/{video_overlay,playback_stability}.spec.ts`.
 
 ### 6.1 Wiring and ownership
 
@@ -238,9 +245,6 @@ tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overl
   failed device recovery in this frame (both latch
   for the frame's lifetime). It stays true while a lost device is being recovered, so a recovering
   session is not destroyed by an unrelated re-evaluation.
-- Gate point 9 = `handle.isBudgetHealthy()`. A throttling session stops, restores the video and
-  calls `requestEvaluation()`; the controller latches `frame-budget` for that video until the
-  quality, the enable switch or the source changes.
 - Gate point 7 also honours the tab's site: an explicit per-site "off" for the tab's top-level
   hostname (what the popup's switch writes) disables every frame of the tab, so a cross-origin
   player iframe stops too; an "off" for the frame's own host applies on every embedding page.
@@ -267,7 +271,7 @@ tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overl
 - Driven only by `requestVideoFrameCallback`; extra single renders on `seeked` and `loadeddata`
   while paused (paused-MSE workaround), after a pipeline swap, after reattach and after device
   re-bind. The next rVFC is requested before the frame is processed.
-- Order per frame: watchdog check -> `ring.acquire()` (null: drop, counted, fed to the controller)
+- Order per frame: `ring.acquire()` (null: drop, counted)
   -> `new VideoFrame(video)` -> size check -> `importExternalTexture` -> one compute pass into
   `getCurrentTexture()` -> `encodeResolve` -> `ring.submit` -> `frame.close()` in
   `finally`. Every early exit releases the ring slot.
@@ -447,47 +451,16 @@ tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overl
   jumps and pauses are seeks/resumes, not drops). `fps` = rVFC callbacks over the last second.
 - No CPU pixel read-backs. The only GPU -> CPU traffic is the ring's 16-byte timestamp read-back.
 
-### 6.3 Budget controller (`BudgetController`)
+### 6.3 Timing telemetry (`TimingTracker`)
 
-| Parameter | Value | Meaning |
-|---|---|---|
-| late frame | latency > 2 x 1000 / fps and GPU time > 0.70 x 1000 / fps | the frame missed two slots (`ring.submit` -> `onSubmittedWorkDone`) while its own GPU execution (timestamp query, or the CPU time without timestamps) used more than 70 % of it; fps from `FrameRateEstimator` (median of rVFC `mediaTime` deltas per presented frame, divided by `playbackRate`), 60 fps until 4 intervals are known |
-| window | 60 frames | late flags of the current tier's recent frames (decision window excludes warm-up) |
-| sustain | 60 | violation counter: +1 while more than half of the window is late, -1 otherwise |
-| cooldown | 30 frames | warm-up of a new tier ignored by the decision (still shown in telemetry) |
-| watchdog | 250 ms observed | the queue-head frame's clock starts at max(submit, previous completion) and advances only by observed main-thread time; exceeding it steps down at once |
-| heartbeat / stall gap | 50 ms / 100 ms | while frames are in flight the session observes on every frame callback and a 50 ms timer; a longer gap than 100 ms between two observations is a main-thread stall and is not charged to the GPU |
-| ring full | 15 consecutive | drops with all 3 slots in flight step down at once |
+Frame-budget enforcement (automatic Medium → Low downgrade, watchdog timeouts, ring-full throttling
+and gate point 9 `frame-budget`) has been removed: the session always runs the user's selected
+quality tier and drops excess frames only when all 3 ring slots are already in flight.
 
-- Why lateness and not the mean GPU time: under paced playback the Apple GPU lowers its clock until
-  the work fills about 75-80 % of each frame interval, so the timestamp time follows the clock
-  governor, not the workload (6.7: low at 720p60 -> 1600x900 reads 12.5-13.9 ms paced, 3.4 ms back
-  to back). A mean-GPU-time threshold would misclassify these on-time frames. A frame that
-  completes inside its slot is on time at whatever clock the GPU chose; a GPU that cannot keep up
-  at full clock misses its slots and is caught. The 70 % GPU-time condition keeps light frames that
-  were late only because a busy main thread delayed their completion callback from counting.
-  The GPU mean / p95 remain telemetry (`stats()`), with the late fraction of the window.
-- Why two slots: the governor-filled GPU time always passes the 0.70 condition under paced
-  playback, and completion jitter then puts 20-50 % of on-time frames just past one interval
-  (low 1080p60 -> 3200x1800 on the M5 Max: latency p50 16 ms, max 20 ms, 0 drops), which
-  stepped a pipeline with twice the needed capacity down to the former Quality 0 tier in two of three runs. A
-  GPU that cannot keep up backs up the 3-slot ring, so its frames wait behind queued frames and
-  exceed two slots; the ring-full and watchdog rules are unchanged.
-- Why observed time: the watchdog runs on the page's main thread. A 400 ms page busy loop
-  can delay both frame callbacks and completion notifications; that blocked interval is not
-  charged to the GPU (`downgrade.spec.ts`). A hung GPU is caught: after a stall the heartbeat keeps observing and 250 ms without progress step down;
-  the ring-full rule catches a hung GPU on a page whose main thread is blocked most of the time.
-- Medium steps down to Low. A step below Low throttles the session and restores native playback.
-- Hysteresis: a step clears both windows and the counters, restarts the warm-up, and (timeout or
-  ring-full steps) restarts the watchdog clock. Watchdog (timeout) steps occur at most once per
-  250 ms of observed time (medium -> throttle in about 500 ms through watchdog steps alone).
-  Ring-full steps are count-based: each step requires 15 consecutive drops, without a 250 ms
-  minimum interval. Samples carry the tier of the pipeline that rendered them; samples of any
-  other tier (frames in flight across a switch) are ignored.
-- Never upgrades: the tier only moves down from the user's selected ceiling. `reset(ceiling)` on a quality or source change is the only way up. There is no automatic
-  recovery to a higher tier because it would oscillate around the threshold.
-- Synthetic latency (6.6) is added to the measured GPU time and to the latency before the
-  controller sees them.
+`TimingTracker` retains a 60-sample `RollingWindow` of recent completed frames' GPU times for the
+active tier (ignoring stale-tier and non-finite/negative samples) to report `gpuTimeMeanMs`,
+`gpuTimeP95Ms` and `timingSource` in telemetry and the HUD. Quality or source changes reset the
+window.
 
 ### 6.4 Tier switches
 
@@ -495,12 +468,12 @@ A quality change cancels any pending build for a different requested tier, inclu
 an already active tier. The active pipeline stays in use, no replacement is requested for that
 same tier, and cancelled build failures are ignored.
 
-The controller changes its tier at once; the session builds the new pipeline while the old one keeps
-rendering, swaps after `initialize()` resolves, destroys the old pipeline (in-flight frames keep
-their buffers alive), and requests the current frame immediately, retaining the request until a ring slot is
-available. Telemetry `activeModel` is the pipeline actually
-running. Weight bundles are fetched and SHA-256-validated once per content-script lifetime per
-model and shared by later pipelines. Builds are revisioned; a stale build is destroyed on arrival.
+The session builds the new pipeline while the old one keeps rendering, swaps after `initialize()`
+resolves, destroys the old pipeline (in-flight frames keep their buffers alive), and requests the
+current frame immediately, retaining the request until a ring slot is available. Telemetry
+`activeModel` is the pipeline actually running. Weight bundles are fetched and SHA-256-validated
+once per content-script lifetime per model and shared by later pipelines. Builds are revisioned;
+a stale build is destroyed on arrival.
 
 ### 6.5 Device loss
 
@@ -530,18 +503,13 @@ completion callback, and the stability-window budget reset.
 Covered end to end by destroying the live session's device through the content script's isolated
 world (CDP) in `video_overlay.spec.ts`.
 
-### 6.6 Telemetry and diagnostics
+### 6.6 Telemetry
 
 - `SessionTelemetry` includes `presentedFrames` (monotonic per session) and `pipelineInits`
   (initialisations: first start, resize, tier switch, device re-bind); both are validated by
   `isSessionTelemetry`. Sessions report at most twice per second; the first presented frame after a
   hide and a pipeline swap are reported as soon as that limit allows. The controller still forwards
-  to the service worker about once per second, so the e2e suite observes fast tier
-  changes through the HUD and presented frames through a page-world rVFC sampler.
-- Developer diagnostics (not in the popup): `chrome.storage.local` key `diagnostics` =
-  `{ syntheticGpuLatencyMs: { '<pipeline id>': ms } }`, ids `rtx-vsr-medium` and `rtx-vsr-low`, values clamped to (0, 1000]; sanitised like the settings and watched live. It
-  inflates the GPU times and submit -> done latencies the controller and the telemetry see, as if
-  the GPU work took that much longer; it does not slow the GPU.
+  to the service worker about once per second.
 
 ### 6.7 Measured in the e2e environment (Playwright Chromium 156, headless, M5 Max)
 

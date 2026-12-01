@@ -11,7 +11,7 @@ afterEach(() => {
 });
 
 describe('controller srcObject identity', () => {
-  it.each(['frame-budget', 'tainted', 'hdr', 'drm', 'error'] as const)(
+  it.each(['tainted', 'hdr', 'drm', 'error'] as const)(
     'resets source state and starts a fresh session after a %s stop and MediaStream swap', (reason) => {
       vi.useFakeTimers();
       class FakeMediaStream {}
@@ -46,14 +46,12 @@ describe('controller srcObject identity', () => {
       vi.stubGlobal('chrome', { runtime: { id: 'test-extension', sendMessage: async () => undefined } });
       const contexts: VideoSessionContext[] = [];
       const destroy = vi.fn();
-      let budgetHealthy = true;
       const create = vi.fn((context: VideoSessionContext): VideoSessionHandle => {
         contexts.push(context);
-        budgetHealthy = true;
         return {
           attach: vi.fn(), reattach: vi.fn(), detach: vi.fn(), refreshGeometry: vi.fn(),
           isLayoutSupported: () => true, updateSettings: vi.fn(), sourceChanged: vi.fn(),
-          isBudgetHealthy: () => budgetHealthy, destroy,
+          destroy,
         };
       });
       const controller = new ContentController({
@@ -66,8 +64,7 @@ describe('controller srcObject identity', () => {
         expect(create).toHaveBeenCalledTimes(1);
         expect(probe).toHaveBeenCalledTimes(1);
         const context = contexts[0]!;
-        if (reason === 'frame-budget') budgetHealthy = false;
-        else if (reason === 'tainted') context.latches.latchTaint(video);
+        if (reason === 'tainted') context.latches.latchTaint(video);
         else if (reason === 'hdr') context.latches.latchHdr(video);
         else if (reason === 'drm') video.dispatch('encrypted');
         else context.reportError('old source failed');

@@ -198,8 +198,8 @@ and videos that do not need upscaling. Pure 2D translations on ancestors are all
   stages, full-network reference comparison, per-layer numerical policy and negative controls.
 - [video_overlay.spec.ts](../extension/tests/e2e/video_overlay.spec.ts): presentation,
   controls / captions, teardown and device-loss handling.
-- [downgrade.spec.ts](../extension/tests/e2e/downgrade.spec.ts): paced playback, injected
-  latency, main-thread stalls and downgrade behaviour.
+- [playback_stability.spec.ts](../extension/tests/e2e/playback_stability.spec.ts): paced playback,
+  main-thread stalls and 60 fps VideoFrame lifetime checks.
 - [Native Benchmark](NATIVE_BENCHMARK.md): independent CPU reference checks for the native
   float-model path; it does not exercise browser decode or presentation.
 

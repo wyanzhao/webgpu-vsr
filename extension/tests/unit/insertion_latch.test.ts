@@ -79,7 +79,7 @@ describe('insertion layout latch', () => {
         hasInsertionLayoutFailure: () => overlay.hasInsertionLayoutFailure,
         readSiteStyle: (read) => overlay.readSiteStyle(read),
         updateSettings: () => undefined, sourceChanged: () => undefined,
-        isBudgetHealthy: () => true, destroy: () => overlay.destroy(),
+        destroy: () => overlay.destroy(),
       };
     });
     const settings = defaultSettings();

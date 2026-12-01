@@ -6,6 +6,50 @@ resolutions. Model operation counts and allocation accounting are identified sep
 Basic and Quality 0 measurements predate the removal of the filter pipeline.
 Commit `7de0d1c` contains the historical Basic A/B tests.
 
+## Lossless kernel and tiling pass (direct-tile, upsample CSE, compact 8x4, DX-half head)
+
+Across all resolutions, compact convolution tiling uses 8x4 spatial tiles with 4 output
+channels per thread (fitting every input-channel count in one <16 KB workgroup-memory chunk
+with zero inner-loop barriers), paired with `DIRECT_TILE` (reading each 2x2 tap directly from
+workgroup memory across the 4 output channels) and `UPSAMPLE_CSE` (unrolling nearest-2x
+up-convolutions to 25 exact dot products instead of 36). The SR head shrinks feature tiles to
+8x4 (Low, 128 threads) and 4x4 (Medium, 64 threads), uses `DIRECT_TILE` in Phase 1, splits
+Phase 2 across all workgroup threads (`DX_HALF`), and uses true `vec2`/`vec3` rounding
+(`hr2`/`hr3`/`half_dot3`).
+
+Measured on Apple M5 Max with Chrome (`PW_CHANNEL=chrome`) via the paired A/B benchmarks
+(`gpu_bench.spec.ts`):
+
+| Benchmark | Source → target | Model | Paired GPU time reduction |
+|---|---|---|---:|
+| Full enhancement kernel A/B | 960x540 → 1920x1080 | Low | -5.72% |
+| Full enhancement kernel A/B | 960x540 → 1920x1080 | Medium | -3.58% |
+| Full enhancement kernel A/B | 1280x720 → 1920x1080 | Low | -5.84% |
+| Full enhancement kernel A/B | 1280x720 → 1920x1080 | Medium | -4.10% |
+| Full enhancement kernel A/B | 1920x1080 → 3840x2160 | Low | -5.84% |
+| Full enhancement kernel A/B | 1920x1080 → 3840x2160 | Medium | -3.19% |
+| Convolution tiling A/B | 640x360 → 1280x720 | Low | -31.6% |
+| Convolution tiling A/B | 960x540 → 1920x1080 | Low | -22.7% |
+| Convolution tiling A/B | 1280x720 → 1920x1080 | Low | -17.0% |
+| Convolution tiling A/B | 640x360 → 1280x720 | Medium | -22.7% |
+| Convolution tiling A/B | 960x540 → 1920x1080 | Medium | -15.2% |
+| Convolution tiling A/B | 1280x720 → 1920x1080 | Medium | -12.4% |
+
+All 15 exact-numerics parity checks in `tests/e2e/gpu_parity.spec.ts` pass, including the
+147,456-value bit-exact SR head oracle, all 44 per-layer real-weight checks, and
+byte-exactness across the trimmed head boundary. An opt-in `Fast FP16` toggle (`fastFp16`,
+off by default) switches convolutions to native `f16` accumulation at `kb=8` (`8x8` Low,
+`8x4` Medium) and native `f16` head arithmetic; paired Dawn/Metal A/B tests measure a further
+10–20% GPU time reduction (up to 1.27× at 1080p→4K) while staying within ±1 LSB on 100% of
+output bytes and ≥60 dB PSNR-Y (`tests/e2e/gpu_parity.spec.ts`).
+
+```sh
+cd extension
+npm run build:harness
+npx playwright test tests/e2e/gpu_parity.spec.ts
+PW_CHANNEL=chrome npx playwright test tests/e2e/gpu_bench.spec.ts
+```
+
 ## Full enhancement at default sharpness
 
 On the M5 Max with Chrome 159.0.8154.34, the updated shaders used three lanes for

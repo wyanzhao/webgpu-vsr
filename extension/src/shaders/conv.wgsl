@@ -45,7 +45,15 @@ const TILE_N: u32 = SW * SH * CCH4;
 
 var<workgroup> tile: array<vec4<f16>, TILE_N>;
 
-fn dot_input(x: vec4<f32>, w: vec4<f32>) -> f32 {
+#if FAST_FP16
+alias acc_t = f16;
+const ACC_ZERO: f16 = 0.0h;
+#else
+alias acc_t = f32;
+const ACC_ZERO: f32 = 0.0;
+#endif
+
+fn dot_input(x: vec4<acc_t>, w: vec4<acc_t>) -> acc_t {
 #if FOLD_INPUT
   return dot(x.xyz, w.xyz);
 #else
@@ -54,7 +62,7 @@ fn dot_input(x: vec4<f32>, w: vec4<f32>) -> f32 {
 }
 
 #if PROJ
-fn dot_projection(x: vec4<f32>, w: vec4<f32>) -> f32 {
+fn dot_projection(x: vec4<acc_t>, w: vec4<acc_t>) -> acc_t {
 #if FOLD_PROJECTION
   return dot(x.xyz, w.xyz);
 #else
@@ -92,37 +100,45 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
 #if PROJ
   // Biasless 1x1 projection of X at the thread's own pixels, rounded to half.
-  var proj: array<vec4<f32>, KB>;
+  var proj: array<vec4<acc_t>, KB>;
   {
-    var pacc: array<vec4<f32>, KB>;
+    var pacc: array<vec4<acc_t>, KB>;
     for (var kk = 0u; kk < KB; kk++) {
-      pacc[kk] = vec4<f32>(0.0);
+      pacc[kk] = vec4<acc_t>(ACC_ZERO);
     }
     for (var c = 0u; c < CINX4; c++) {
-      var xv: array<vec4<f32>, 4>;
+      var xv: array<vec4<acc_t>, 4>;
       for (var q = 0u; q < 4u; q++) {
-        xv[q] = vec4<f32>(0.0);
+        xv[q] = vec4<acc_t>(ACC_ZERO);
         if (ok[q]) {
-          xv[q] = vec4<f32>(DST[pix[q] * OUT_STRIDE4 + X_OFF4 + c]);
+          xv[q] = vec4<acc_t>(DST[pix[q] * OUT_STRIDE4 + X_OFF4 + c]);
         }
       }
       for (var kk = 0u; kk < KB; kk++) {
-        let w = vec4<f32>(WT[P.w1 + (kg * KB + kk) * CINX4 + c]);
-        pacc[kk] += vec4<f32>(dot_projection(xv[0], w), dot_projection(xv[1], w), dot_projection(xv[2], w), dot_projection(xv[3], w));
+        let w = vec4<acc_t>(WT[P.w1 + (kg * KB + kk) * CINX4 + c]);
+        pacc[kk] += vec4<acc_t>(dot_projection(xv[0], w), dot_projection(xv[1], w), dot_projection(xv[2], w), dot_projection(xv[3], w));
       }
     }
     for (var kk = 0u; kk < KB; kk++) {
+#if FAST_FP16
+      proj[kk] = pacc[kk];
+#else
       proj[kk] = hr4(pacc[kk]);
+#endif
     }
   }
 #endif
 
-  var acc: array<vec4<f32>, KB>;
+  var acc: array<vec4<acc_t>, KB>;
   for (var kk = 0u; kk < KB; kk++) {
-    acc[kk] = vec4<f32>(0.0);
+    acc[kk] = vec4<acc_t>(ACC_ZERO);
   }
   for (var c0 = 0u; c0 < CIN4; c0 += CCH4) {
-    workgroupBarrier();
+#if MULTI_CHUNK
+    if (c0 > 0u) {
+      workgroupBarrier();
+    }
+#endif
     for (var i = li; i < TILE_N; i += NT) {
       let c = i % CCH4;
       let p = i / CCH4;
@@ -136,6 +152,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     workgroupBarrier();
     for (var c = 0u; c < CCH4; c++) {
+#if DIRECT_TILE
+      // Read each 2x2 tap directly from workgroup memory and accumulate across all KB
+      // output channels: avoids holding a 16-element local patch array in registers.
+      for (var r = 0u; r < 3u; r++) {
+        let row0 = (2u * by + r) * SW + 2u * bx;
+        let row1 = row0 + SW;
+        for (var s = 0u; s < 3u; s++) {
+          let p0 = vec4<acc_t>(tile[(row0 + s) * CCH4 + c]);
+          let p1 = vec4<acc_t>(tile[(row0 + s + 1u) * CCH4 + c]);
+          let p2 = vec4<acc_t>(tile[(row1 + s) * CCH4 + c]);
+          let p3 = vec4<acc_t>(tile[(row1 + s + 1u) * CCH4 + c]);
+          let tap = (r * 3u + s) * CIN4 + c0 + c;
+          for (var kk = 0u; kk < KB; kk++) {
+            let w = vec4<acc_t>(WT[P.w3 + (kg * KB + kk) * 9u * CIN4 + tap]);
+            acc[kk] += vec4<acc_t>(dot_input(p0, w), dot_input(p1, w), dot_input(p2, w), dot_input(p3, w));
+          }
+        }
+      }
+#else
 #if UPSAMPLE
       // low-resolution 3x3 patch: source rows/cols m-1, m, m+1 of the 2x2 block (2m, 2m+1)
       var pt: array<vec4<f16>, 9>;
@@ -155,31 +190,82 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       for (var kk = 0u; kk < KB; kk++) {
         let wbase = P.w3 + (kg * KB + kk) * 9u * CIN4 + c0 + c;
         var a = acc[kk];
+#if UPSAMPLE_CSE
+        // Nearest-2x taps share identical source pixels across the 2x2 block:
+        // 25 exact dot products instead of 36, with identical accumulation order.
+        {
+          let w = vec4<acc_t>(WT[wbase + 0u * CIN4]);
+          a += vec4<acc_t>(dot_input(vec4<acc_t>(pt[0]), w), dot_input(vec4<acc_t>(pt[1]), w), dot_input(vec4<acc_t>(pt[3]), w), dot_input(vec4<acc_t>(pt[4]), w));
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 1u * CIN4]);
+          let d0 = dot_input(vec4<acc_t>(pt[1]), w);
+          let d1 = dot_input(vec4<acc_t>(pt[4]), w);
+          a += vec4<acc_t>(d0, d0, d1, d1);
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 2u * CIN4]);
+          a += vec4<acc_t>(dot_input(vec4<acc_t>(pt[1]), w), dot_input(vec4<acc_t>(pt[2]), w), dot_input(vec4<acc_t>(pt[4]), w), dot_input(vec4<acc_t>(pt[5]), w));
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 3u * CIN4]);
+          let d0 = dot_input(vec4<acc_t>(pt[3]), w);
+          let d1 = dot_input(vec4<acc_t>(pt[4]), w);
+          a += vec4<acc_t>(d0, d1, d0, d1);
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 4u * CIN4]);
+          let d = dot_input(vec4<acc_t>(pt[4]), w);
+          a += vec4<acc_t>(d, d, d, d);
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 5u * CIN4]);
+          let d0 = dot_input(vec4<acc_t>(pt[4]), w);
+          let d1 = dot_input(vec4<acc_t>(pt[5]), w);
+          a += vec4<acc_t>(d0, d1, d0, d1);
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 6u * CIN4]);
+          a += vec4<acc_t>(dot_input(vec4<acc_t>(pt[3]), w), dot_input(vec4<acc_t>(pt[4]), w), dot_input(vec4<acc_t>(pt[6]), w), dot_input(vec4<acc_t>(pt[7]), w));
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 7u * CIN4]);
+          let d0 = dot_input(vec4<acc_t>(pt[4]), w);
+          let d1 = dot_input(vec4<acc_t>(pt[7]), w);
+          a += vec4<acc_t>(d0, d0, d1, d1);
+        }
+        {
+          let w = vec4<acc_t>(WT[wbase + 8u * CIN4]);
+          a += vec4<acc_t>(dot_input(vec4<acc_t>(pt[4]), w), dot_input(vec4<acc_t>(pt[5]), w), dot_input(vec4<acc_t>(pt[7]), w), dot_input(vec4<acc_t>(pt[8]), w));
+        }
+#else
         for (var r = 0u; r < 3u; r++) {
           for (var s = 0u; s < 3u; s++) {
-            let w = vec4<f32>(WT[wbase + (r * 3u + s) * CIN4]);
+            let w = vec4<acc_t>(WT[wbase + (r * 3u + s) * CIN4]);
 #if UPSAMPLE
             // patch index of floor((2m + d + tap - 1) / 2) - (m - 1), via arithmetic shift
             let r0 = u32(((i32(r) - 1) >> 1u) + 1);
             let r1 = u32(((i32(r)) >> 1u) + 1);
             let s0 = u32(((i32(s) - 1) >> 1u) + 1);
             let s1 = u32(((i32(s)) >> 1u) + 1);
-            a += vec4<f32>(
-              dot_input(vec4<f32>(pt[r0 * 3u + s0]), w),
-              dot_input(vec4<f32>(pt[r0 * 3u + s1]), w),
-              dot_input(vec4<f32>(pt[r1 * 3u + s0]), w),
-              dot_input(vec4<f32>(pt[r1 * 3u + s1]), w));
+            a += vec4<acc_t>(
+              dot_input(vec4<acc_t>(pt[r0 * 3u + s0]), w),
+              dot_input(vec4<acc_t>(pt[r0 * 3u + s1]), w),
+              dot_input(vec4<acc_t>(pt[r1 * 3u + s0]), w),
+              dot_input(vec4<acc_t>(pt[r1 * 3u + s1]), w));
 #else
-            a += vec4<f32>(
-              dot_input(vec4<f32>(pt[r * 4u + s]), w),
-              dot_input(vec4<f32>(pt[r * 4u + s + 1u]), w),
-              dot_input(vec4<f32>(pt[(r + 1u) * 4u + s]), w),
-              dot_input(vec4<f32>(pt[(r + 1u) * 4u + s + 1u]), w));
+            a += vec4<acc_t>(
+              dot_input(vec4<acc_t>(pt[r * 4u + s]), w),
+              dot_input(vec4<acc_t>(pt[r * 4u + s + 1u]), w),
+              dot_input(vec4<acc_t>(pt[(r + 1u) * 4u + s]), w),
+              dot_input(vec4<acc_t>(pt[(r + 1u) * 4u + s + 1u]), w));
 #endif
           }
         }
+#endif
         acc[kk] = a;
       }
+#endif
     }
   }
 
@@ -190,6 +276,27 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
 
   for (var k4 = 0u; k4 < KB4; k4++) {
     let kc4 = kg * KB4 + k4;  // output channel group (vec4 index within the K channels)
+#if FAST_FP16
+    let bias = WT[P.b3 + kc4];
+    var o: array<vec4<f16>, 4>;
+    for (var q = 0u; q < 4u; q++) {
+      let v = vec4<f16>(acc[4u * k4][q], acc[4u * k4 + 1u][q], acc[4u * k4 + 2u][q], acc[4u * k4 + 3u][q]) + bias;
+      var h = select(exp(v) - vec4<f16>(1.0h), v, v >= vec4<f16>(0.0h));
+#if PROJ
+      h = h + vec4<f16>(proj[4u * k4][q], proj[4u * k4 + 1u][q], proj[4u * k4 + 2u][q], proj[4u * k4 + 3u][q]);
+#endif
+      o[q] = h;
+      if (ok[q]) {
+        DST[pix[q] * OUT_STRIDE4 + OUT_OFF4 + kc4] = h;
+      }
+    }
+#if POOL
+    if (ok[0]) {
+      let pw = P.out_w / 2u;
+      POOLED[((oy / 2u) * pw + ox / 2u) * POOL_STRIDE4 + POOL_OFF4 + kc4] = (o[0] + o[1] + o[2] + o[3]) * 0.25h;
+    }
+#endif
+#else
     let bias = vec4<f32>(WT[P.b3 + kc4]);
     var o: array<vec4<f32>, 4>;
     for (var q = 0u; q < 4u; q++) {
@@ -208,6 +315,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       let pw = P.out_w / 2u;
       POOLED[((oy / 2u) * pw + ox / 2u) * POOL_STRIDE4 + POOL_OFF4 + kc4] = vec4<f16>(pool4(o[0], o[1], o[2], o[3]));
     }
+#endif
 #endif
   }
 }

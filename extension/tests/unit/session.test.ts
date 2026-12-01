@@ -184,7 +184,6 @@ describe('VideoSRSession without a GPU', () => {
     expect(factory.isGpuAvailable()).toBe(false);
     expect(calls.evaluations).toBe(1);
     expect(calls.errors).toEqual([]);
-    expect(session.isBudgetHealthy()).toBe(true);
     expect(state.refs).toBe(0);
     session.destroy();
     expect(video.count()).toBe(0);
@@ -286,7 +285,6 @@ describe('session eligibility reporting', () => {
             isLayoutSupported: () => true,
             updateSettings: () => undefined,
             sourceChanged: () => undefined,
-            isBudgetHealthy: () => true,
             destroy,
           };
         },

@@ -128,6 +128,10 @@ export interface ConvSpec {
   outStride: number;
   outOffset: number;
   upsample: boolean;
+  /** Unroll nearest-2x upsample taps with exact 25-dot reuse (requires upsample && kb <= 8). */
+  upsampleCse?: boolean;
+  /** Optional native FP16 accumulation and activation math (fast, visually identical mode). */
+  fastFp16?: boolean;
   /** The fourth lane of each folded source pixel is zero. */
   foldedRgb?: 'input' | 'projection';
   /** RB part B: 1x1 projection input channels and channel offset inside DST. */
@@ -140,8 +144,13 @@ export interface HeadSpec {
   kind: 'head';
   k0: number;
   featStride: number;
+  /** Feature-tile dimensions (even; default 8x8). */
+  htx?: number;
+  hty?: number;
   baselineOnly?: boolean;
   optimized?: boolean;
+  /** Optional native FP16 accumulation and baseline math (fast, visually identical mode). */
+  fastFp16?: boolean;
   source: SourceKind;
   output: OutputKind;
   storageFormat: GPUTextureFormat;
@@ -171,18 +180,28 @@ export const WIDE_BLOCK_MIN_PIXELS = 32768;
 
 /**
  * Tiling for a conv layer with K output channels. Each workgroup covers all K channels,
- * and each thread owns a 2x2 pixel block x KB channels. Large plain/up-conv layers with
- * K >= 32 use KB = 16 (more reuse of every staged input value), and so do large encoder
- * projection layers (rbB), whose 1x1 input has at most K channels. Decoder projection layers
- * (tbB, 2K-channel 1x1 input), K = 16 layers and small levels use KB = 8 (register
- * pressure, enough workgroups to fill the GPU). `projectionCin` is the 1x1 input width of a
- * projection layer, 0 for a plain conv. Chosen from timestamp measurements on the M5 Max
- * and the M6 (docs/BENCHMARKS.md). Compact tiles use four channels per thread.
- * Low uses them at K = 16 and 32. Medium uses them at K = 64.
+ * and each thread owns a 2x2 pixel block x KB channels.
+ *
+ * Compact tiling (default across all resolutions) uses 4 channels per thread on an 8x4
+ * tile so every layer fits in a single <16 KB shared-memory chunk (zero inner-loop
+ * barriers) and pairs with the register-lean direct-tile 3x3 loop (or exact 25-dot
+ * UPSAMPLE_CSE on up-convolutions). Passing `compactModel = undefined` selects the
+ * historical wide-block tiling used by A/B benchmarks.
  */
-export function convTiling(k: number, projectionCin = 0, outPixels = 0, compactModel?: ModelId): { kb: number; tx: number; ty: number } {
-  if (compactModel === 'low' && k === 16) return { kb: 4, tx: 16, ty: 8 };
-  if ((compactModel === 'low' && k === 32) || (compactModel === 'medium' && k === 64)) return { kb: 4, tx: 8, ty: 4 };
+export function convTiling(
+  k: number,
+  projectionCin = 0,
+  outPixels = 0,
+  compactModel?: ModelId,
+  fastFp16 = false,
+): { kb: number; tx: number; ty: number } {
+  if (compactModel !== undefined) {
+    if (fastFp16) {
+      // Native FP16 halves accumulator registers, letting KB=8 run at full occupancy.
+      return compactModel === 'low' ? { kb: 8, tx: 8, ty: 8 } : { kb: 8, tx: 8, ty: 4 };
+    }
+    return { kb: 4, tx: 8, ty: 4 };
+  }
   const large = outPixels >= WIDE_BLOCK_MIN_PIXELS;
   if (projectionCin > 0) {
     return large && projectionCin <= k && k >= 32 ? { kb: 16, tx: 16, ty: 8 } : k === 64 ? { kb: 8, tx: 8, ty: 8 } : { kb: 8, tx: 16, ty: k === 16 ? 16 : 8 };
@@ -240,9 +259,17 @@ export function buildShader(spec: ShaderSpec): string {
         consts.POOL_STRIDE4 = vec4Units('pool.stride', spec.pool.stride);
         consts.POOL_OFF4 = vec4Units('pool.offset', spec.pool.offset);
       }
+      const fastFp16 = !!spec.fastFp16;
       return assemble(convWgsl, consts, {
-        UPSAMPLE: spec.upsample, PROJ: !!spec.proj, POOL: !!spec.pool,
-        FOLD_INPUT: spec.foldedRgb === 'input', FOLD_PROJECTION: spec.foldedRgb === 'projection',
+        UPSAMPLE: spec.upsample,
+        UPSAMPLE_CSE: spec.upsample && !!spec.upsampleCse && kb <= 8,
+        DIRECT_TILE: !spec.upsample && (kb <= 4 || (fastFp16 && kb <= 8)),
+        FAST_FP16: fastFp16,
+        MULTI_CHUNK: spec.cch < spec.cin,
+        PROJ: !!spec.proj,
+        POOL: !!spec.pool,
+        FOLD_INPUT: spec.foldedRgb === 'input',
+        FOLD_PROJECTION: spec.foldedRgb === 'projection',
       }, '');
     }
     case 'head': {
@@ -263,10 +290,16 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
   OUT_PLANAR[plane + i] = f16(v.g);
   OUT_PLANAR[2u * plane + i] = f16(v.b);
 }`;
-      const consts = { K04: vec4Units('k0', spec.k0), FEAT_STRIDE4: vec4Units('featStride', spec.featStride) };
+      const htx = spec.htx ?? 8;
+      const hty = spec.hty ?? 8;
+      const consts = { K04: vec4Units('k0', spec.k0), FEAT_STRIDE4: vec4Units('featStride', spec.featStride), HTX: htx, HTY: hty };
+      const dxHalf = !!spec.optimized && !(spec.baselineOnly ?? false);
       return assemble(headWgsl, consts, {
-        BASELINE_ONLY: spec.baselineOnly ?? false, OPTIMIZED: spec.optimized ?? false,
-        MORE_THREADS: !!spec.optimized && !spec.baselineOnly,
+        BASELINE_ONLY: spec.baselineOnly ?? false,
+        OPTIMIZED: spec.optimized ?? false,
+        MORE_THREADS: dxHalf,
+        DX_HALF: dxHalf,
+        FAST_FP16: !!spec.fastFp16 && dxHalf,
       }, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
     }
     case 'resample': {

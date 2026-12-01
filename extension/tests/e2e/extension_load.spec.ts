@@ -6,7 +6,7 @@ const CROSS_ORIGIN = 'http://127.0.0.1:4173';
 
 /**
  * A playing 640x360 MediaStream video (canvas.captureStream, no codec or network needed) shown in
- * a 960x540 box: target 960x540 = 1.5x, so it passes all nine eligibility points. A second video
+ * a 960x540 box: target 960x540 = 1.5x, so it passes all eight eligibility points. A second video
  * from the same stream is only 100x80 CSS px (fails point 3, too-small). Two iframes (same-origin
  * and cross-origin) each contain a video without a source (fails point 3, no-video-dimensions).
  */
@@ -117,7 +117,7 @@ test.describe('extension load', () => {
     // onInstalled wrote the defaults (IMPLEMENTATION_NOTES section 5).
     await expect
       .poll(() => worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings))
-      .toEqual({ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, siteOverrides: {} });
+      .toEqual({ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, fastFp16: false, siteOverrides: {} });
 
     // Round-trip a request through the runtime message router from an extension page.
     const page = await context.newPage();
@@ -204,7 +204,7 @@ test.describe('extension load', () => {
     await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}`);
     await expect(popup.locator('#site-host')).toHaveText('localhost');
     await expect(popup.locator('#videos li')).toHaveCount(4);
-    await expect(popup.locator('#videos')).toContainText('Not applied (check 3 of 9)');
+    await expect(popup.locator('#videos')).toContainText('Not applied (check 3 of 8)');
     await expect(popup.locator('#videos')).toContainText('Video is smaller than 128 x 128 CSS px');
 
     // Removing the main video: it leaves the tab state at once (detached videos are not
@@ -235,6 +235,7 @@ test.describe('extension load', () => {
     await expect(page).toHaveTitle('WebGPU VSR');
     await expect(page.locator('#enabled')).toBeChecked();
     await expect(page.locator('#hud')).not.toBeChecked();
+    await expect(page.locator('#fast-fp16')).not.toBeChecked();
     await expect(page.locator('#quality')).toHaveValue('1');
     await expect(page.locator('#quality option')).toHaveText(['Medium', 'Low']);
     await expect(page.locator('#sharpness')).toHaveValue('0.25');

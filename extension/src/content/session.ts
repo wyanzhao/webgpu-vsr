@@ -5,10 +5,10 @@
  * Lifecycle: attach() acquires the shared GPUDevice (gpuDeviceManager), creates the sibling
  * {@link CanvasOverlay}, configures its WebGPU context for compute writes, creates the 3-slot
  * {@link FrameRing} and starts the requestVideoFrameCallback loop. The pipeline is created lazily
- * from the first VideoFrame. The selected RTX VSR model may be lowered by the
- * {@link BudgetController}. It is initialised with the VideoFrame's display size and the overlay's
- * canvas backing store, which the overlay sizes by the same rule as decideOutput() (4K ceiling;
- * VSR presents its 2W x 2H image directly when the target covers it).
+ * from the first VideoFrame using the user's selected RTX VSR quality tier. It is initialised with
+ * the VideoFrame's display size and the overlay's canvas backing store, which the overlay sizes by
+ * the same rule as decideOutput() (4K ceiling; VSR presents its 2W x 2H image directly when the
+ * target covers it).
  *
  * Per frame (strict try/finally): ring slot or drop ->
  * `new VideoFrame(video)` -> size check (re-initialise on change) -> importExternalTexture ->
@@ -19,19 +19,17 @@
  *
  * Failure handling: SecurityError (tainted frame) latches taint and stops (never retried);
  * DRM events / mediaKeys stop at once; device loss restores the video, drops GPU objects and
- * re-binds when gpuDeviceManager restores a device; a budget downgrade swaps pipelines without a
- * gap (the old pipeline renders until the new one is initialised); a throttle (Low still
- * over budget or timing out) stops processing and asks the controller to re-run the gate, whose
- * point 9 then fails. Every stop restores the native video immediately.
+ * re-binds when gpuDeviceManager restores a device; quality changes swap pipelines without a gap
+ * (the old pipeline renders until the new one is initialised). Every stop restores the native video
+ * immediately.
  */
 
 import { LOG_PREFIX, hasWebGpuApi } from '../shared/env';
 import type { SessionTelemetry } from '../shared/messages';
 import { QUALITY_PIPELINE_IDS, type QualityLevel, type UserSettings } from '../shared/settings';
-import { defaultDiagnostics, syntheticLatencyFor, type Diagnostics } from '../shared/diagnostics';
 import { GpuDeviceManager, WebGpuUnavailableError, configureCanvas, gpuDeviceManager } from '../pipeline/device';
 import { FrameRing, type FrameSlot } from '../pipeline/ring';
-import { BudgetController, FrameRateEstimator, type BudgetEvent } from '../pipeline/timing';
+import { TimingTracker } from '../pipeline/timing';
 import type { FrameTiming, GpuContext, ModelId, QualityTier, SRComputePipeline } from '../pipeline/types';
 import { VsrPipeline, defaultWeightsBaseUrl } from '../pipeline/vsr_pipeline';
 import { loadWeightBundle } from '../weights/loader';
@@ -56,8 +54,8 @@ export function requestedTier(settings: Pick<UserSettings, 'qualityLevel'>): Qua
   return QUALITY_TIERS[settings.qualityLevel];
 }
 
-export function pipelineIdForTier(tier: QualityTier): string {
-  return QUALITY_PIPELINE_IDS[TIER_LEVEL[tier]];
+export function pipelineIdForTier(tier: QualityTier, fastFp16 = false): string {
+  return `${QUALITY_PIPELINE_IDS[TIER_LEVEL[tier]]}${fastFp16 ? '-fp16' : ''}`;
 }
 
 export type FrameErrorKind = 'tainted' | 'unavailable' | 'fatal';
@@ -168,8 +166,8 @@ function cachedWeights(model: ModelId): Promise<WeightBundle> {
   return pending;
 }
 
-export function createPipeline(tier: QualityTier, gpu: GpuContext): SRComputePipeline {
-  return new VsrPipeline({ model: tier, storageFormat: gpu.storageFormat, weights: () => cachedWeights(tier) });
+export function createPipeline(tier: QualityTier, gpu: GpuContext, fastFp16 = false): SRComputePipeline {
+  return new VsrPipeline({ model: tier, storageFormat: gpu.storageFormat, weights: () => cachedWeights(tier), fastFp16 });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -178,8 +176,7 @@ export function createPipeline(tier: QualityTier, gpu: GpuContext): SRComputePip
 
 export interface SessionServices {
   deviceManager: GpuDeviceManager;
-  createPipeline(tier: QualityTier, gpu: GpuContext): SRComputePipeline;
-  diagnostics(): Diagnostics;
+  createPipeline(tier: QualityTier, gpu: GpuContext, fastFp16?: boolean): SRComputePipeline;
   /** WebGPU cannot be used in this frame (gate point 8 fails from now on). */
   markGpuUnavailable(): void;
   now(): number;
@@ -189,6 +186,7 @@ export interface SessionServices {
 
 interface PipelineSpec {
   tier: QualityTier;
+  fastFp16: boolean;
   inWidth: number;
   inHeight: number;
   outWidth: number;
@@ -211,13 +209,20 @@ interface ActivePipeline extends PipelineSpec {
   firstToken: number | null;
 }
 
-type StopReason = 'throttled' | 'tainted' | 'drm' | 'failed' | 'gpu-unavailable' | 'hdr' | 'unsupported-layout';
+type StopReason = 'tainted' | 'drm' | 'failed' | 'gpu-unavailable' | 'hdr' | 'unsupported-layout';
 
 const DRM_EVENTS = ['encrypted', 'waitingforkey'] as const;
 const HAVE_CURRENT_DATA = 2;
 
 function sameSpec(a: PipelineSpec, b: PipelineSpec): boolean {
-  return a.tier === b.tier && a.inWidth === b.inWidth && a.inHeight === b.inHeight && a.outWidth === b.outWidth && a.outHeight === b.outHeight;
+  return (
+    a.tier === b.tier &&
+    a.fastFp16 === b.fastFp16 &&
+    a.inWidth === b.inWidth &&
+    a.inHeight === b.inHeight &&
+    a.outWidth === b.outWidth &&
+    a.outHeight === b.outHeight
+  );
 }
 
 function errorMessage(err: unknown): string {
@@ -227,8 +232,7 @@ function errorMessage(err: unknown): string {
 export class VideoSRSession implements VideoSessionHandle {
   private readonly video: HTMLVideoElement;
   private settings: UserSettings;
-  private readonly budget: BudgetController;
-  private readonly frameRate = new FrameRateEstimator();
+  private readonly timing: TimingTracker;
   private readonly presentation = new PresentationTracker();
   private readonly telemetryLimiter = new RateLimiter(TELEMETRY_INTERVAL_MS);
 
@@ -251,7 +255,6 @@ export class VideoSRSession implements VideoSessionHandle {
   private configRevision = 0;
 
   private rvfcHandle: number | null = null;
-  private watchdogTimer: ReturnType<typeof setTimeout> | null = null;
   private telemetryTimer: ReturnType<typeof setTimeout> | null = null;
   private frameToken = 0;
   private pendingStill = false;
@@ -268,7 +271,7 @@ export class VideoSRSession implements VideoSessionHandle {
   ) {
     this.video = context.video;
     this.settings = context.getSettings();
-    this.budget = new BudgetController(requestedTier(this.settings));
+    this.timing = new TimingTracker(requestedTier(this.settings));
   }
 
   // ---- VideoSessionHandle -----------------------------------------------------------------
@@ -319,11 +322,12 @@ export class VideoSRSession implements VideoSessionHandle {
       this.pipeline?.impl.setSharpness(settings.sharpness);
       this.kick();
     }
-    if (settings.qualityLevel !== previous.qualityLevel) {
-      this.budget.reset(requestedTier(settings));
-      if (this.pendingSpec && this.pendingSpec.tier !== this.budget.tier) this.cancelPipelineBuild();
-      // A new quality is the user's cue to retry a throttled session.
-      if (this.stopReason === 'throttled') this.resume();
+    if (settings.qualityLevel !== previous.qualityLevel || settings.fastFp16 !== previous.fastFp16) {
+      const tier = requestedTier(settings);
+      this.timing.reset(tier);
+      if (this.pendingSpec && (this.pendingSpec.tier !== tier || this.pendingSpec.fastFp16 !== settings.fastFp16)) {
+        this.cancelPipelineBuild();
+      }
       this.kick();
     }
   }
@@ -331,12 +335,9 @@ export class VideoSRSession implements VideoSessionHandle {
   sourceChanged(): void {
     if (this.destroyed) return;
     this.presentation.reset();
-    this.frameRate.reset();
-    this.budget.setFrameRate(null);
     this.ringDrops = 0;
-    this.budget.reset(requestedTier(this.settings));
+    this.timing.reset(requestedTier(this.settings));
     this.overlay?.restoreVideo();
-    if (this.stopReason === 'throttled') this.resume();
     this.kick();
   }
 
@@ -365,10 +366,6 @@ export class VideoSRSession implements VideoSessionHandle {
     this.stop('unsupported-layout');
     this.context.requestEvaluation();
     return false;
-  }
-
-  isBudgetHealthy(): boolean {
-    return this.stopReason !== 'throttled';
   }
 
   destroy(): void {
@@ -415,7 +412,7 @@ export class VideoSRSession implements VideoSessionHandle {
       if (current) this.onDeviceRestored(current, this.services.deviceManager.generation);
       return;
     }
-    this.budget.reset(requestedTier(this.settings));
+    this.timing.reset(requestedTier(this.settings));
     this.bindDevice(gpu);
   }
 
@@ -483,8 +480,6 @@ export class VideoSRSession implements VideoSessionHandle {
     this.rvfcHandle = null;
     if (!this.canRender()) return;
     this.presentation.record(now, metadata.presentedFrames);
-    this.frameRate.record(metadata, this.video.playbackRate);
-    this.budget.setFrameRate(this.frameRate.frameRate);
     this.ensureLoop();
     this.renderFrame();
   };
@@ -523,16 +518,12 @@ export class VideoSRSession implements VideoSessionHandle {
     if (!this.checkLayout()) return;
     const layout = overlay.layout;
     if (!layout || layout.geometry.visibleWidth <= 0 || layout.geometry.visibleHeight <= 0) return;
-    this.handleBudgetEvent(this.budget.checkWatchdog(now));
-    if (!this.canRender()) return;
 
     const slot = ring.acquire();
     if (!slot) {
       this.ringDrops++;
-      this.handleBudgetEvent(this.budget.ringFull(now));
       return;
     }
-    this.budget.ringAvailable();
     let slotHeld = true;
     let frame: VideoFrame | null = null;
     try {
@@ -558,7 +549,8 @@ export class VideoSRSession implements VideoSessionHandle {
       const inHeight = frame.displayHeight;
       const canvas = overlay.canvas;
       const active = this.pipeline;
-      const wanted = this.budget.tier;
+      const wanted = requestedTier(this.settings);
+      const wantedFastFp16 = this.settings.fastFp16;
       if (
         !active ||
         active.inWidth !== inWidth ||
@@ -571,15 +563,15 @@ export class VideoSRSession implements VideoSessionHandle {
         ring.abandon(slot);
         slotHeld = false;
         overlay.restoreVideo();
-        this.requestPipeline({ tier: wanted, inWidth, inHeight, outWidth: canvas.width, outHeight: canvas.height });
+        this.requestPipeline({ tier: wanted, fastFp16: wantedFastFp16, inWidth, inHeight, outWidth: canvas.width, outHeight: canvas.height });
         return;
       }
-      if (active.tier !== wanted) {
-        // Downgrade (or quality change): build the new tier while the current one keeps drawing.
-        this.requestPipeline({ tier: wanted, inWidth, inHeight, outWidth: canvas.width, outHeight: canvas.height });
+      if (active.tier !== wanted || active.fastFp16 !== wantedFastFp16) {
+        // Quality or precision mode change: build the new pipeline while the current one keeps drawing.
+        this.requestPipeline({ tier: wanted, fastFp16: wantedFastFp16, inWidth, inHeight, outWidth: canvas.width, outHeight: canvas.height });
       }
       slotHeld = false;
-      this.encodeAndSubmit(frame, slot, active, now);
+      this.encodeAndSubmit(frame, slot, active);
     } catch (err) {
       if (slotHeld) ring.abandon(slot);
       this.fail(err);
@@ -588,7 +580,7 @@ export class VideoSRSession implements VideoSessionHandle {
     }
   }
 
-  private encodeAndSubmit(frame: VideoFrame, slot: FrameSlot, active: ActivePipeline, now: number): void {
+  private encodeAndSubmit(frame: VideoFrame, slot: FrameSlot, active: ActivePipeline): void {
     const gpu = this.gpu as GpuContext;
     const ring = this.ring as FrameRing;
     const device = gpu.device;
@@ -609,12 +601,10 @@ export class VideoSRSession implements VideoSessionHandle {
       submitted = true;
       this.pendingStill = false;
       if (active.firstToken === null) active.firstToken = token;
-      this.budget.frameSubmitted(token, active.tier, now);
       done.then(
         (timing) => this.onFrameDone(completion, generation, active, timing),
-        (err: unknown) => this.onFrameRejected(token, generation, err),
+        (err: unknown) => this.onFrameRejected(generation, err),
       );
-      this.armWatchdog();
     } finally {
       if (!submitted) ring.abandon(slot);
       const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
@@ -665,18 +655,10 @@ export class VideoSRSession implements VideoSessionHandle {
 
   private onFrameDone(completion: CompletedFrame, generation: number, active: ActivePipeline, timing: FrameTiming): void {
     if (this.destroyed || generation !== this.gpuGeneration) return;
-    // Synthetic latency (developer diagnostics) acts like slower GPU work: it lengthens both the
-    // execution and the submit -> done latency the controller sees.
     const token = completion.token;
     if (!active.latestCompleted || token > active.latestCompleted.token) active.latestCompleted = completion;
     this.presentCompleted(active);
-    const extra = syntheticLatencyFor(this.services.diagnostics(), active.impl.id);
-    const event = this.budget.frameCompleted(token, this.services.now(), {
-      gpuMs: timing.gpuTimeMs + extra,
-      latencyMs: timing.latencyMs + extra,
-      source: timing.timingSource,
-    });
-    this.handleBudgetEvent(event);
+    this.timing.recordSample(active.tier, timing.gpuTimeMs, timing.timingSource);
     this.reportTelemetry(false);
     this.retryStill();
   }
@@ -685,9 +667,8 @@ export class VideoSRSession implements VideoSessionHandle {
     if (this.pendingStill) this.renderFrame();
   }
 
-  private onFrameRejected(token: number, generation: number, err: unknown): void {
+  private onFrameRejected(generation: number, err: unknown): void {
     if (this.destroyed || generation !== this.gpuGeneration) return;
-    this.budget.frameCompleted(token, this.services.now(), null);
     if (this.rejectedFrames++ === 0) console.warn(`${LOG_PREFIX} frame completion failed`, err);
     this.retryStill();
   }
@@ -715,7 +696,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const stale = (): boolean => this.destroyed || revision !== this.configRevision || generation !== this.gpuGeneration || this.stopReason !== null;
     let impl: SRComputePipeline | null = null;
     try {
-      impl = this.services.createPipeline(spec.tier, gpu);
+      impl = this.services.createPipeline(spec.tier, gpu, spec.fastFp16);
       await impl.initialize(gpu.device, spec.inWidth, spec.inHeight, spec.outWidth, spec.outHeight);
       impl.setSharpness(this.settings.sharpness);
     } catch (err) {
@@ -740,45 +721,10 @@ export class VideoSRSession implements VideoSessionHandle {
     this.renderFrame();
   }
 
-  // ---- budget -----------------------------------------------------------------------------
-
-  private handleBudgetEvent(event: BudgetEvent | null): void {
-    if (!event || this.destroyed) return;
-    if (event.type === 'downgrade') {
-      console.warn(`${LOG_PREFIX} ${event.cause === 'budget' ? 'frame budget exceeded' : event.cause === 'timeout' ? 'GPU frame timed out' : 'GPU queue full'}: ${pipelineIdForTier(event.from)} -> ${pipelineIdForTier(event.to)}`);
-      // Not synchronously: this may run inside renderFrame().
-      queueMicrotask(() => this.kick());
-      return;
-    }
-    console.warn(`${LOG_PREFIX} ${pipelineIdForTier(event.tier)} still exceeds the frame budget (${event.cause}); processing throttled`);
-    this.stop('throttled');
-    this.context.requestEvaluation();
-  }
-
-  /**
-   * Watchdog heartbeat: while frames are in flight the controller is observed at least every
-   * watchdogHeartbeatMs (frame callbacks observe too). Only observed time counts towards the
-   * 250 ms timeout, so a main-thread stall is not mistaken for a hung GPU (timing.ts).
-   */
-  private armWatchdog(): void {
-    if (this.watchdogTimer !== null) return;
-    const next = this.budget.nextWatchdogCheck();
-    if (next === null) return;
-    this.watchdogTimer = setTimeout(
-      () => {
-        this.watchdogTimer = null;
-        if (this.destroyed || this.stopReason !== null || this.deviceLost) return;
-        this.handleBudgetEvent(this.budget.checkWatchdog(this.services.now()));
-        this.armWatchdog();
-      },
-      Math.max(0, next - this.services.now()) + 1,
-    );
-  }
-
   // ---- telemetry --------------------------------------------------------------------------
 
   private telemetry(): SessionTelemetry {
-    const stats = this.budget.stats();
+    const stats = this.timing.stats();
     const p = this.pipeline;
     const round = (v: number, digits: number): number => (Number.isFinite(v) && v > 0 ? Number(v.toFixed(digits)) : 0);
     return {
@@ -790,7 +736,7 @@ export class VideoSRSession implements VideoSessionHandle {
       gpuTimeMeanMs: round(stats.meanMs, 3),
       gpuTimeP95Ms: round(stats.p95Ms, 3),
       droppedFrames: this.ringDrops + this.presentation.droppedFrames,
-      activeModel: p ? p.impl.id : pipelineIdForTier(this.budget.tier),
+      activeModel: p ? p.impl.id : pipelineIdForTier(requestedTier(this.settings), this.settings.fastFp16),
       timingSource: stats.timingSource ?? (this.gpu?.hasTimestamps ? 'timestamp' : 'cpu'),
       presentedFrames: this.presentedFrames,
       pipelineInits: this.pipelineInits,
@@ -816,20 +762,12 @@ export class VideoSRSession implements VideoSessionHandle {
 
   // ---- failure paths ----------------------------------------------------------------------
 
-  /** Stops processing for good (until destroyed or, when throttled, a quality/source change). */
+  /** Stops processing for good (until destroyed). */
   private stop(reason: StopReason): void {
     if (this.stopReason !== null) return;
     this.stopReason = reason;
     this.cancelLoop();
-    this.clearWatchdog();
     this.overlay?.restoreVideo();
-  }
-
-  private resume(): void {
-    this.stopReason = null;
-    // Builds discarded while stopped must not block a new request for the same spec.
-    this.cancelPipelineBuild();
-    this.ensureLoop();
   }
 
   private fail(err: unknown): void {
@@ -859,11 +797,9 @@ export class VideoSRSession implements VideoSessionHandle {
     this.deviceLost = true;
     this.gpuGeneration++;
     this.cancelLoop();
-    this.clearWatchdog();
     this.overlay?.restoreVideo();
     this.releaseGpuResources();
     this.gpu = null;
-    this.budget.abandonInFlight();
     void manager.whenRecovered().then((result) => {
       if (this.destroyed || this.stopReason !== null || !this.deviceLost || generation !== this.deviceGeneration ||
           result.generation !== generation || manager.generation !== generation || result.success || manager.current !== null) return;
@@ -894,13 +830,7 @@ export class VideoSRSession implements VideoSessionHandle {
     }
   }
 
-  private clearWatchdog(): void {
-    if (this.watchdogTimer !== null) clearTimeout(this.watchdogTimer);
-    this.watchdogTimer = null;
-  }
-
   private clearTimers(): void {
-    this.clearWatchdog();
     if (this.telemetryTimer !== null) clearTimeout(this.telemetryTimer);
     this.telemetryTimer = null;
   }
@@ -912,7 +842,7 @@ export class VideoSRSession implements VideoSessionHandle {
 
 export interface GpuSessionFactoryOptions {
   deviceManager?: GpuDeviceManager;
-  createPipeline?: (tier: QualityTier, gpu: GpuContext) => SRComputePipeline;
+  createPipeline?: (tier: QualityTier, gpu: GpuContext, fastFp16?: boolean) => SRComputePipeline;
   now?: () => number;
   overlayEnvironment?: OverlayEnvironment;
 }
@@ -920,14 +850,12 @@ export interface GpuSessionFactoryOptions {
 /** Creates a {@link VideoSRSession} per eligible video; owns the frame-wide GPU availability verdict. */
 export class GpuSessionFactory implements VideoSessionFactory {
   private gpuUnavailable = false;
-  private diagnostics: Diagnostics = defaultDiagnostics();
   private readonly services: SessionServices;
 
   constructor(options: GpuSessionFactoryOptions = {}) {
     this.services = {
       deviceManager: options.deviceManager ?? gpuDeviceManager,
       createPipeline: options.createPipeline ?? createPipeline,
-      diagnostics: () => this.diagnostics,
       markGpuUnavailable: () => {
         this.gpuUnavailable = true;
       },
@@ -939,11 +867,6 @@ export class GpuSessionFactory implements VideoSessionFactory {
   /** Gate point 8: WebGPU exists in this frame and no device acquisition / recovery has failed. */
   isGpuAvailable(): boolean {
     return !this.gpuUnavailable && hasWebGpuApi();
-  }
-
-  /** Developer diagnostics (synthetic GPU latency), see src/shared/diagnostics.ts. */
-  setDiagnostics(diagnostics: Diagnostics): void {
-    this.diagnostics = diagnostics;
   }
 
   create(context: VideoSessionContext): VideoSessionHandle {

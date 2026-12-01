@@ -1,15 +1,14 @@
 /**
- * 9-point ordered eligibility gate. Points are evaluated strictly in order and the first failing
+ * 8-point ordered eligibility gate. Points are evaluated strictly in order and the first failing
  * point is reported with a reason code and human-readable text:
  *
  *   1 DRM / EME             5 resolution / upscale threshold
  *   2 presentation mode     6 dynamic range (HDR)
  *   3 DOM geometry          7 user / site settings
  *   4 CORS / taint          8 WebGPU device availability
- *                           9 frame-budget health
  *
  * {@link evaluateEligibility} is pure: every input is a plain value or an injected probe. Probes
- * (frame inspection, GPU, budget) are called lazily, only when the gate reaches their point, and at
+ * (frame inspection, GPU) are called lazily, only when the gate reaches their point, and at
  * most once per evaluation. {@link collectEligibilityInput} builds the input from a live video.
  */
 
@@ -23,7 +22,7 @@ import {
   parseObjectPosition,
 } from './overlay';
 
-export type EligibilityPoint = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+export type EligibilityPoint = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8;
 
 export const INELIGIBLE_REASONS = [
   'drm',
@@ -42,7 +41,6 @@ export const INELIGIBLE_REASONS = [
   'site-disabled',
   'site-rule-disabled',
   'webgpu-unavailable',
-  'frame-budget',
 ] as const;
 
 export type IneligibleReason = (typeof INELIGIBLE_REASONS)[number];
@@ -64,7 +62,6 @@ export const REASON_POINT: Readonly<Record<IneligibleReason, EligibilityPoint>> 
   'site-disabled': 7,
   'site-rule-disabled': 7,
   'webgpu-unavailable': 8,
-  'frame-budget': 9,
 });
 
 export const REASON_TEXT: Readonly<Record<IneligibleReason, string>> = Object.freeze({
@@ -84,7 +81,6 @@ export const REASON_TEXT: Readonly<Record<IneligibleReason, string>> = Object.fr
   'site-disabled': 'Turned off for this site',
   'site-rule-disabled': 'Disabled by the built-in rule for this site',
   'webgpu-unavailable': 'WebGPU device unavailable',
-  'frame-budget': 'Frame budget exceeded; processing is throttled',
 });
 
 export const MIN_ELEMENT_CSS_SIZE = 128;
@@ -148,7 +144,6 @@ export interface EligibilityInput {
   siteRuleEnabled: boolean;
   probeFrame: () => FrameProbeResult;
   gpuAvailable: () => boolean;
-  budgetHealthy: () => boolean;
 }
 
 export interface EligibilityResult {
@@ -207,7 +202,7 @@ export function settingsBlockReason(
   return override === undefined && !siteRuleEnabled ? 'site-rule-disabled' : null;
 }
 
-/** Evaluates the 9 points in order; see the module comment. */
+/** Evaluates the 8 points in order; see the module comment. */
 export function evaluateEligibility(input: EligibilityInput): EligibilityResult {
   const g = input.geometry;
   const base = {
@@ -274,9 +269,6 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
 
   // 8. WebGPU device availability
   if (!input.gpuAvailable()) return fail('webgpu-unavailable');
-
-  // 9. Frame budget health
-  if (!input.budgetHealthy()) return fail('frame-budget');
 
   return { ...base, eligible: true, point: null, reason: null, message: null };
 }
@@ -382,7 +374,6 @@ export interface LiveInputDeps {
   latches: EligibilityLatches;
   probeFrame: () => FrameProbeResult;
   gpuAvailable: () => boolean;
-  budgetHealthy: () => boolean;
   /** Whether an active overlay established a usable parent positioning context. */
   layoutSupported?: boolean;
   /** Active overlays suspend their picture-hiding override for these synchronous reads. */
@@ -485,6 +476,5 @@ export function collectEligibilityInput(video: HTMLVideoElement, deps: LiveInput
     siteRuleEnabled: deps.siteRuleEnabled,
     probeFrame: deps.probeFrame,
     gpuAvailable: deps.gpuAvailable,
-    budgetHealthy: deps.budgetHealthy,
   };
 }

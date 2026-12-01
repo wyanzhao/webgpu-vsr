@@ -16,6 +16,8 @@ export interface UserSettings {
   /** Residual gain control in [0, 1]; 0.5 is the network's native output (gain 2*sharpness). */
   sharpness: number;
   hudEnabled: boolean;
+  /** Optional native FP16 kernel mode (~10-20% faster, visually identical; exact f32 when false). */
+  fastFp16: boolean;
   /** Per-hostname explicit enable (true) / disable (false). Absent = follow the site rule. */
   siteOverrides: Record<string, boolean>;
 }
@@ -29,6 +31,7 @@ export interface SettingsPatch {
   qualityLevel?: QualityLevel;
   sharpness?: number;
   hudEnabled?: boolean;
+  fastFp16?: boolean;
   siteOverrides?: Record<string, boolean | null>;
 }
 
@@ -39,6 +42,7 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   qualityLevel: 1,
   sharpness: 0.25,
   hudEnabled: false,
+  fastFp16: false,
   siteOverrides: Object.freeze({}) as Record<string, boolean>,
 });
 
@@ -114,6 +118,7 @@ export function sanitizeSettings(raw: unknown): UserSettings {
     qualityLevel: coerceQualityLevel(raw.qualityLevel) ?? base.qualityLevel,
     sharpness: coerceSharpness(raw.sharpness) ?? base.sharpness,
     hudEnabled: typeof raw.hudEnabled === 'boolean' ? raw.hudEnabled : base.hudEnabled,
+    fastFp16: typeof raw.fastFp16 === 'boolean' ? raw.fastFp16 : base.fastFp16,
     siteOverrides: sanitizeOverrides(raw.siteOverrides),
   };
 }
@@ -131,6 +136,7 @@ export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
   const s = coerceSharpness(raw.sharpness);
   if (s !== null) patch.sharpness = s;
   if (typeof raw.hudEnabled === 'boolean') patch.hudEnabled = raw.hudEnabled;
+  if (typeof raw.fastFp16 === 'boolean') patch.fastFp16 = raw.fastFp16;
   if (isRecord(raw.siteOverrides)) {
     const overrides: Record<string, boolean | null> = {};
     let any = false;
@@ -167,7 +173,8 @@ export function settingsEqual(a: UserSettings, b: UserSettings): boolean {
     a.enabled !== b.enabled ||
     a.qualityLevel !== b.qualityLevel ||
     a.sharpness !== b.sharpness ||
-    a.hudEnabled !== b.hudEnabled
+    a.hudEnabled !== b.hudEnabled ||
+    a.fastFp16 !== b.fastFp16
   ) {
     return false;
   }

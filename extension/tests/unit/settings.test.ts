@@ -45,6 +45,7 @@ describe('defaults', () => {
       qualityLevel: 1,
       sharpness: 0.25,
       hudEnabled: false,
+      fastFp16: false,
       siteOverrides: {},
     });
     expect(Object.isFrozen(DEFAULT_SETTINGS)).toBe(true);
@@ -100,6 +101,7 @@ describe('sanitizeSettings', () => {
       qualityLevel: 'high',
       sharpness: 9,
       hudEnabled: 'yes',
+      fastFp16: 1,
       siteOverrides: { 'Example.COM': false, 'bad host': true, 'ok.org': 'true', 'b.net': true },
       contentMode: 'anime',
     });
@@ -108,6 +110,7 @@ describe('sanitizeSettings', () => {
       qualityLevel: 1,
       sharpness: 1,
       hudEnabled: false,
+      fastFp16: false,
       siteOverrides: { 'example.com': false, 'b.net': true },
     });
     expect('contentMode' in s).toBe(false);

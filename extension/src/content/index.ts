@@ -2,7 +2,7 @@
  * Content script entry (runs in every frame, document_idle).
  *
  * Wires settings (chrome.storage.local), the site rule, {@link VideoDiscovery}
- * and the 9-point eligibility gate into a per-video registry, reports each video's verdict and
+ * and the 8-point eligibility gate into a per-video registry, reports each video's verdict and
  * telemetry to the service worker (TELEMETRY_UPDATE -> per-tab state for the popup), and drives
  * the optional HUD.
  *
@@ -12,13 +12,11 @@
  * passes the gate gets a {@link VideoSessionHandle}; the controller forwards lifecycle events
  * (attach, reattach within the 5 s grace period, detach, source change, settings) and destroys
  * the handle as soon as the video becomes ineligible or is destroyed. Gate point 8 asks the
- * factory whether a GPU is available; point 9 asks the handle whether its budget controller has
- * throttled processing, and latches the verdict per video (until the quality, the enable switch
- * or the source changes). A video is `eligible` until its session presents the first frame.
+ * factory whether a GPU is available. A video is `eligible` until its session presents the first
+ * frame.
  */
 
 import { LOG_PREFIX, hasExtensionContext, httpHostname, isBenignMessagingError, extensionUrl } from '../shared/env';
-import { defaultDiagnostics, loadDiagnostics, watchDiagnostics } from '../shared/diagnostics';
 import {
   isExtensionMessage,
   sendRequest,
@@ -66,7 +64,7 @@ export interface VideoSessionContext {
    * does not recreate a session for this video until its source or the settings change.
    */
   reportError(message: string): void;
-  /** Ask for the gate to be re-run soon (e.g. after latching taint or a budget change). */
+  /** Ask for the gate to be re-run soon (e.g. after latching taint or a layout change). */
   requestEvaluation(): void;
 }
 
@@ -89,8 +87,6 @@ export interface VideoSessionHandle {
   updateSettings(settings: UserSettings): void;
   /** currentSrc, src or srcObject changed: reset per-source state; native video stays visible until the next frame. */
   sourceChanged(): void;
-  /** Gate point 9: false once the session's budget controller has throttled processing. */
-  isBudgetHealthy(): boolean;
   /** Release every GPU and DOM resource and restore the native video. */
   destroy(): void;
 }
@@ -113,7 +109,6 @@ interface VideoEntry {
   active: boolean;
   telemetry: SessionTelemetry | null;
   error: string | null;
-  budgetThrottled: boolean;
   probe: ProbedFrame | null;
   hud: VideoHud | null;
   cleanup: Array<() => void>;
@@ -257,13 +252,12 @@ export class ContentController {
     if (settingsEqual(next, this.settings)) return;
     const previous = this.settings;
     this.settings = next;
-    // Choosing another quality (or re-enabling) is the user's cue to retry throttled or failed
-    // videos; cosmetic changes (HUD, sharpness) are not.
+    // Choosing another quality (or re-enabling) is the user's cue to retry failed videos;
+    // cosmetic changes (HUD, sharpness) are not.
     const retry = next.qualityLevel !== previous.qualityLevel || (next.enabled && !previous.enabled);
     const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
     for (const entry of this.entries.values()) {
       if (retry) {
-        entry.budgetThrottled = false;
         entry.error = null;
       }
       if (disabled) {
@@ -311,7 +305,6 @@ export class ContentController {
       active: false,
       telemetry: null,
       error: null,
-      budgetThrottled: false,
       probe: null,
       hud: null,
       cleanup: [],
@@ -362,7 +355,6 @@ export class ContentController {
     if (!entry) return;
     this.latches.reset(video);
     entry.probe = null;
-    entry.budgetThrottled = false;
     entry.error = null;
     entry.active = false;
     entry.telemetry = null;
@@ -429,11 +421,9 @@ export class ContentController {
       latches: this.latches,
       probeFrame: () => this.frameProbe(entry),
       gpuAvailable: () => factory.isGpuAvailable(),
-      budgetHealthy: () => !entry.budgetThrottled && (entry.handle ? entry.handle.isBudgetHealthy() : true),
     });
     const result = evaluateEligibility(input);
     entry.result = result;
-    if (result.reason === 'frame-budget') entry.budgetThrottled = true;
 
     if (!result.eligible) {
       this.dropHandle(entry);
@@ -699,7 +689,7 @@ export async function bootstrapContentScript(options: BootstrapOptions = {}): Pr
 
   const hostname = location.hostname;
   const isTopFrame = window.top === window;
-  const [settings, siteRuleResult, diagnostics, topHostname] = await Promise.all([
+  const [settings, siteRuleResult, topHostname] = await Promise.all([
     loadSettings().catch((err: unknown) => {
       console.warn(`${LOG_PREFIX} settings unavailable, using defaults`, err);
       return sanitizeSettings(undefined);
@@ -708,7 +698,6 @@ export async function bootstrapContentScript(options: BootstrapOptions = {}): Pr
       rule: defaultSiteRule(),
       errors: [String(err)],
     })),
-    loadDiagnostics().catch(() => defaultDiagnostics()),
     topLevelHostname(isTopFrame),
   ]);
   if (siteRuleResult.errors.length > 0) console.warn(`${LOG_PREFIX} site rule problems`, siteRuleResult.errors);
@@ -719,13 +708,7 @@ export async function bootstrapContentScript(options: BootstrapOptions = {}): Pr
     return g[CONTROLLER_KEY] as ContentController;
   }
 
-  let sessionFactory = options.sessionFactory;
-  if (!sessionFactory) {
-    const gpuFactory = new GpuSessionFactory();
-    gpuFactory.setDiagnostics(diagnostics);
-    teardown.push(watchDiagnostics((next) => gpuFactory.setDiagnostics(next)));
-    sessionFactory = gpuFactory;
-  }
+  const sessionFactory = options.sessionFactory ?? new GpuSessionFactory();
   const controller = new ContentController({
     settings: bufferedSettings ?? settings,
     siteRule: siteRuleResult.rule,

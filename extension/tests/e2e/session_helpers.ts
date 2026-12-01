@@ -1,6 +1,6 @@
 /**
- * Shared helpers for the GPU session e2e specs (video_overlay, downgrade): test pages around the
- * VP9 clips in tests/media, settings / diagnostics writes through the service worker, and reads of
+ * Shared helpers for the GPU session e2e specs (video_overlay, playback_stability): test pages
+ * around the VP9 clips in tests/media, settings writes through the service worker, and reads of
  * the per-tab reports the service worker stores in chrome.storage.session.
  */
 import type { BrowserContext, Frame, Page, Worker } from '@playwright/test';
@@ -66,11 +66,6 @@ export async function patchSettings(worker: Worker, patch: Record<string, unknow
     const { settings } = await chrome.storage.local.get('settings');
     await chrome.storage.local.set({ settings: { ...(settings as Record<string, unknown>), ...p } });
   }, patch);
-}
-
-/** Writes the developer diagnostics key (src/shared/diagnostics.ts). */
-export async function setDiagnostics(worker: Worker, value: unknown): Promise<void> {
-  await worker.evaluate(async (v) => chrome.storage.local.set({ diagnostics: v }), value);
 }
 
 export async function tabIdFor(worker: Worker, url: string): Promise<number> {

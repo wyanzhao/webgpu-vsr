@@ -154,7 +154,7 @@ function isTabId(v: unknown): v is number {
 /** Strict structural check of {@link UserSettings} (exact field types and ranges). */
 export function isUserSettings(v: unknown): v is UserSettings {
   if (!isRecord(v)) return false;
-  if (typeof v.enabled !== 'boolean' || typeof v.hudEnabled !== 'boolean') return false;
+  if (typeof v.enabled !== 'boolean' || typeof v.hudEnabled !== 'boolean' || typeof v.fastFp16 !== 'boolean') return false;
   if (v.qualityLevel !== 1 && v.qualityLevel !== 2) return false;
   if (typeof v.sharpness !== 'number' || !(v.sharpness >= 0 && v.sharpness <= 1)) return false;
   if (!isRecord(v.siteOverrides)) return false;
@@ -190,7 +190,7 @@ export function isVideoReport(v: unknown): v is VideoReport {
   if (!isRecord(v)) return false;
   if (!isShortString(v.id, 64) || v.id.length === 0) return false;
   if (v.state !== 'eligible' && v.state !== 'active' && v.state !== 'ineligible' && v.state !== 'error') return false;
-  const pointOk = v.point === null || (typeof v.point === 'number' && Number.isInteger(v.point) && v.point >= 1 && v.point <= 9);
+  const pointOk = v.point === null || (typeof v.point === 'number' && Number.isInteger(v.point) && v.point >= 1 && v.point <= 8);
   if (!pointOk) return false;
   if (!(v.reason === null || isIneligibleReason(v.reason))) return false;
   if (!(v.reasonText === null || isShortString(v.reasonText, 256))) return false;
@@ -267,7 +267,7 @@ export function isExtensionMessage(v: unknown): v is ExtensionMessage {
 /** Key order used by sanitizeSettingsPatch, so a valid patch compares equal to its clean form. */
 function normalizePatchForCompare(patch: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const key of ['enabled', 'qualityLevel', 'sharpness', 'hudEnabled', 'siteOverrides']) {
+  for (const key of ['enabled', 'qualityLevel', 'sharpness', 'hudEnabled', 'fastFp16', 'siteOverrides']) {
     if (key in patch) out[key] = patch[key];
   }
   if (Object.keys(patch).some((k) => !(k in out))) out.__unknown = true;

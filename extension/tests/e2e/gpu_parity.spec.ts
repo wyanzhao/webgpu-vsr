@@ -406,6 +406,42 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     }
   });
 
+  test('optional Fast FP16 mode stays within +/-1 LSB and >= 60 dB PSNR-Y of exact output', async ({ gpuPage }) => {
+    const width = 128;
+    const height = 96;
+    const rgba = toBase64(makeRgba8(width, height, 619));
+    for (const pipeline of ['low', 'medium'] as const) {
+      for (const [outWidth, outHeight, sharpness] of [[256, 192, 0.25], [200, 150, 0.5]]) {
+        const args = { pipeline, width, height, outWidth, outHeight, sharpness, rgba };
+        const exact = await call(gpuPage, 'runProduction', args);
+        const fast = await call(gpuPage, 'runProduction', { ...args, fastFp16: true });
+        const a = fromBase64(exact.canvas);
+        const b = fromBase64(fast.canvas);
+        expect(b.length).toBe(a.length);
+        let maxDiff = 0;
+        let badAlpha = 0;
+        let mseY = 0;
+        const pixels = outWidth * outHeight;
+        for (let p = 0; p < pixels; p++) {
+          const i = p * 4;
+          for (let c = 0; c < 3; c++) {
+            const d = Math.abs(a[i + c] - b[i + c]);
+            if (d > maxDiff) maxDiff = d;
+          }
+          if (b[i + 3] !== 255) badAlpha++;
+          const y0 = 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2];
+          const y1 = 0.2126 * b[i] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2];
+          mseY += (y0 - y1) * (y0 - y1);
+        }
+        const psnrY = mseY === 0 ? Infinity : 10 * Math.log10((255 * 255) / (mseY / pixels));
+        console.log(`[fast-fp16] ${pipeline} ${width}x${height}->${outWidth}x${outHeight} s=${sharpness}: PSNR-Y=${psnrY.toFixed(2)} dB, maxByteDiff=${maxDiff}`);
+        expect(badAlpha).toBe(0);
+        expect(maxDiff, `${pipeline} ${outWidth}x${outHeight} s=${sharpness}`).toBeLessThanOrEqual(1);
+        expect(psnrY, `${pipeline} ${outWidth}x${outHeight} s=${sharpness}`).toBeGreaterThanOrEqual(60);
+      }
+    }
+  });
+
   test('zero residual gain bypass is byte-exact for direct and resampled output', async ({ gpuPage }) => {
     const width = 83;
     const height = 47;

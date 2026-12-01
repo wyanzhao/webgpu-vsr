@@ -16,7 +16,7 @@ import { defaultSettings } from '../../src/shared/settings';
 
 /**
  * A 960x540 same-origin SDR video shown in a 1280x720 box at DPR 2: target 1920x1080 after the
- * 1080p ceiling (2560x1440 * 0.75), i.e. a 2.0x upscale. Passes all nine points.
+ * 1080p ceiling (2560x1440 * 0.75), i.e. a 2.0x upscale. Passes all eight points.
  */
 function passing(overrides: Partial<EligibilityInput> = {}): EligibilityInput {
   return {
@@ -54,7 +54,6 @@ function passing(overrides: Partial<EligibilityInput> = {}): EligibilityInput {
     siteRuleEnabled: true,
     probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
     gpuAvailable: () => true,
-    budgetHealthy: () => true,
     ...overrides,
   };
 }
@@ -70,13 +69,13 @@ function withOrigin(o: Partial<EligibilityInput['origin']>): EligibilityInput {
 }
 
 describe('reason table', () => {
-  it('every reason has a point in 1..9 and human text', () => {
+  it('every reason has a point in 1..8 and human text', () => {
     for (const r of INELIGIBLE_REASONS) {
       expect(REASON_POINT[r]).toBeGreaterThanOrEqual(1);
-      expect(REASON_POINT[r]).toBeLessThanOrEqual(9);
+      expect(REASON_POINT[r]).toBeLessThanOrEqual(8);
       expect(REASON_TEXT[r].length).toBeGreaterThan(5);
     }
-    expect(new Set(Object.values(REASON_POINT))).toEqual(new Set([1, 2, 3, 4, 5, 6, 7, 8, 9]));
+    expect(new Set(Object.values(REASON_POINT))).toEqual(new Set([1, 2, 3, 4, 5, 6, 7, 8]));
   });
 });
 
@@ -265,13 +264,6 @@ describe('point 8: WebGPU device', () => {
   });
 });
 
-describe('point 9: frame budget', () => {
-  it('fails when throttled', () => {
-    const r = evaluateEligibility(passing({ budgetHealthy: () => false }));
-    expect([r.point, r.reason]).toEqual([9, 'frame-budget']);
-  });
-});
-
 describe('ordering', () => {
   /** Input where points listed in `failing` fail and every other point passes. */
   function failing(points: number[]): EligibilityInput {
@@ -285,27 +277,26 @@ describe('ordering', () => {
     if (set.has(6)) input = { ...input, probeFrame: () => ({ tainted: false, transfer: 'pq' }) };
     if (set.has(7)) input = { ...input, settings: { ...input.settings, enabled: false } };
     if (set.has(8)) input = { ...input, gpuAvailable: () => false };
-    if (set.has(9)) input = { ...input, budgetHealthy: () => false };
     return input;
   }
 
   it('each point fails alone with its own number', () => {
-    for (let p = 1; p <= 9; p++) expect(evaluateEligibility(failing([p])).point).toBe(p);
+    for (let p = 1; p <= 8; p++) expect(evaluateEligibility(failing([p])).point).toBe(p);
   });
 
-  it('with all nine failing, point 1 is reported', () => {
-    expect(evaluateEligibility(failing([1, 2, 3, 4, 5, 6, 7, 8, 9])).point).toBe(1);
+  it('with all eight failing, point 1 is reported', () => {
+    expect(evaluateEligibility(failing([1, 2, 3, 4, 5, 6, 7, 8])).point).toBe(1);
   });
 
   it('the earliest failing point wins for every suffix of failures', () => {
-    for (let first = 1; first <= 9; first++) {
-      const pts = Array.from({ length: 10 - first }, (_, i) => first + i);
+    for (let first = 1; first <= 8; first++) {
+      const pts = Array.from({ length: 9 - first }, (_, i) => first + i);
       expect(evaluateEligibility(failing(pts)).point).toBe(first);
     }
   });
 
   it('pairs report the smaller point regardless of which', () => {
-    expect(evaluateEligibility(failing([9, 4])).point).toBe(4);
+    expect(evaluateEligibility(failing([8, 4])).point).toBe(4);
     expect(evaluateEligibility(failing([6, 5])).point).toBe(5);
     expect(evaluateEligibility(failing([8, 7])).point).toBe(7);
     expect(evaluateEligibility(failing([3, 2])).point).toBe(2);
@@ -314,20 +305,17 @@ describe('ordering', () => {
   it('probes are lazy: not called once an earlier point fails, and the frame is probed once', () => {
     const probeFrame = vi.fn((): FrameProbeResult => ({ tainted: false, transfer: 'bt709' }));
     const gpuAvailable = vi.fn(() => true);
-    const budgetHealthy = vi.fn(() => true);
-    evaluateEligibility({ ...failing([3]), probeFrame, gpuAvailable, budgetHealthy });
+    evaluateEligibility({ ...failing([3]), probeFrame, gpuAvailable });
     expect(probeFrame).not.toHaveBeenCalled();
     expect(gpuAvailable).not.toHaveBeenCalled();
-    expect(budgetHealthy).not.toHaveBeenCalled();
 
-    evaluateEligibility({ ...failing([7]), probeFrame, gpuAvailable, budgetHealthy });
+    evaluateEligibility({ ...failing([7]), probeFrame, gpuAvailable });
     expect(probeFrame).toHaveBeenCalledTimes(1); // used for points 4 and 6
     expect(gpuAvailable).not.toHaveBeenCalled();
 
-    evaluateEligibility({ ...passing(), probeFrame, gpuAvailable, budgetHealthy });
+    evaluateEligibility({ ...passing(), probeFrame, gpuAvailable });
     expect(probeFrame).toHaveBeenCalledTimes(2);
     expect(gpuAvailable).toHaveBeenCalledTimes(1);
-    expect(budgetHealthy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -400,7 +388,7 @@ describe('live transform collection', () => {
     const collect = () => collectEligibilityInput(video as unknown as HTMLVideoElement, {
       settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
       latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
-      gpuAvailable: () => true, budgetHealthy: () => true,
+      gpuAvailable: () => true,
       win: { document: fx.doc as unknown as Document, getComputedStyle: fx.env().getComputedStyle,
         devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
     });
@@ -429,7 +417,7 @@ describe('live transform collection', () => {
     const collect = () => collectEligibilityInput(video as unknown as HTMLVideoElement, {
       settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
       latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
-      gpuAvailable: () => true, budgetHealthy: () => true,
+      gpuAvailable: () => true,
       win: { document: fx.doc as unknown as Document, getComputedStyle: fx.env().getComputedStyle,
         devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
     });
@@ -455,7 +443,7 @@ describe('live transform collection', () => {
     const input = collectEligibilityInput(video as unknown as HTMLVideoElement, {
       settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
       latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
-      gpuAvailable: () => true, budgetHealthy: () => true,
+      gpuAvailable: () => true,
       win: { document: fx.doc as unknown as Document, getComputedStyle: fx.env().getComputedStyle,
         devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
     });
@@ -475,7 +463,7 @@ describe('live transform collection', () => {
     const input = collectEligibilityInput(video as unknown as HTMLVideoElement, {
       settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
       latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
-      gpuAvailable: () => true, budgetHealthy: () => true,
+      gpuAvailable: () => true,
       win: { document: Object.assign(fx.doc, { documentElement: parent }) as unknown as Document,
         getComputedStyle: fx.env().getComputedStyle, devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
     });
@@ -512,7 +500,7 @@ describe('live transform collection', () => {
     const input = collectEligibilityInput(video as unknown as HTMLVideoElement, {
       settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
       latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
-      gpuAvailable: () => true, budgetHealthy: () => true,
+      gpuAvailable: () => true,
       win: { document: Object.assign(fx.doc, { documentElement: host }) as unknown as Document,
         getComputedStyle: fx.env().getComputedStyle, devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
     });
@@ -546,7 +534,7 @@ describe('live transform collection', () => {
       const input = collectEligibilityInput(video as unknown as HTMLVideoElement, {
         settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
         latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
-        gpuAvailable: () => true, budgetHealthy: () => true,
+        gpuAvailable: () => true,
         win: { document: Object.assign(fx.doc, { documentElement: root }) as unknown as Document,
           getComputedStyle: fx.env().getComputedStyle, devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
       });

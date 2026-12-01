@@ -259,6 +259,7 @@ export interface ProductionArgs {
   bypassZeroGain?: boolean;
   optimizedKernels?: boolean;
   cubicProducts?: boolean;
+  fastFp16?: boolean;
 }
 
 /**
@@ -278,11 +279,11 @@ async function runProduction(args: ProductionArgs) {
     const gctx = canvas.getContext('webgpu');
     if (!gctx) throw new Error('no webgpu canvas context');
     configureCanvas(gctx, ctx, GPUTextureUsage.COPY_SRC);
-    const { pipeline, cubicProducts, bypassZeroGain, optimizedKernels, sharpness } = args;
+    const { pipeline, cubicProducts, bypassZeroGain, optimizedKernels, fastFp16, sharpness } = args;
     async function createPipeline(source: 'texture' | 'rgba8', output: OutputKind) {
       const pipe = new VsrPipeline({
         storageFormat: ctx.storageFormat, source, output, cubicProducts, model: pipeline,
-        weights: await realBundle(pipeline), bypassZeroGain, optimizedKernels,
+        weights: await realBundle(pipeline), bypassZeroGain, optimizedKernels, fastFp16,
       });
       await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
       if (sharpness !== undefined) pipe.setSharpness(sharpness);

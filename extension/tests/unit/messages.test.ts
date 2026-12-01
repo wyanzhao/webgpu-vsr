@@ -108,6 +108,7 @@ describe('settings and telemetry guards', () => {
     expect(isVideoReport({ ...activeReport(), state: 'error', telemetry: null, error: 'device lost' })).toBe(true);
     expect(isVideoReport({ ...activeReport(), id: '' })).toBe(false);
     expect(isVideoReport({ ...activeReport(), point: null, state: 'paused' })).toBe(false);
+    expect(isVideoReport({ ...ineligibleReport(), point: 9 })).toBe(false);
     expect(isVideoReport({ ...ineligibleReport(), point: 10 })).toBe(false);
   });
 });

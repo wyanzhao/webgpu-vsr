@@ -41,25 +41,30 @@ struct FrameParams {
 // for the network's value ranges; storage conversion saturates to infinity as usual.
 fn hr4(x: vec4<f32>) -> vec4<f32> {
   let u = bitcast<vec4<u32>>(x);
-  let sgn = u & vec4<u32>(0x80000000u);
-  let a = u & vec4<u32>(0x7fffffffu);
-  let lsb = (a >> vec4<u32>(13u)) & vec4<u32>(1u);
-  let rn = (a + vec4<u32>(0x0fffu) + lsb) & vec4<u32>(0xffffe000u);
-  let sub = round(bitcast<vec4<f32>>(a) * 16777216.0) * (1.0 / 16777216.0);
-  let r = select(rn, bitcast<vec4<u32>>(sub), a < vec4<u32>(0x38800000u));
-  return bitcast<vec4<f32>>(sgn | r);
+  let lsb = (u >> vec4<u32>(13u)) & vec4<u32>(1u);
+  let rn = (u + vec4<u32>(0x0fffu) + lsb) & vec4<u32>(0xffffe000u);
+  let sub = round(x * 16777216.0) * (1.0 / 16777216.0);
+  return select(bitcast<vec4<f32>>(rn), sub, abs(x) < vec4<f32>(6.103515625e-5));
 }
 
 fn hr3(x: vec3<f32>) -> vec3<f32> {
-  return hr4(vec4<f32>(x, 0.0)).xyz;
+  let u = bitcast<vec3<u32>>(x);
+  let lsb = (u >> vec3<u32>(13u)) & vec3<u32>(1u);
+  let rn = (u + vec3<u32>(0x0fffu) + lsb) & vec3<u32>(0xffffe000u);
+  let sub = round(x * 16777216.0) * (1.0 / 16777216.0);
+  return select(bitcast<vec3<f32>>(rn), sub, abs(x) < vec3<f32>(6.103515625e-5));
 }
 
 fn hr2(x: vec2<f32>) -> vec2<f32> {
-  return hr4(vec4<f32>(x, 0.0, 0.0)).xy;
+  let u = bitcast<vec2<u32>>(x);
+  let lsb = (u >> vec2<u32>(13u)) & vec2<u32>(1u);
+  let rn = (u + vec2<u32>(0x0fffu) + lsb) & vec2<u32>(0xffffe000u);
+  let sub = round(x * 16777216.0) * (1.0 / 16777216.0);
+  return select(bitcast<vec2<f32>>(rn), sub, abs(x) < vec2<f32>(6.103515625e-5));
 }
 
 fn hr1(x: f32) -> f32 {
-  return hr4(vec4<f32>(x)).x;
+  return hr2(vec2<f32>(x, 0.0)).x;
 }
 
 // ELU (alpha = 1) evaluated in f32.
@@ -92,4 +97,12 @@ fn half_dot(v0: vec4<f32>, v1: vec4<f32>, v2: vec4<f32>, v3: vec4<f32>, w: vec4<
   var b = hr4(v1 * w.y);
   b = hr4(fma(v3, vec4<f32>(w.w), b));
   return hr4(a + b);
+}
+
+fn half_dot3(v0: vec3<f32>, v1: vec3<f32>, v2: vec3<f32>, v3: vec3<f32>, w: vec4<f32>) -> vec3<f32> {
+  var a = hr3(v0 * w.x);
+  a = hr3(fma(v2, vec3<f32>(w.z), a));
+  var b = hr3(v1 * w.y);
+  b = hr3(fma(v3, vec3<f32>(w.w), b));
+  return hr3(a + b);
 }

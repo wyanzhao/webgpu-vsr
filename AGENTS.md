@@ -16,13 +16,13 @@ same networks (plus high and ultra) natively. The project is for personal use; s
 |---|---|
 | `extension/src/background/` | MV3 service worker: settings, per-tab reports, badge |
 | `extension/src/content/` | Content script: discovery, eligibility gate, session loop, overlay, HUD, insertion invariance |
-| `extension/src/pipeline/` | WebGPU device manager, VSR and resample pipelines, memory plan, frame ring, budget controller |
+| `extension/src/pipeline/` | WebGPU device manager, VSR and resample pipelines, memory plan, frame ring, timing stats |
 | `extension/src/shaders/` | WGSL kernels (fold, conv, SR head, resample), specialised by `shader_source.ts` |
 | `extension/src/weights/` | Weight bundle loader and types |
-| `extension/src/popup/`, `extension/src/shared/` | Popup UI; settings, messages, diagnostics shared by all contexts |
+| `extension/src/popup/`, `extension/src/shared/` | Popup UI; settings and messages shared by all contexts |
 | `extension/public/` | Icons, site rules, committed weight bundles (`weights/*.bin` + manifests) |
 | `extension/tests/unit/` | Vitest unit tests (fake DOM, fake GPU devices, Dawn-backed GPU tests) |
-| `extension/tests/e2e/` | Playwright tests in Chromium with WebGPU (overlay, downgrade, parity, benchmark) |
+| `extension/tests/e2e/` | Playwright tests in Chromium with WebGPU (overlay, playback stability, parity, benchmark) |
 | `extension/tests/reference/`, `extension/tests/harness/` | CPU reference network and the GPU test harness |
 | `extension/scripts/` | `real_site_check.mjs`: loads the build into installed Chrome and prints per-video reports from real sites |
 | `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile |

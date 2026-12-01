@@ -35,6 +35,7 @@ const ui = {
   hud: $<HTMLInputElement>('hud'),
   quality: $<HTMLSelectElement>('quality'),
   qualitySub: $<HTMLSpanElement>('quality-sub'),
+  fastFp16: $<HTMLInputElement>('fast-fp16'),
   sharpness: $<HTMLInputElement>('sharpness'),
   sharpnessValue: $<HTMLOutputElement>('sharpness-value'),
   videos: $<HTMLUListElement>('videos'),
@@ -86,7 +87,7 @@ function describeVideo(v: VideoReport): { title: string; detail: string } {
     case 'ineligible':
     default:
       return {
-        title: `Not applied (check ${v.point ?? '?'} of 9)`,
+        title: `Not applied (check ${v.point ?? '?'} of 8)`,
         detail: `${v.reasonText ?? v.reason ?? ''}${v.sourceWidth > 0 ? ` · ${dims(v.sourceWidth, v.sourceHeight)}` : ''}`,
       };
   }
@@ -132,6 +133,7 @@ function render(): void {
     const h = host();
     ui.enabled.checked = settings.enabled;
     ui.hud.checked = settings.hudEnabled;
+    ui.fastFp16.checked = settings.fastFp16;
     ui.site.disabled = h === null;
     ui.site.checked = h === null ? false : siteOverrideFor(settings, h) !== false;
     ui.siteHost.textContent = h ?? 'No website in this tab';
@@ -222,6 +224,7 @@ async function resolveTab(): Promise<void> {
 function bind(): void {
   ui.enabled.addEventListener('change', () => void update({ enabled: ui.enabled.checked }));
   ui.hud.addEventListener('change', () => void update({ hudEnabled: ui.hud.checked }));
+  ui.fastFp16.addEventListener('change', () => void update({ fastFp16: ui.fastFp16.checked }));
   ui.site.addEventListener('change', () => {
     const h = host();
     if (h) void update({ siteOverrides: { [h]: ui.site.checked } });

@@ -110,8 +110,11 @@ class FakePipeline implements SRComputePipeline {
   destroyed = false;
   failExecute = false;
 
-  constructor(readonly tier: QualityTier) {
-    this.id = pipelineIdForTier(tier);
+  constructor(
+    readonly tier: QualityTier,
+    readonly fastFp16 = false,
+  ) {
+    this.id = pipelineIdForTier(tier, fastFp16);
   }
   async initialize(_device: GPUDevice, w: number, h: number, ow: number, oh: number): Promise<void> {
     this.inits.push([w, h, ow, oh]);
@@ -228,8 +231,8 @@ function rig(initial: Partial<UserSettings> = {}, deviceManager?: GpuDeviceManag
   };
   const factory = new GpuSessionFactory({
     deviceManager: deviceManager ?? manager,
-    createPipeline: (tier) => {
-      const p = new FakePipeline(tier);
+    createPipeline: (tier, _gpu, fastFp16) => {
+      const p = new FakePipeline(tier, fastFp16);
       pipes.push(p);
       return p;
     },
@@ -1359,5 +1362,95 @@ describe('VideoSRSession: sharpness setting', () => {
     expect(r.pipes).toHaveLength(2);
     expect(r.pipes[1]!.sharpness).toEqual([0.3]);
     r.session.destroy();
+  });
+
+  it('hot-swaps the pipeline without hiding glitches when fastFp16 is toggled', async () => {
+    const r = rig({ qualityLevel: 2, fastFp16: false });
+    await startSession(r);
+    expect(r.pipes).toHaveLength(1);
+    expect(r.pipes[0]!.fastFp16).toBe(false);
+    expect(r.pipes[0]!.id).toBe('rtx-vsr-medium');
+    r.device.completeAll();
+    await flush();
+
+    // Toggle fastFp16 on: rebuilds with fastFp16 = true and updates activeModel id.
+    r.settings.current = { ...r.settings.current, fastFp16: true };
+    r.session.updateSettings(r.settings.current);
+    r.tick(600);
+    r.frame();
+    await flush();
+    expect(r.pipes).toHaveLength(2);
+    expect(r.pipes[1]!.fastFp16).toBe(true);
+    expect(r.pipes[1]!.id).toBe('rtx-vsr-medium-fp16');
+    expect(r.pipes[0]!.destroyed).toBe(true);
+    expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-medium-fp16');
+
+    // Toggle back off: rebuilds exact f32 pipeline.
+    r.settings.current = { ...r.settings.current, fastFp16: false };
+    r.session.updateSettings(r.settings.current);
+    r.tick(600);
+    r.frame();
+    await flush();
+    expect(r.pipes).toHaveLength(3);
+    expect(r.pipes[2]!.fastFp16).toBe(false);
+    expect(r.pipes[2]!.id).toBe('rtx-vsr-medium');
+    expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-medium');
+    r.session.destroy();
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// No frame-budget downgrade or throttling
+// ---------------------------------------------------------------------------------------------
+
+describe('VideoSRSession: no frame-budget limit', () => {
+  it.each([
+    [2, 'medium', 'rtx-vsr-medium'],
+    [1, 'low', 'rtx-vsr-low'],
+  ] as const)('keeps %s active through sustained slow completions and repeated ring-full drops', async (qualityLevel, tier, modelId) => {
+    const r = rig({ qualityLevel });
+    try {
+      await startSession(r);
+      expect(r.pipes[0]!.tier).toBe(tier);
+      r.device.completeAll();
+      await flush();
+      expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+
+      // Sustained slow frames (> 250 ms each) never downgrade or throttle.
+      for (let i = 0; i < 100; i++) {
+        r.tick(16);
+        expect(r.frame()).toBe(true);
+        r.tick(400);
+        r.device.completeAll();
+        await flush();
+      }
+      expect(r.pipes).toHaveLength(1);
+      expect(r.pipes[0]!.destroyed).toBe(false);
+      expect(r.calls.evaluations).toBe(0);
+      expect(r.calls.errors).toEqual([]);
+      expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+
+      // Repeated ring-full drops (> 15 consecutive) are counted in telemetry without downgrading or stopping.
+      expect(r.frame()).toBe(true);
+      expect(r.frame()).toBe(true);
+      expect(r.frame()).toBe(true);
+      for (let i = 0; i < 25; i++) {
+        r.tick(50);
+        expect(r.frame()).toBe(true);
+      }
+      r.tick(500);
+      r.device.completeAll();
+      await flush();
+      expect(r.pipes).toHaveLength(1);
+      expect(r.calls.evaluations).toBe(0);
+      expect(r.calls.errors).toEqual([]);
+      expect(r.video.callback).not.toBeNull();
+      expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+      const last = r.calls.telemetry.at(-1);
+      expect(last?.activeModel).toBe(modelId);
+      expect(last?.droppedFrames).toBeGreaterThanOrEqual(25);
+    } finally {
+      r.session.destroy();
+    }
   });
 });
