@@ -1,6 +1,6 @@
 {
   "name": "webgpu-vsr-extension",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "private": true,
   "description": "Chrome extension for video super-resolution on Apple Silicon (RTX VSR reconstruction on WebGPU)",
   "type": "module",
