@@ -41,8 +41,7 @@ const ui = {
   error: $<HTMLParagraphElement>('error'),
 };
 
-const QUALITY_SUBTITLES: Record<0 | 1 | 2, string> = {
-  0: 'Lanczos-3 upscaling',
+const QUALITY_SUBTITLES: Record<UserSettings['qualityLevel'], string> = {
   1: 'Folded U-Net (16-64 ch), 2x internal',
   2: 'Folded U-Net (32-64 ch), 2x internal',
 };

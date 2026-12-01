@@ -7,8 +7,8 @@
  * every read goes through {@link sanitizeSettings}.
  */
 
-/** 0 = Basic resampling, 1 = RTX VSR low (folded), 2 = RTX VSR medium (folded). */
-export type QualityLevel = 0 | 1 | 2;
+/** 1 = RTX VSR Low, 2 = RTX VSR Medium. Stored quality 0 migrates to Low. */
+export type QualityLevel = 1 | 2;
 
 export interface UserSettings {
   enabled: boolean;
@@ -46,14 +46,12 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
 export const MAX_SITE_OVERRIDES = 2000;
 
 export const QUALITY_LABELS: Readonly<Record<QualityLevel, string>> = Object.freeze({
-  0: 'Basic',
   1: 'RTX VSR Low',
   2: 'RTX VSR Medium',
 });
 
 /** Model / pipeline identifier used by the GPU pipelines for each quality level. */
 export const QUALITY_PIPELINE_IDS: Readonly<Record<QualityLevel, string>> = Object.freeze({
-  0: 'bicubic-q0',
   1: 'rtx-vsr-low',
   2: 'rtx-vsr-medium',
 });
@@ -83,7 +81,7 @@ export function normalizeHostname(host: unknown): string | null {
 /** Coerces a quality value; non-integers are rounded, out-of-range values clamped, junk -> null. */
 export function coerceQualityLevel(value: unknown): QualityLevel | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  const q = Math.min(2, Math.max(0, Math.round(value)));
+  const q = Math.min(2, Math.max(1, Math.round(value)));
   return q as QualityLevel;
 }
 

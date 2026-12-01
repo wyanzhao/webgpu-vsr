@@ -203,8 +203,8 @@ describe('CanvasOverlay', () => {
     layouts = [];
   });
 
-  const make = (internalScale: number | null = null): CanvasOverlay =>
-    new CanvasOverlay(video as unknown as HTMLVideoElement, { env: fx.env(), internalScale, onLayout: (l) => layouts.push(l) });
+  const make = (): CanvasOverlay =>
+    new CanvasOverlay(video as unknown as HTMLVideoElement, { env: fx.env(), onLayout: (l) => layouts.push(l) });
   const canvasOf = (o: CanvasOverlay): FakeNode => o.canvas as unknown as FakeNode;
 
   describe('style attribute ownership', () => {
@@ -1258,11 +1258,9 @@ describe('CanvasOverlay', () => {
     video.videoWidth = 640;
     video.videoHeight = 360;
     fx.dpr = 2; // target 1600x900 >= internal 1280x720
-    const o = make(2);
+    const o = make();
     expect([canvasOf(o).width, canvasOf(o).height]).toEqual([1280, 720]);
     expect(o.layout?.canvas.presentsInternal).toBe(true);
-    o.setInternalScale(null);
-    expect([canvasOf(o).width, canvasOf(o).height]).toEqual([1600, 900]);
   });
 
   it('clips the canvas to the box for object-fit: cover', () => {

@@ -17,21 +17,20 @@ export const BASELINE_COEFFICIENTS: readonly (readonly number[])[] = [
   [-0.10546875, 0.87890625, 0.26171875, -0.03515625],
 ];
 
-export type QualityTier = 'medium' | 'low' | 'quality0_bicubic';
+export type QualityTier = ModelId;
 
 export interface GpuContext {
   adapter: GPUAdapter;
   device: GPUDevice;
-  hasF16: boolean;
   hasTimestamps: boolean;
   /** 'bgra8unorm' if bgra8unorm-storage is available, else 'rgba8unorm'. */
   storageFormat: GPUTextureFormat;
 }
 
 export interface SRComputePipeline {
-  /** 'rtx-vsr-low' | 'rtx-vsr-medium' | 'bicubic-q0' */
+  /** 'rtx-vsr-low' | 'rtx-vsr-medium' */
   readonly id: string;
-  /** Internal scale (2 for VSR, outW/inW for bicubic). */
+  /** Internal model scale. */
   readonly scaleFactor: number;
   initialize(device: GPUDevice, inWidth: number, inHeight: number, outWidth: number, outHeight: number): Promise<void>;
   execute(

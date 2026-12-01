@@ -7,7 +7,7 @@
  */
 
 import { captureLayoutSnapshot, compareLayoutSnapshots, registerExtensionNode } from './invariance';
-import { CEILING_LONG, CEILING_SHORT } from '../pipeline/geometry';
+import { CEILING_LONG, CEILING_SHORT, decideOutput } from '../pipeline/geometry';
 
 // ---------------------------------------------------------------------------------------------
 // Pure geometry
@@ -110,25 +110,16 @@ export interface CanvasResolution extends Size {
 }
 
 /**
- * Canvas backing-store size (IMPLEMENTATION_NOTES 3.12). With an internal scale (2 for the VSR
- * models), when the target covers the internal image on both axes the internal image is presented
- * directly and the compositor scales the rest; otherwise the canvas is the target size and the
- * pipeline resamples. `internalScale = null` (Quality 0 bicubic) always renders at the target.
+ * Canvas backing-store size (IMPLEMENTATION_NOTES 3.12). Both models share the same
+ * 2x geometry. The canvas presents that image directly when it fits the target.
  */
 export function computeCanvasResolution(
   target: Size,
   sourceWidth: number,
   sourceHeight: number,
-  internalScale: number | null,
 ): CanvasResolution {
-  if (internalScale !== null && positive(internalScale) && positive(sourceWidth) && positive(sourceHeight)) {
-    const iw = Math.round(sourceWidth * internalScale);
-    const ih = Math.round(sourceHeight * internalScale);
-    if (target.width >= iw && target.height >= ih) {
-      return { width: iw, height: ih, presentsInternal: true };
-    }
-  }
-  return { width: target.width, height: target.height, presentsInternal: false };
+  const { width, height, mode } = decideOutput(sourceWidth, sourceHeight, target.width, target.height);
+  return { width, height, presentsInternal: mode === 'direct' };
 }
 
 /**
@@ -592,8 +583,6 @@ export interface OverlayLayout {
 }
 
 export interface OverlayOptions {
-  /** Internal network scale (2 for RTX VSR); null renders at the target size (Quality 0). */
-  internalScale?: number | null;
   /** Called after every sync whose layout or backing store changed. */
   onLayout?: (layout: OverlayLayout) => void;
   /** Debounce for backing-store resizes during fullscreen transitions. */
@@ -675,7 +664,6 @@ export class CanvasOverlay {
   private readonly picture: VideoPictureGuard;
   private readonly onLayout?: (layout: OverlayLayout) => void;
   private readonly debounceMs: number;
-  private internalScale: number | null;
   private parent: HTMLElement | null = null;
   private videoPositionPatched: { previous: string; priority: string } | null = null;
   private videoHadStyleAttribute: boolean | null = null;
@@ -721,7 +709,6 @@ export class CanvasOverlay {
     this.video = video;
     this.env = options.env ?? browserOverlayEnvironment();
     this.onLayout = options.onLayout;
-    this.internalScale = options.internalScale ?? null;
     this.debounceMs = options.fullscreenResizeDebounceMs ?? 150;
     this.picture = new VideoPictureGuard(video.style, () => { void this.env.getComputedStyle(video).objectPosition; },
       () => this.recordVideoStyleAttribute());
@@ -783,12 +770,6 @@ export class CanvasOverlay {
       this.canvas.nextSibling === this.video &&
       this.video.isConnected
     );
-  }
-
-  setInternalScale(scale: number | null): void {
-    if (scale === this.internalScale) return;
-    this.internalScale = scale;
-    this.sync();
   }
 
   /**
@@ -933,7 +914,7 @@ export class CanvasOverlay {
     }
     const placement = computeCanvasPlacement(input, geometry);
     const target = { width: geometry.backingWidth, height: geometry.backingHeight };
-    const canvasRes = computeCanvasResolution(target, sourceWidth, sourceHeight, this.internalScale);
+    const canvasRes = computeCanvasResolution(target, sourceWidth, sourceHeight);
 
     // Normalise overlapping radii on the outer border box before deriving inner radii.
     const radius = (value: string, axis: number): number | null => {

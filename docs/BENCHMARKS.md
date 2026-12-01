@@ -3,6 +3,8 @@
 Measured results only. Timings below were produced on the machines and browser / runtime
 paths identified with each table or study; no timing is extrapolated between machines or
 resolutions. Model operation counts and allocation accounting are identified separately.
+Basic and Quality 0 measurements predate the removal of the filter pipeline.
+Commit `7de0d1c` contains the historical Basic A/B tests.
 
 ## Full enhancement at default sharpness
 
@@ -153,7 +155,7 @@ sizes and for the 4K Basic output.
 ```sh
 cd extension
 npm run build:harness
-PW_CHANNEL=chrome npx playwright test tests/e2e/gpu_bench.spec.ts -g 'Basic exact 2x A/B|Convolution tiling A/B'
+PW_CHANNEL=chrome npx playwright test tests/e2e/gpu_bench.spec.ts -g 'Convolution tiling A/B'
 ```
 
 A measurement of the output path alone wrote a coordinate-dependent pattern to
@@ -173,12 +175,12 @@ with the same six taps per axis as Lanczos. The strongest mean improvement on
 the compressed holdouts was 0.016 dB, with a 0.051 dB loss on clean holdouts.
 Every fitted candidate lost PSNR on at least one compressed clip.
 
-The production shaders use the fixed Lanczos coefficients. The Chrome 159
+The retired Basic shader used the fixed Lanczos coefficients. The Chrome 159
 adapter probe exposed subgroup matrices only with the unsafe WebGPU flag.
 
 ## Basic upscaling A/B (2026-11-30)
 
-Basic upscaling uses a single separable Lanczos-3 compute dispatch. A workgroup reuses
+Basic upscaling used a single separable Lanczos-3 compute dispatch. A workgroup reused
 source samples and horizontal filter results across its output tile. The earlier Quality 0
 tables below measured Catmull-Rom.
 
@@ -423,9 +425,7 @@ scenes can be mistaken for bars. YouTube usually serves scope films without burn
 ## GPU memory
 
 The current timestamped ring uses 144 bytes. Low 960x540 → 1920x1080 totals
-19,300,320 bytes with that ring. Basic Lanczos-3 uses a 256-byte uniform and
-32 bytes per output column and row for arbitrary ratios. At exactly 2× it only
-allocates the 256-byte uniform.
+19,300,320 bytes with that ring.
 
 Historical bytes reported by `memoryBytes()` (every buffer / query set the pipeline allocates,
 including the uploaded weight bundle) plus the frame ring
@@ -459,8 +459,8 @@ bytes. Eligible shapes use a smaller product table in the current build.
 | Folded SR head vs research oracle (low C16 + medium C32, 6 cases each) | 147,456 / 147,456 halves bit-exact |
 | Full network vs TS reference, 64x64, 100x60, 160x96, 256x144 (low + medium) | max \|Δ\| 9.766e-4, mean 2.07e-5 – 2.45e-5, p99.9 9.766e-4, 96.4 – 97.0 % bit-exact |
 | Negative controls (100x60) | swap concat: mean 4.3e-2 (low) / 1.36e-1 (medium); no projection: 1.7e-2 / 1.9e-2 |
-| Production texture → canvas vs buffer variant (low/medium direct, low resample, Q0) | byte-exact |
-| Quality 0 resampler vs reference (5 sizes incl. 64x36 → 1920x1080, a downscale and 1280x720 → 854x480, whose column 194 has the one double-rounding fraction) | byte-exact |
+| Production texture → canvas vs buffer variant (low/medium direct and low resample) | byte-exact |
+| Planar model-output resampler vs reference (5 sizes, testing both cubic table paths and the 1280x720 → 854x480 double-rounding case) | byte-exact |
 | (h) every RB / TB convolution (rbA, rbB + projection, rb4, tbU, tbA, tbB; real weights, 160x96) evaluated by the reference on the GPU's own layer input | 0 - 0.21 % of a layer's halves differ (limit 1 %), each within one rounding flip; shader mutations that break the policy make 11 - 63 % differ while (e) still passes |
 | (i) SR head (hidden 3x3, 1x1, z rounding; real weights) on the GPU's own d3, 160x96 | 21 / 184,320 outputs differ for low and for medium (limit 0.1 %), max \|Δ\| 9.77e-4; mutated (low / medium): no z rounding 521 / 919, half-precision hidden sums 6,242 / 4,279 |
 

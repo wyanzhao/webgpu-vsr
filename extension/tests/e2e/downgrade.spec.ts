@@ -1,8 +1,8 @@
 /**
  * Automatic downgrade: synthetic GPU latency, injected through the developer diagnostics key
  * (src/shared/diagnostics.ts), makes the budget controller see late frames. The session must
- * step Medium -> Low -> Quality 0 without a gap in presentation, throttle (gate point 9) when even
- * Quality 0 is over budget, keep its tier under paced playback and through main-thread stalls, and
+ * step Medium -> Low without a gap in presentation, throttle (gate point 9) when
+ * Low is over budget, keep its tier under paced playback and through main-thread stalls, and
  * keep a 60 fps clip playing with every VideoFrame closed.
  */
 import { HIDDEN_OBJECT_POSITION } from '../../src/content/overlay';
@@ -110,16 +110,16 @@ interface Recording {
 const recording = (page: import('@playwright/test').Page): Promise<Recording> => page.evaluate(() => (window as unknown as { __rec: Recording }).__rec);
 
 test.describe('automatic downgrade', () => {
-  test('synthetic latency walks Medium -> Low -> Quality 0 while frames keep being presented', async ({ context }) => {
+  test('synthetic latency steps Medium to Low while frames keep being presented', async ({ context }) => {
     const worker = await serviceWorker(context);
     await patchSettings(worker, { qualityLevel: 2, hudEnabled: true });
-    await setDiagnostics(worker, { syntheticGpuLatencyMs: { 'rtx-vsr-medium': 40, 'rtx-vsr-low': 40 } });
+    await setDiagnostics(worker, { syntheticGpuLatencyMs: { 'rtx-vsr-medium': 40 } });
     await context.addInitScript(RECORDER);
     const url = await servePage(context, 'downgrade', playerPage([{ id: 'a', width: 1600, height: 900, clip: 'clip_720p60.webm', loop: true }]));
     const { page, errors } = await openPage(context, url);
     const tabId = await tabIdFor(worker, url);
 
-    // Sample the service worker's telemetry (refreshed about once per second) until Quality 0.
+    // Sample the service worker's telemetry (refreshed about once per second) until Low.
     const samples: SessionTelemetry[] = [];
     await expect
       .poll(
@@ -130,28 +130,28 @@ test.describe('automatic downgrade', () => {
         },
         { timeout: 30000, intervals: [100] },
       )
-      .toBe('bicubic-q0');
-    const atQ0 = samples[samples.length - 1] as SessionTelemetry;
+      .toBe('rtx-vsr-low');
+    const atLow = samples[samples.length - 1] as SessionTelemetry;
 
-    // Quality 0 carries no synthetic latency: it stays, keeps presenting, nothing is throttled.
+    // Low carries no synthetic latency and continues presenting.
     await page.waitForTimeout(3000);
     const end = await onlyVideo(worker, tabId);
     expect(end?.state).toBe('active');
-    expect(end?.telemetry?.activeModel).toBe('bicubic-q0');
-    expect(end!.telemetry!.presentedFrames).toBeGreaterThan(atQ0.presentedFrames + 100);
+    expect(end?.telemetry?.activeModel).toBe('rtx-vsr-low');
+    expect(end!.telemetry!.presentedFrames).toBeGreaterThan(atLow.presentedFrames + 100);
     // Each switch built exactly one new pipeline.
-    expect(end!.telemetry!.pipelineInits).toBe(3);
+    expect(end!.telemetry!.pipelineInits).toBe(2);
 
     // Tier order, as shown by the HUD and as reported to the service worker.
     const rec = await recording(page);
-    expect(rec.models).toEqual(['rtx-vsr-medium', 'rtx-vsr-low', 'bicubic-q0']);
-    expect(samples.map((s) => s.activeModel).filter((m, i, all) => i === 0 || all[i - 1] !== m)).toEqual(['rtx-vsr-medium', 'rtx-vsr-low', 'bicubic-q0']);
+    expect(rec.models).toEqual(['rtx-vsr-medium', 'rtx-vsr-low']);
+    expect(samples.map((s) => s.activeModel).filter((m, i, all) => i === 0 || all[i - 1] !== m)).toEqual(['rtx-vsr-medium', 'rtx-vsr-low']);
     for (let i = 1; i < samples.length; i++) {
       expect((samples[i] as SessionTelemetry).presentedFrames).toBeGreaterThanOrEqual((samples[i - 1] as SessionTelemetry).presentedFrames);
     }
 
     // Frames kept arriving on the canvas under every tier, without a freeze.
-    for (const model of ['rtx-vsr-medium', 'rtx-vsr-low', 'bicubic-q0']) {
+    for (const model of ['rtx-vsr-medium', 'rtx-vsr-low']) {
       const fresh = rec.frames.filter((f) => f.model === model && f.lit && f.changed).length;
       expect(fresh, `fresh canvas frames under ${model}`).toBeGreaterThan(30);
     }
@@ -165,10 +165,10 @@ test.describe('automatic downgrade', () => {
     expect(errors).toEqual([]);
   });
 
-  test('Quality 0 over budget throttles: video restored, gate point 9; a new quality retries', async ({ context }) => {
+  test('Low over budget throttles: video restored, gate point 9; a new quality retries', async ({ context }) => {
     const worker = await serviceWorker(context);
-    await patchSettings(worker, { qualityLevel: 0, hudEnabled: true });
-    await setDiagnostics(worker, { syntheticGpuLatencyMs: { 'bicubic-q0': 80 } });
+    await patchSettings(worker, { qualityLevel: 1, hudEnabled: true });
+    await setDiagnostics(worker, { syntheticGpuLatencyMs: { 'rtx-vsr-low': 80 } });
     await context.addInitScript(RECORDER);
     const url = await servePage(context, 'throttle', playerPage([{ id: 'a', width: 1200, height: 900, clip: 'clip_540p30.webm', loop: true, videoStyle: 'object-position:40% 60%;background:#123456' }]));
     const { page, errors } = await openPage(context, url);
@@ -181,7 +181,7 @@ test.describe('automatic downgrade', () => {
     const v = await onlyVideo(worker, tabId);
     expect([v?.state, v?.point]).toEqual(['ineligible', 9]);
     const rec = await recording(page);
-    expect(rec.models).toEqual(['bicubic-q0']);
+    expect(rec.models).toEqual(['rtx-vsr-low']);
     expect(rec.frames.filter((f) => f.lit && f.changed).length).toBeGreaterThan(30); // it did run first
     expect(await page.evaluate(() => [document.querySelector('video')!.style.objectPosition, document.querySelector('video')!.style.background, document.querySelectorAll('canvas.webgpu-vsr-canvas').length])).toEqual(['40% 60%', 'rgb(18, 52, 86)', 0]);
     // Latched: still throttled a moment later (no session was re-created behind the gate's back).
@@ -191,8 +191,8 @@ test.describe('automatic downgrade', () => {
 
     // Choosing another quality retries the video.
     await setDiagnostics(worker, {});
-    await patchSettings(worker, { qualityLevel: 1 });
-    const t = await waitForTelemetry(worker, tabId, (tel) => tel.activeModel === 'rtx-vsr-low' && tel.presentedFrames > 0);
+    await patchSettings(worker, { qualityLevel: 2 });
+    const t = await waitForTelemetry(worker, tabId, (tel) => tel.activeModel === 'rtx-vsr-medium' && tel.presentedFrames > 0);
     expect(t.pipelineInits).toBe(1);
     await expect.poll(() => pictureHidden(page)).toBe(true);
     expect(errors).toEqual([]);
@@ -262,8 +262,8 @@ test.describe('automatic downgrade', () => {
 
   test('a 60 fps clip keeps playing for more than 5 s with every VideoFrame closed', async ({ context }) => {
     const worker = await serviceWorker(context);
-    // Quality 0 keeps the GPU far inside the 60 fps budget, so the run measures the frame loop alone.
-    await patchSettings(worker, { qualityLevel: 0 });
+    // Use Low to exercise the model pipeline at 60 fps.
+    await patchSettings(worker, { qualityLevel: 1 });
     const url = await servePage(context, 'leak', playerPage([{ id: 'a', width: 1600, height: 900, clip: 'clip_720p60.webm', loop: true }]));
     const { page, errors, inExtension } = await openPageWithExtensionWorld(context, url);
     const tabId = await tabIdFor(worker, url);
@@ -289,7 +289,7 @@ test.describe('automatic downgrade', () => {
     // Service-worker telemetry is up to ~1 s old at either end.
     expect(end.presentedFrames - start.presentedFrames).toBeGreaterThan(50 * (seconds - 2));
     expect(end.fps).toBeGreaterThan(50);
-    expect([end.activeModel, end.pipelineInits]).toEqual(['bicubic-q0', 1]);
+    expect([end.activeModel, end.pipelineInits]).toEqual(['rtx-vsr-low', 1]);
     expect((await onlyVideo(worker, tabId))?.state).toBe('active');
     expect(errors).toEqual([]);
   });

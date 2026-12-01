@@ -1,7 +1,6 @@
 /**
  * Exact resample weights (NUM-1): the table that replaces the in-shader f32-FMA emulation of
- * the PTX `fma.rn.f16x2` chains, and the production resampler on Dawn at a size whose fraction
- * the double-rounded emulation got wrong.
+ * the PTX `fma.rn.f16x2` chains, including the double-rounding edge case.
  */
 import { describe, expect, it } from 'vitest';
 import {
@@ -14,12 +13,10 @@ import {
   halfToBits,
   roundToHalf,
 } from '../../src/pipeline/cubic_weights';
-import { BasicPipeline } from '../../src/pipeline/resample_pipeline';
 import { resampleScale } from '../../src/pipeline/geometry';
-import { cubicWeights, planarFromRgba8, resamplePlanar } from '../reference/ops';
+import { cubicWeights } from '../reference/ops';
 import { halfFromBits as refHalfFromBits } from '../reference/half';
-import { lcg, makeRgba8 } from '../reference/patterns';
-import { nodeGpu, nodeGpuContext, readBack } from '../harness/node_gpu';
+import { lcg } from '../reference/patterns';
 
 const F = Math.fround;
 
@@ -100,113 +97,5 @@ describe('cubic weight table', () => {
     const s = resampleScale(1280, 720, 854, 480).x;
     const c = F(F(194 + 0.5) * s - 0.5);
     expect(Math.f16round(c - Math.floor(c))).toBe(0.022247314453125);
-  });
-});
-
-describe('Quality 0 resampler on Dawn (exact weights)', () => {
-  it('refreshes the shape-specific taps when a resize can reuse the buffer', async () => {
-    const ctx = await nodeGpuContext();
-    const { device } = ctx;
-    const [w, h] = [160, 96];
-    const rgba = makeRgba8(w, h, 2345);
-    const pipe = new BasicPipeline({ storageFormat: ctx.storageFormat, source: 'rgba8', output: 'buffer' });
-    const src = device.createBuffer({ size: rgba.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(src, 0, rgba);
-    let firstBytes = 0;
-    try {
-      for (const [ow, oh] of [[144, 60], [100, 60]]) {
-        await pipe.initialize(device, w, h, ow, oh);
-        firstBytes ||= pipe.memoryBytes();
-        expect(pipe.memoryBytes()).toBe(firstBytes);
-        const out = device.createBuffer({ size: 4 * ow * oh, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-        try {
-          const enc = device.createCommandEncoder();
-          pipe.encodeFrame(enc, { kind: 'rgba8', buffer: src }, { kind: 'buffer', buffer: out });
-          device.queue.submit([enc.finish()]);
-          const got = new Uint8Array(await readBack(device, out, out.size));
-          const sc = resampleScale(w, h, ow, oh);
-          const expected = resamplePlanar(planarFromRgba8(rgba, w, h), w, h, ow, oh, sc.x, sc.y);
-          expect(got).toEqual(expected);
-        } finally {
-          out.destroy();
-        }
-      }
-      expect(firstBytes).toBeLessThan(CUBIC_TABLE_BYTES);
-    } finally {
-      src.destroy();
-      pipe.destroy();
-    }
-  });
-
-  it('is byte-exact against the reference at 1280x720 -> 854x480 (the double-rounded fraction)', async () => {
-    const ctx = await nodeGpuContext();
-    const [w, h, ow, oh] = [1280, 720, 854, 480];
-    const rgba = makeRgba8(w, h, 1234);
-    const pipe = new BasicPipeline({ storageFormat: ctx.storageFormat, source: 'rgba8', output: 'buffer' });
-    await pipe.initialize(ctx.device, w, h, ow, oh);
-    const { device } = ctx;
-    const src = device.createBuffer({ size: rgba.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-    device.queue.writeBuffer(src, 0, rgba);
-    const out = device.createBuffer({ size: 4 * ow * oh, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    const rb = device.createBuffer({ size: 4 * ow * oh, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-    const enc = device.createCommandEncoder();
-    pipe.encodeFrame(enc, { kind: 'rgba8', buffer: src }, { kind: 'buffer', buffer: out });
-    enc.copyBufferToBuffer(out, 0, rb, 0, 4 * ow * oh);
-    device.queue.submit([enc.finish()]);
-    await rb.mapAsync(GPUMapMode.READ);
-    const got = new Uint8Array(rb.getMappedRange().slice(0));
-    rb.unmap();
-    const sc = resampleScale(w, h, ow, oh);
-    const expected = resamplePlanar(planarFromRgba8(rgba, w, h), w, h, ow, oh, sc.x, sc.y);
-    let mismatches = 0;
-    for (let i = 0; i < expected.length; i++) if (got[i] !== expected[i]) mismatches++;
-    expect(mismatches).toBe(0);
-    for (const b of [src, out, rb]) b.destroy();
-    pipe.destroy();
-  });
-});
-
-describe('Quality 0 without shader-f16 on Dawn', () => {
-  it.each([
-    { w: 67, h: 43, ow: 101, oh: 65, products: false },
-    { w: 68, h: 44, ow: 102, oh: 66, products: true },
-  ])('matches the f16 device byte-for-byte (cubic products: $products)', async ({ w, h, ow, oh, products }) => {
-    const ctx = await nodeGpuContext();
-    expect(ctx.hasF16).toBe(true);
-    const adapter = await nodeGpu().requestAdapter();
-    expect(adapter).not.toBeNull();
-    const plain = await adapter!.requestDevice({ requiredFeatures: [] });
-    expect(plain.features.has('shader-f16')).toBe(false);
-    expect(cubicProductTable(w, h, ow, oh) !== null).toBe(products);
-    const rgba = makeRgba8(w, h, 1234);
-    const texture = new BasicPipeline({ storageFormat: 'rgba8unorm', source: 'texture' });
-    const render = async (device: GPUDevice): Promise<Uint8Array> => {
-      const pipe = new BasicPipeline({ storageFormat: 'rgba8unorm', source: 'rgba8', output: 'buffer' });
-      const src = device.createBuffer({ size: rgba.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const out = device.createBuffer({ size: 4 * ow * oh, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      try {
-        await pipe.initialize(device, w, h, ow, oh);
-        device.queue.writeBuffer(src, 0, rgba);
-        const enc = device.createCommandEncoder();
-        pipe.encodeFrame(enc, { kind: 'rgba8', buffer: src }, { kind: 'buffer', buffer: out });
-        device.queue.submit([enc.finish()]);
-        return await readBack(device, out);
-      } finally {
-        pipe.destroy();
-        src.destroy();
-        out.destroy();
-      }
-    };
-    try {
-      await texture.initialize(plain, w, h, ow, oh);
-      const got = await render(plain);
-      const expected = await render(ctx.device);
-      expect(got).toEqual(expected);
-      const sc = resampleScale(w, h, ow, oh);
-      expect(got).toEqual(resamplePlanar(planarFromRgba8(rgba, w, h), w, h, ow, oh, sc.x, sc.y));
-    } finally {
-      texture.destroy();
-      plain.destroy();
-    }
   });
 });

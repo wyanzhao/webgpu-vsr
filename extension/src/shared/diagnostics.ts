@@ -19,7 +19,7 @@ export const DIAGNOSTICS_STORAGE_KEY = 'diagnostics';
 export const MAX_SYNTHETIC_LATENCY_MS = 1000;
 
 export interface Diagnostics {
-  /** Extra milliseconds per frame, keyed by pipeline id ('rtx-vsr-medium', 'rtx-vsr-low', 'bicubic-q0'). */
+  /** Extra milliseconds per frame, keyed by pipeline id ('rtx-vsr-medium', 'rtx-vsr-low'). */
   syntheticGpuLatencyMs: Readonly<Record<string, number>>;
 }
 

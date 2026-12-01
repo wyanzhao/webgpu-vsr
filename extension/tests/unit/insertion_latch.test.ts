@@ -97,7 +97,7 @@ describe('insertion layout latch', () => {
       expect(overlays[0]?.hasInsertionLayoutFailure).toBe(true);
       expect(overlays[0]?.isDestroyed).toBe(true);
       vi.advanceTimersByTime(6000);
-      controller.applySettings({ ...settings, qualityLevel: 0 });
+      controller.applySettings({ ...settings, qualityLevel: 2 });
       vi.advanceTimersByTime(100);
       expect(create).toHaveBeenCalledTimes(1);
       expect(controller.reports().map((report) => report.reason)).toEqual(['unsupported-layout']);
@@ -169,7 +169,7 @@ describe('insertion layout latch', () => {
       expect(parent.children).toEqual([video]);
       expect(controller.reports().map((report) => report.reason)).toEqual(['webgpu-unavailable']);
       vi.advanceTimersByTime(6000);
-      controller.applySettings({ ...settings, qualityLevel: 0 });
+      controller.applySettings({ ...settings, qualityLevel: 2 });
       controller.applySettings({ ...settings, hudEnabled: false });
       controller.applySettings(settings);
       vi.advanceTimersByTime(100);

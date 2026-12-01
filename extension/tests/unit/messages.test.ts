@@ -75,6 +75,7 @@ const frame = (frameId: number, videos: VideoReport[], host = 'example.com'): Fr
 describe('settings and telemetry guards', () => {
   it('isUserSettings requires exact types and ranges', () => {
     expect(isUserSettings(defaultSettings())).toBe(true);
+    expect(isUserSettings({ ...defaultSettings(), qualityLevel: 0 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), qualityLevel: 3 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), sharpness: 1.01 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), enabled: 1 })).toBe(false);

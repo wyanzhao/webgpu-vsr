@@ -15,7 +15,7 @@ function fakeGpu() {
     devices.push(device);
     return device;
   });
-  const gpu = { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU;
+  const gpu = { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU;
   return { gpu, devices, requestDevice };
 }
 

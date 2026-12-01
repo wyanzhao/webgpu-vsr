@@ -3,7 +3,7 @@
 // for a while and prints the extension's own per-video reports from the service worker.
 //
 //   npm run build
-//   node scripts/real_site_check.mjs [--seconds N] [--quality 0|1|2] [--headless] [--dpr N]
+//   node scripts/real_site_check.mjs [--seconds N] [--quality 1|2] [--headless] [--dpr N]
 //                                    [--yt-quality hd720|hd1080|...] URL[#layout] ...
 //
 // --dpr sets the device scale factor (with a 1600x900 viewport; default: the real window).
@@ -33,8 +33,8 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === '--yt-quality') ytQuality = args[++i];
   else urls.push(args[i]);
 }
-if (urls.length === 0 || !(seconds > 0)) {
-  console.error('usage: node scripts/real_site_check.mjs [--seconds N] [--quality 0|1|2] [--headless] URL[#theater|#fullscreen] ...');
+if (urls.length === 0 || !(seconds > 0) || (quality !== null && quality !== 1 && quality !== 2)) {
+  console.error('usage: node scripts/real_site_check.mjs [--seconds N] [--quality 1|2] [--headless] URL[#theater|#fullscreen] ...');
   process.exit(2);
 }
 

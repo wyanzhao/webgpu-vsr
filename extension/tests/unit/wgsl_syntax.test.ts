@@ -36,12 +36,8 @@ async function allSpecs(): Promise<Map<string, ShaderSpec>> {
           }
     }
   }
-  for (const source of ['texture', 'rgba8'] as const) {
-    for (const output of OUTPUTS) for (const storageFormat of FORMATS) {
-      add({ kind: 'resample', source, output, storageFormat });
-      add({ kind: 'resample', source, output, storageFormat, lanczos: true });
-      add({ kind: 'resample', source, output, storageFormat, lanczos: true, lanczos2x: true });
-    }
+  for (const output of OUTPUTS) for (const storageFormat of FORMATS) {
+    for (const cubicProducts of [false, true]) add({ kind: 'resample', output, storageFormat, cubicProducts: cubicProducts || undefined });
   }
   return specs;
 }
@@ -53,7 +49,7 @@ describe('WGSL compilation on Dawn/Metal', () => {
   beforeAll(async () => {
     const ctx = await nodeGpuContext();
     device = ctx.device;
-    expect(ctx.hasF16).toBe(true);
+    expect(device.features.has('shader-f16')).toBe(true);
     specs = await allSpecs();
   });
 
@@ -61,7 +57,7 @@ describe('WGSL compilation on Dawn/Metal', () => {
     const kinds = new Map<string, number>();
     for (const s of specs.values()) kinds.set(s.kind, (kinds.get(s.kind) ?? 0) + 1);
     expect(kinds.get('fold')).toBe(SOURCES.length * 2); // x2: cat0 strides of low and medium
-    expect(kinds.get('resample')).toBe(7 * OUTPUTS.length * FORMATS.length); // cubic planar and three filter variants for texture/rgba8
+    expect(kinds.get('resample')).toBe(2 * OUTPUTS.length * FORMATS.length); // fraction table and product table
     expect(kinds.get('head')).toBeGreaterThanOrEqual(2 * SOURCES.length * 2);
     expect(kinds.get('conv')).toBeGreaterThan(20);
   });
@@ -70,7 +66,7 @@ describe('WGSL compilation on Dawn/Metal', () => {
     let compiled = 0;
     for (const [key, spec] of specs) {
       const code = buildShader(spec);
-      expect(code.startsWith('enable f16;')).toBe(spec.kind !== 'resample' || spec.source === 'planar');
+      expect(code.startsWith('enable f16;')).toBe(true);
       device.pushErrorScope('validation');
       const module = device.createShaderModule({ label: key, code });
       const info = await module.getCompilationInfo();
@@ -86,7 +82,7 @@ describe('WGSL compilation on Dawn/Metal', () => {
   }, 120000);
 
   it('the compiler is real: an invalid module reports errors', async () => {
-    const module = device.createShaderModule({ code: buildShader({ kind: 'resample', source: 'planar', output: 'buffer', storageFormat: 'bgra8unorm' }).replace('fn main(', 'fn main(((') });
+    const module = device.createShaderModule({ code: buildShader({ kind: 'resample', output: 'buffer', storageFormat: 'bgra8unorm' }).replace('fn main(', 'fn main(((') });
     const info = await module.getCompilationInfo();
     expect(info.messages.filter((m) => m.type === 'error').length).toBeGreaterThan(0);
   });
@@ -124,18 +120,8 @@ describe('template preprocessor', () => {
 });
 
 describe('resample shader feature requirements', () => {
-  it.each(['texture', 'rgba8'] as const)('Quality 0 %s has no f16 types or extension', (source) => {
-    for (const output of OUTPUTS) {
-      const code = buildShader({ kind: 'resample', source, output, storageFormat: 'rgba8unorm' });
-      expect(code).not.toMatch(/^enable f16;/m);
-      expect(code.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, '')).not.toMatch(/\bf16\b/);
-      expect(code).toContain('CUBIC: array<u32>');
-      expect(code).toContain('unpack2x16float(CUBIC[i])');
-    }
-  });
-
   it('the planar VSR resample still enables f16 for storage', () => {
-    const code = buildShader({ kind: 'resample', source: 'planar', output: 'buffer', storageFormat: 'rgba8unorm' });
+    const code = buildShader({ kind: 'resample', output: 'buffer', storageFormat: 'rgba8unorm' });
     expect(code.startsWith('enable f16;')).toBe(true);
     expect(code).toContain('SRC_PLANAR: array<f16>');
   });

@@ -4,7 +4,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import { FrameRing, RING_SLOTS } from '../../src/pipeline/ring';
-import { GpuDeviceManager, RECOVERY_BASE_DELAY_MS, allowedQualities, effectiveQuality } from '../../src/pipeline/device';
+import { GpuDeviceManager, RECOVERY_BASE_DELAY_MS, WebGpuUnavailableError } from '../../src/pipeline/device';
 import { nodeGpuContext } from '../harness/node_gpu';
 
 /** A compute pass that does measurable work (so timestamps differ). */
@@ -148,7 +148,7 @@ describe('GpuDeviceManager', () => {
     const [a, b] = await Promise.all([m.acquire(), m.acquire()]);
     expect(a).toBe(b);
     expect(f.devices).toHaveLength(1);
-    expect(a.hasF16 && a.hasTimestamps).toBe(true);
+    expect(a.device.features.has('shader-f16') && a.hasTimestamps).toBe(true);
     expect(a.storageFormat).toBe('bgra8unorm');
     m.release();
     expect(f.devices[0].destroyed).toBe(false);
@@ -157,14 +157,21 @@ describe('GpuDeviceManager', () => {
     expect(m.current).toBeNull();
   });
 
-  it('falls back to rgba8unorm storage and Quality 0 without bgra8unorm-storage / shader-f16', async () => {
-    const m = new GpuDeviceManager({ gpu: fakeGpu({ features: ['timestamp-query'] }).gpu });
+  it('uses rgba8unorm storage when only the model feature is available', async () => {
+    const m = new GpuDeviceManager({ gpu: fakeGpu({ features: ['shader-f16'] }).gpu });
     const ctx = await m.acquire();
     expect(ctx.storageFormat).toBe('rgba8unorm');
-    expect(ctx.hasF16).toBe(false);
-    expect(allowedQualities(ctx)).toEqual(['quality0_bicubic']);
-    expect(effectiveQuality(ctx, 'medium')).toBe('quality0_bicubic');
-    expect(effectiveQuality({ hasF16: true }, 'medium')).toBe('medium');
+    expect(ctx.hasTimestamps).toBe(false);
+    m.release();
+  });
+
+  it('rejects an adapter without shader-f16 before requesting a device', async () => {
+    const f = fakeGpu({ features: ['timestamp-query'] });
+    const m = new GpuDeviceManager({ gpu: f.gpu });
+    await expect(m.acquire()).rejects.toThrow(WebGpuUnavailableError);
+    expect(f.devices).toHaveLength(0);
+    expect(m.current).toBeNull();
+    expect(m.referenceCount).toBe(0);
   });
 
   it('re-acquires after an unexpected loss with exponential backoff from 1000 ms', async () => {

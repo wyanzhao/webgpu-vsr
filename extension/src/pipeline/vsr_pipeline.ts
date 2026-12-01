@@ -15,6 +15,7 @@ import {
   encodeFrameParams,
   encodeLayerParams,
   getComputePipeline,
+  resampleParams,
   type ConvSpec,
   type FoldSpec,
   type HeadSpec,
@@ -22,7 +23,6 @@ import {
   type ResampleSpec,
   type ShaderSpec,
 } from './shader_source';
-import { resampleGroups, resampleParams, sourceResource, targetResource } from './resample_pipeline';
 import type { FrameSource, FrameTarget, ModelId, OutputKind, SRComputePipeline, SourceKind } from './types';
 import { FOLD_CHANNELS, MODEL_CHANNELS, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
 import { loadWeightBundle, uploadWeightBundle, vec4Offset } from '../weights/loader';
@@ -52,6 +52,14 @@ export interface VsrPipelineOptions {
 export function defaultWeightsBaseUrl(): string {
   const rt = (globalThis as { chrome?: { runtime?: { getURL?: (p: string) => string } } }).chrome?.runtime;
   return rt?.getURL ? rt.getURL('weights/') : '/weights/';
+}
+
+function sourceResource(source: FrameSource): GPUBindingResource {
+  return source.kind === 'texture' ? source.texture : { buffer: source.buffer };
+}
+
+function targetResource(target: FrameTarget): GPUBindingResource {
+  return target.kind === 'canvas' ? target.view : { buffer: target.buffer };
 }
 
 export type BufferRef = VsrBufferName | 'weights';
@@ -119,7 +127,7 @@ export class VsrPipeline implements SRComputePipeline {
   }
 
   async initialize(device: GPUDevice, inWidth: number, inHeight: number, outWidth: number, outHeight: number): Promise<void> {
-    if (!device.features.has('shader-f16')) throw new Error('VSR models require the shader-f16 feature (use Quality 0)');
+    if (!device.features.has('shader-f16')) throw new Error('RTX VSR requires the shader-f16 feature');
     if (this.device !== device) {
       this.releaseGpu();
       this.device = device;
@@ -482,10 +490,10 @@ export function buildVsrProgram(
       : [L[0].width / 8, L[0].height / 8],
   });
   if (!plan.direct) {
-    const spec: ResampleSpec = { kind: 'resample', source: 'planar', output, storageFormat, cubicProducts: cubicProducts || undefined };
+    const spec: ResampleSpec = { kind: 'resample', output, storageFormat, cubicProducts: cubicProducts || undefined };
     const ow = plan.output.width;
     const oh = plan.output.height;
-    steps.push({ label: 'resample', spec, params: resampleParams(2 * W, 2 * H, 2 * W, ow, oh), groups: resampleGroups(ow, oh) });
+    steps.push({ label: 'resample', spec, params: resampleParams(2 * W, 2 * H, ow, oh), groups: [Math.ceil(ow / 32), Math.ceil(oh / 8)] });
   }
   if (steps.length !== vsrDispatchCount(plan.direct)) {
     throw new Error(`internal: unexpected dispatch count ${steps.length}`);

@@ -236,7 +236,7 @@ test.describe('extension load', () => {
     await expect(page.locator('#enabled')).toBeChecked();
     await expect(page.locator('#hud')).not.toBeChecked();
     await expect(page.locator('#quality')).toHaveValue('1');
-    await expect(page.locator('#quality option')).toHaveText(['Medium', 'Low', 'Basic']);
+    await expect(page.locator('#quality option')).toHaveText(['Medium', 'Low']);
     await expect(page.locator('#sharpness')).toHaveValue('0.25');
     await expect(page.locator('#status')).not.toHaveText('…');
     const logo = await page.locator('.logo').evaluate((img: HTMLImageElement) => img.naturalWidth);

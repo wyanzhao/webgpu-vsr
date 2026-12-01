@@ -56,22 +56,22 @@ describe('formatHudLines', () => {
     expect(lines[4]).toBe('FPS   24.0 · dropped 0');
   });
 
-  it('ineligible: shows the failing point and reason, no metrics', () => {
+  it('labels a smaller player separately from the source and actual VSR output', () => {
     const lines = formatHudLines(
-      report({ state: 'ineligible', point: 5, reason: 'no-upscale-needed', reasonText: 'Display size is less than 1.15x the source resolution', sourceWidth: 1920, sourceHeight: 1080, telemetry: null }),
+      report({ state: 'ineligible', point: 5, reason: 'no-upscale-needed', reasonText: 'Display size is less than 1.15x the source resolution', sourceWidth: 1920, sourceHeight: 1080, targetWidth: 1486, targetHeight: 836, telemetry: null }),
     );
     expect(lines).toEqual([
       'WebGPU VSR · OFF · [5] Display size is less than 1.15x the source resolution',
-      'Res   1920×1080 → 1920×1080 target',
+      'Source 1920×1080',
+      'Player target 1486×836 px',
+      'VSR output –',
       'Model –',
-      'GPU   –',
-      'FPS   –',
     ]);
   });
 
   it('eligible without a session and error states', () => {
     expect(formatHudLines(report({ state: 'eligible', telemetry: null }))[0]).toBe('WebGPU VSR · ELIGIBLE · starting');
-    expect(formatHudLines(report({ state: 'eligible', telemetry: null, targetWidth: 0, targetHeight: 0 }))[1]).toBe('Res   960×540 → – target');
+    expect(formatHudLines(report({ state: 'eligible', telemetry: null, targetWidth: 0, targetHeight: 0 }))[2]).toBe('Player target –');
     expect(formatHudLines(report({ state: 'error', telemetry: null, error: 'GPU device lost' }))[0]).toBe('WebGPU VSR · ERROR · GPU device lost');
   });
 

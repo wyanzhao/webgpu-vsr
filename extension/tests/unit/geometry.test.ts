@@ -63,27 +63,22 @@ describe('presentation ceiling and output decision', () => {
   });
 
   it('presents the internal image directly when the target covers 2W x 2H', () => {
-    expect(decideOutput(960, 540, 1920, 1080, false)).toEqual({ width: 1920, height: 1080, mode: 'direct' });
+    expect(decideOutput(960, 540, 1920, 1080)).toEqual({ width: 1920, height: 1080, mode: 'direct' });
     // target larger than the internal image: compositor scales the 2x image
-    expect(decideOutput(640, 360, 1920, 1080, false)).toEqual({ width: 1280, height: 720, mode: 'direct' });
+    expect(decideOutput(640, 360, 1920, 1080)).toEqual({ width: 1280, height: 720, mode: 'direct' });
   });
 
   it('resamples when the internal image exceeds the clamped target', () => {
-    expect(decideOutput(1280, 720, 1920, 1080, false)).toEqual({ width: 1920, height: 1080, mode: 'resample' });
+    expect(decideOutput(1280, 720, 1920, 1080)).toEqual({ width: 1920, height: 1080, mode: 'resample' });
     // 1080p source on a 5K display: 3840x2160 internal fits the 4K ceiling exactly
-    expect(decideOutput(1920, 1080, 5120, 2880, false)).toEqual({ width: 3840, height: 2160, mode: 'direct' });
-    expect(decideOutput(1920, 1080, 3456, 1944, false)).toEqual({ width: 3456, height: 1944, mode: 'resample' });
+    expect(decideOutput(1920, 1080, 5120, 2880)).toEqual({ width: 3840, height: 2160, mode: 'direct' });
+    expect(decideOutput(1920, 1080, 3456, 1944)).toEqual({ width: 3456, height: 1944, mode: 'resample' });
     // 720p on a Retina player of 2560x1440 device px is now presented directly
-    expect(decideOutput(1280, 720, 2560, 1440, false)).toEqual({ width: 2560, height: 1440, mode: 'direct' });
-    expect(decideOutput(960, 540, 1600, 900, false)).toEqual({ width: 1600, height: 900, mode: 'resample' });
+    expect(decideOutput(1280, 720, 2560, 1440)).toEqual({ width: 2560, height: 1440, mode: 'direct' });
+    expect(decideOutput(960, 540, 1600, 900)).toEqual({ width: 1600, height: 900, mode: 'resample' });
+    expect(decideOutput(2560, 1440, 3840, 2160)).toEqual({ width: 3840, height: 2160, mode: 'resample' });
     // one axis short is enough to require resampling
-    expect(decideOutput(960, 540, 1920, 1000, false).mode).toBe('resample');
-  });
-
-  it('quality 0 always resamples the source to the target', () => {
-    expect(decideOutput(960, 540, 1920, 1080, true)).toEqual({ width: 1920, height: 1080, mode: 'resample' });
-    expect(decideOutput(1920, 1080, 3840, 2160, true)).toEqual({ width: 3840, height: 2160, mode: 'resample' });
-    expect(decideOutput(1920, 1080, 5120, 2880, true)).toEqual({ width: 3840, height: 2160, mode: 'resample' });
+    expect(decideOutput(960, 540, 1920, 1000).mode).toBe('resample');
   });
 
   it('identifies the direct path from in/out sizes', () => {

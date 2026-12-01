@@ -1,8 +1,7 @@
 import { afterAll, describe, expect, it } from 'vitest';
-import { GpuMemoryLedger, UNIFORM_SLOT_BYTES, bufferSize, planBicubicMemory, planFits, planVsrMemory, vsrDispatchCount } from '../../src/pipeline/memory';
+import { GpuMemoryLedger, UNIFORM_SLOT_BYTES, bufferSize, planFits, planVsrMemory, vsrDispatchCount } from '../../src/pipeline/memory';
 import { CUBIC_TABLE_BYTES, cubicProductTable } from '../../src/pipeline/cubic_weights';
 import { VsrPipeline } from '../../src/pipeline/vsr_pipeline';
-import { BasicPipeline } from '../../src/pipeline/resample_pipeline';
 import { FrameRing } from '../../src/pipeline/ring';
 import type { ModelId } from '../../src/pipeline/types';
 import { nodeBundle, nodeGpuContext } from '../harness/node_gpu';
@@ -116,41 +115,5 @@ describe('real pipeline allocations (Dawn)', () => {
     const products = cubicProductTable(2560, 1440, 1920, 1080)!;
     expect(products.byteLength).toBeLessThan(CUBIC_TABLE_BYTES);
     expect(pipe.memoryBytes()).toBe(planVsrMemory('low', 1280, 720, 1920, 1080, products.byteLength).activationBytes + WEIGHT_BYTES.low);
-  });
-
-  it('Quality 0 owns a single uniform slot and the cubic weight table', async () => {
-    const ctx = await nodeGpuContext();
-    const q0 = new BasicPipeline({ storageFormat: ctx.storageFormat, cubicProducts: false });
-    await q0.initialize(ctx.device, 960, 540, 1920, 1080);
-    expect(planBicubicMemory()).toEqual([
-      { name: 'params', bytes: UNIFORM_SLOT_BYTES },
-      { name: 'cubic', bytes: CUBIC_TABLE_BYTES },
-    ]);
-    expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + CUBIC_TABLE_BYTES);
-    expect(q0.scaleFactor).toBe(2);
-    await q0.initialize(ctx.device, 1280, 720, 1600, 900); // same device: nothing reallocated
-    expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + CUBIC_TABLE_BYTES);
-    q0.destroy();
-    expect(q0.memoryBytes()).toBe(0);
-  });
-
-  it('reuses the uniform and accounts for each Basic filter across geometry changes', async () => {
-    const ctx = await nodeGpuContext();
-    const q0 = new BasicPipeline({ storageFormat: ctx.storageFormat, lanczosUpscale: true });
-    try {
-      await q0.initialize(ctx.device, 960, 540, 1920, 1080);
-      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES);
-      await q0.initialize(ctx.device, 960, 540, 1600, 900);
-      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + 32 * (1600 + 900));
-      await q0.initialize(ctx.device, 960, 540, 900, 500);
-      const products = cubicProductTable(960, 540, 900, 500)!;
-      expect(products.byteLength).toBeLessThan(CUBIC_TABLE_BYTES);
-      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + products.byteLength);
-      await q0.initialize(ctx.device, 960, 540, 1920, 1080);
-      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES);
-    } finally {
-      q0.destroy();
-    }
-    expect(q0.memoryBytes()).toBe(0);
   });
 });

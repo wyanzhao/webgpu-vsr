@@ -59,12 +59,12 @@ describe('defaults', () => {
 
 describe('field coercion', () => {
   it('quality: rounds, clamps to 0..2, rejects non-numbers', () => {
-    expect(coerceQualityLevel(0)).toBe(0);
+    expect(coerceQualityLevel(0)).toBe(1);
     expect(coerceQualityLevel(2)).toBe(2);
     expect(coerceQualityLevel(1.4)).toBe(1);
     expect(coerceQualityLevel(1.6)).toBe(2);
     expect(coerceQualityLevel(7)).toBe(2);
-    expect(coerceQualityLevel(-3)).toBe(0);
+    expect(coerceQualityLevel(-3)).toBe(1);
     expect(coerceQualityLevel('2')).toBeNull();
     expect(coerceQualityLevel(Number.NaN)).toBeNull();
     expect(coerceQualityLevel(Infinity)).toBeNull();
@@ -196,22 +196,32 @@ describe('storage helpers', () => {
     expect(area.data[SETTINGS_STORAGE_KEY]).toEqual(defaultSettings());
   });
 
+  it('migrates the removed quality to Low and preserves other stored preferences', async () => {
+    const area = new MemoryArea();
+    const preferences = { ...defaultSettings(), sharpness: 0.7, hudEnabled: true, siteOverrides: { 'example.com': false } };
+    area.data[SETTINGS_STORAGE_KEY] = { ...preferences, qualityLevel: 0 };
+    expect(await loadSettings(area)).toEqual(preferences);
+    expect(await initializeSettings(area)).toEqual({ settings: preferences, wrote: true });
+    expect(area.data[SETTINGS_STORAGE_KEY]).toEqual(preferences);
+    expect(await initializeSettings(area)).toEqual({ settings: preferences, wrote: false });
+  });
+
   it('SerialQueue keeps concurrent read-modify-writes from losing updates', async () => {
     const area = new MemoryArea();
     const queue = new SerialQueue();
     await Promise.all([
       queue.run(() => saveSettings({ enabled: false }, area)),
-      queue.run(() => saveSettings({ qualityLevel: 0 }, area)),
+      queue.run(() => saveSettings({ qualityLevel: 2 }, area)),
       queue.run(() => saveSettings({ siteOverrides: { 'x.com': true } }, area)),
     ]);
-    expect(await loadSettings(area)).toEqual({ ...defaultSettings(), enabled: false, qualityLevel: 0, siteOverrides: { 'x.com': true } });
+    expect(await loadSettings(area)).toEqual({ ...defaultSettings(), enabled: false, qualityLevel: 2, siteOverrides: { 'x.com': true } });
   });
 
   it('without serialisation the same concurrent writes do lose updates (negative control)', async () => {
     const area = new MemoryArea();
-    await Promise.all([saveSettings({ enabled: false }, area), saveSettings({ qualityLevel: 0 }, area)]);
+    await Promise.all([saveSettings({ enabled: false }, area), saveSettings({ qualityLevel: 2 }, area)]);
     const s = await loadSettings(area);
-    expect(s.enabled === false && s.qualityLevel === 0).toBe(false);
+    expect(s.enabled === false && s.qualityLevel === 2).toBe(false);
   });
 
   it('SerialQueue continues after a failing task', async () => {

@@ -332,7 +332,6 @@ test.describe('GPU session overlay', () => {
     const hud = page.locator('#a .webgpu-vsr-hud');
     let lastInits = 0;
     for (const [level, model] of [
-      [0, 'bicubic-q0'],
       [2, 'rtx-vsr-medium'],
       [1, 'rtx-vsr-low'],
     ] as const) {

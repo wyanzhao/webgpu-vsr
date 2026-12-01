@@ -44,11 +44,10 @@ const B60 = 1000 / 60; // 16.666... ms
 
 describe('tier helpers', () => {
   it('orders tiers lightest first and steps down one at a time', () => {
-    expect(TIER_ORDER).toEqual(['quality0_bicubic', 'low', 'medium']);
-    expect(tierRank('medium')).toBe(2);
+    expect(TIER_ORDER).toEqual(['low', 'medium']);
+    expect(tierRank('medium')).toBe(1);
     expect(lowerTier('medium')).toBe('low');
-    expect(lowerTier('low')).toBe('quality0_bicubic');
-    expect(lowerTier('quality0_bicubic')).toBeNull();
+    expect(lowerTier('low')).toBeNull();
   });
 });
 
@@ -157,7 +156,7 @@ describe('BudgetController: sustained violation', () => {
     }
   });
 
-  it('downgrades when most frames miss their slot with heavy GPU work (deadline misses)', () => {
+  it('throttles Low when most frames miss their slot with heavy GPU work (deadline misses)', () => {
     const c = new BudgetController('low');
     c.setFrameRate(60);
     feed(c, 'low', 12.5, 30, 13.7); // warm-up
@@ -167,7 +166,7 @@ describe('BudgetController: sustained violation', () => {
       const e = c.recordSample('low', late ? S(15, 40) : S(12.5, 13.7));
       if (e) events.push(e);
     }
-    expect(events).toEqual([{ type: 'downgrade', from: 'low', to: 'quality0_bicubic', cause: 'budget' }]);
+    expect(events).toEqual([{ type: 'throttle', tier: 'low', cause: 'budget' }]);
   });
 
   it('half or fewer late frames in the window never accumulate violations', () => {
@@ -182,8 +181,8 @@ describe('BudgetController: sustained violation', () => {
   });
 
   it('light frames delayed by a busy main thread never count (GPU time under 70 %)', () => {
-    const c = new BudgetController('quality0_bicubic');
-    expect(feed(c, 'quality0_bicubic', 1.8, 2000, 45)).toEqual([]);
+    const c = new BudgetController('low');
+    expect(feed(c, 'low', 1.8, 2000, 45)).toEqual([]);
     expect(c.throttled).toBe(false);
   });
 
@@ -216,17 +215,17 @@ describe('BudgetController: sustained violation', () => {
     expect(c.violationCount).toBe(0);
     expect(c.stats().samples).toBe(30);
     expect(feed(c, 'low', 30, 59)).toEqual([]);
-    expect(feed(c, 'low', 30, 1)).toEqual([{ type: 'downgrade', from: 'low', to: 'quality0_bicubic', cause: 'budget' }]);
+    expect(feed(c, 'low', 30, 1)).toEqual([{ type: 'throttle', tier: 'low', cause: 'budget' }]);
   });
 
-  it('throttles when Quality 0 is still over budget, and then ignores everything', () => {
-    const c = new BudgetController('quality0_bicubic');
-    expect(feed(c, 'quality0_bicubic', 30, 89)).toEqual([]);
-    expect(c.recordSample('quality0_bicubic', S(30))).toEqual({ type: 'throttle', tier: 'quality0_bicubic', cause: 'budget' });
+  it('throttles when Low is still over budget, and then ignores everything', () => {
+    const c = new BudgetController('low');
+    expect(feed(c, 'low', 30, 89)).toEqual([]);
+    expect(c.recordSample('low', S(30))).toEqual({ type: 'throttle', tier: 'low', cause: 'budget' });
     expect(c.throttled).toBe(true);
-    expect(c.tier).toBe('quality0_bicubic');
-    expect(feed(c, 'quality0_bicubic', 30, 200)).toEqual([]);
-    c.frameSubmitted(1, 'quality0_bicubic', 0);
+    expect(c.tier).toBe('low');
+    expect(feed(c, 'low', 30, 200)).toEqual([]);
+    c.frameSubmitted(1, 'low', 0);
     expect(c.inFlight).toBe(0);
     expect(observe(c, 0, 10_000)).toEqual([]);
     expect(c.ringFull(0)).toBeNull();
@@ -253,9 +252,7 @@ describe('BudgetController: timeout watchdog', () => {
     // the stuck frame keeps its place; the next step needs another full period without progress
     expect(c.watchdogWaitedMs).toBe(0);
     expect(observe(c, 1251, 1501)).toEqual([]);
-    expect(c.checkWatchdog(1502)).toEqual({ type: 'downgrade', from: 'low', to: 'quality0_bicubic', cause: 'timeout' });
-    expect(observe(c, 1502, 1752)).toEqual([]);
-    expect(c.checkWatchdog(1753)).toEqual({ type: 'throttle', tier: 'quality0_bicubic', cause: 'timeout' });
+    expect(c.checkWatchdog(1502)).toEqual({ type: 'throttle', tier: 'low', cause: 'timeout' });
     expect(c.throttled).toBe(true);
     expect(c.nextWatchdogCheck()).toBeNull();
   });
@@ -341,7 +338,7 @@ describe('BudgetController: timeout watchdog', () => {
     expect(c.frameCompleted(2, 200, S(30))).toEqual({ type: 'downgrade', from: 'medium', to: 'low', cause: 'budget' });
     expect(c.watchdogWaitedMs).toBe(200); // frame 1 is still the head and keeps its clock
     expect(c.checkWatchdog(250)).toBeNull();
-    expect(c.checkWatchdog(251)).toEqual({ type: 'downgrade', from: 'low', to: 'quality0_bicubic', cause: 'timeout' });
+    expect(c.checkWatchdog(251)).toEqual({ type: 'throttle', tier: 'low', cause: 'timeout' });
   });
 
   it('downgrades after 15 consecutive ring-full drops; a free slot resets the streak', () => {
@@ -353,9 +350,8 @@ describe('BudgetController: timeout watchdog', () => {
     expect(c.ringFull(14)).toEqual({ type: 'downgrade', from: 'medium', to: 'low', cause: 'ring-full' });
     expect(c.ringFullCount).toBe(0);
     for (let i = 0; i < 14; i++) c.ringFull(i);
-    expect(c.ringFull(20)).toEqual({ type: 'downgrade', from: 'low', to: 'quality0_bicubic', cause: 'ring-full' });
-    for (let i = 0; i < 14; i++) c.ringFull(i);
-    expect(c.ringFull(30)).toEqual({ type: 'throttle', tier: 'quality0_bicubic', cause: 'ring-full' });
+    expect(c.ringFull(20)).toEqual({ type: 'throttle', tier: 'low', cause: 'ring-full' });
+    expect(c.throttled).toBe(true);
   });
 
   it('abandonInFlight forgets frames of a lost device but keeps the tier', () => {
@@ -386,7 +382,7 @@ describe('BudgetController: never above the user ceiling', () => {
       for (let step = 0; step < 20000; step++) {
         now += rand() * 20;
         const r = rand();
-        const anyTier = TIER_ORDER[Math.floor(rand() * 3)] as QualityTier;
+        const anyTier = TIER_ORDER[Math.floor(rand() * TIER_ORDER.length)] as QualityTier;
         if (r < 0.4) c.recordSample(anyTier, S(rand() * 60, rand() * 60));
         else if (r < 0.6) {
           c.frameSubmitted(++token, anyTier, now);
@@ -413,7 +409,6 @@ describe('BudgetController: never above the user ceiling', () => {
     const c = new BudgetController('medium');
     feed(c, 'medium', 30, 90);
     feed(c, 'low', 30, 90);
-    feed(c, 'quality0_bicubic', 30, 90);
     expect(c.throttled).toBe(true);
     c.reset();
     expect([c.tier, c.ceiling, c.throttled, c.violationCount]).toEqual(['medium', 'medium', false, 0]);

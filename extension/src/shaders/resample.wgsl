@@ -1,6 +1,5 @@
 // Catmull-Rom (a = -0.5) resample-and-compose, dlpp_ResampleAndComposeFP16E
-// (semantics/resample.ptx). Source: planar FP16 RGB (VSR internal image) or, for Quality 0,
-// the layout-1 preprocess H(R), H(G), H(B) of the source frame evaluated per tap.
+// (semantics/resample.ptx). Source: the VSR model's planar FP16 RGB output.
 //
 //   c = fma(u + 0.5, scale, -0.5), taps floor(c)-1 .. floor(c)+2 clamped to [0, valid-1]
 //   t = half(c - floor(c)); P-1, P0, P1, P2 by the PTX half-FMA chains
@@ -18,7 +17,6 @@
 // P.out_w/out_h = output size, P.f0/f1 = scale x/y.
 
 @group(0) @binding(0) var<uniform> P: LayerParams;
-#if !LANCZOS
 @group(0) @binding(3) var<storage, read> CUBIC: array<u32>;
 
 #if CUBIC_PRODUCTS
@@ -35,7 +33,6 @@ fn cubic_weights(t: f32) -> vec4<f32> {
   return vec4<f32>(unpack2x16float(CUBIC[i]), unpack2x16float(CUBIC[i + 1u]));
 }
 #endif
-#endif
 
 // round-half-up of s >= 0, identical to add.rz(s, 0.5) followed by truncation:
 // floor(s) + (frac(s) >= 0.5), where s - floor(s) is exact.
@@ -48,7 +45,6 @@ fn to_bytes(acc: vec3<f32>) -> vec3<f32> {
   return round_half_up(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
 }
 
-#if !LANCZOS
 @compute @workgroup_size(32, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
   if (gid.x >= P.out_w || gid.y >= P.out_h) {
@@ -95,4 +91,3 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 #endif
   store_out(gid.x, gid.y, to_bytes(acc));
 }
-#endif

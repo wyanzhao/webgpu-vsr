@@ -6,9 +6,9 @@
  */
 import { GpuDeviceManager, configureCanvas, createGpuContext } from '../../src/pipeline/device';
 import { FrameRing } from '../../src/pipeline/ring';
-import { BasicPipeline } from '../../src/pipeline/resample_pipeline';
+import { cubicProductTable, cubicWeightTable } from '../../src/pipeline/cubic_weights';
 import { VsrPipeline } from '../../src/pipeline/vsr_pipeline';
-import { encodeLayerParams, getComputePipeline, type ConvSpec, type LayerParamsData } from '../../src/pipeline/shader_source';
+import { encodeLayerParams, getComputePipeline, resampleParams, type ConvSpec, type LayerParamsData } from '../../src/pipeline/shader_source';
 import type { VsrBufferName } from '../../src/pipeline/memory';
 import type { GpuContext, ModelId, OutputKind } from '../../src/pipeline/types';
 import { createWeightBundle, loadWeightBundle, sha256Hex } from '../../src/weights/loader';
@@ -185,24 +185,34 @@ async function runConv(args: RunConvArgs) {
   });
 }
 
-/** Quality 0 buffer variant: RGBA8 source -> packed RGBA8 output. */
-async function runBicubic(args: { width: number; height: number; outWidth: number; outHeight: number; data: string }) {
-  const ctx = await gpuContext();
-  const { device } = ctx;
+/** Run the model's output resampler on a known planar FP16 image. */
+async function runResample(args: { width: number; height: number; outWidth: number; outHeight: number; data: string; cubicProducts: boolean }) {
+  const { device, storageFormat } = await gpuContext();
+  const { width, height, outWidth, outHeight } = args;
+  const products = args.cubicProducts ? cubicProductTable(width, height, outWidth, outHeight) : null;
   return withValidation(device, async () => {
-    const pipe = new BasicPipeline({ storageFormat: ctx.storageFormat, source: 'rgba8', output: 'buffer' });
-    await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
+    const pipe = await getComputePipeline(device, { kind: 'resample', output: 'buffer', storageFormat, cubicProducts: !!products });
+    const uniform = encodeLayerParams(resampleParams(width, height, outWidth, outHeight));
+    const params = device.createBuffer({ size: uniform.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(params, 0, uniform);
     const src = storageBuffer(device, fromBase64(args.data));
-    const out = device.createBuffer({ size: 4 * args.outWidth * args.outHeight, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-    const enc = device.createCommandEncoder();
-    pipe.encodeFrame(enc, { kind: 'rgba8', buffer: src }, { kind: 'buffer', buffer: out });
-    device.queue.submit([enc.finish()]);
-    const output = toBase64(await readBack(device, out));
-    const result = { output, memoryBytes: pipe.memoryBytes(), scaleFactor: pipe.scaleFactor };
-    pipe.destroy();
-    src.destroy();
-    out.destroy();
-    return result;
+    const out = device.createBuffer({ size: 4 * outWidth * outHeight, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+    const cubic = storageBuffer(device, new Uint8Array((products ?? cubicWeightTable()).buffer));
+    try {
+      const enc = device.createCommandEncoder();
+      const pass = enc.beginComputePass();
+      pass.setPipeline(pipe);
+      pass.setBindGroup(0, device.createBindGroup({
+        layout: pipe.getBindGroupLayout(0),
+        entries: [params, src, out, cubic].map((buffer, binding) => ({ binding, resource: { buffer } })),
+      }));
+      pass.dispatchWorkgroups(Math.ceil(outWidth / 32), Math.ceil(outHeight / 8));
+      pass.end();
+      device.queue.submit([enc.finish()]);
+      return toBase64(await readBack(device, out));
+    } finally {
+      for (const buffer of [params, src, out, cubic]) buffer.destroy();
+    }
   });
 }
 
@@ -239,13 +249,12 @@ async function readTexture(device: GPUDevice, texture: GPUTexture): Promise<Uint
 }
 
 export interface ProductionArgs {
-  pipeline: ModelId | 'q0';
+  pipeline: ModelId;
   width: number;
   height: number;
   outWidth: number;
   outHeight: number;
   rgba: string;
-  lanczosUpscale?: boolean | 'generic';
   sharpness?: number;
   bypassZeroGain?: boolean;
   optimizedKernels?: boolean;
@@ -269,12 +278,12 @@ async function runProduction(args: ProductionArgs) {
     const gctx = canvas.getContext('webgpu');
     if (!gctx) throw new Error('no webgpu canvas context');
     configureCanvas(gctx, ctx, GPUTextureUsage.COPY_SRC);
-    const { pipeline, lanczosUpscale, cubicProducts, bypassZeroGain, optimizedKernels, sharpness } = args;
+    const { pipeline, cubicProducts, bypassZeroGain, optimizedKernels, sharpness } = args;
     async function createPipeline(source: 'texture' | 'rgba8', output: OutputKind) {
-      const common = { storageFormat: ctx.storageFormat, source, output, cubicProducts };
-      const pipe = pipeline === 'q0'
-        ? new BasicPipeline({ ...common, lanczosUpscale })
-        : new VsrPipeline({ ...common, model: pipeline, weights: await realBundle(pipeline), bypassZeroGain, optimizedKernels });
+      const pipe = new VsrPipeline({
+        storageFormat: ctx.storageFormat, source, output, cubicProducts, model: pipeline,
+        weights: await realBundle(pipeline), bypassZeroGain, optimizedKernels,
+      });
       await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
       if (sharpness !== undefined) pipe.setSharpness(sharpness);
       return pipe;
@@ -294,7 +303,7 @@ async function runProduction(args: ProductionArgs) {
     }
     const ref = await createPipeline('rgba8', 'buffer');
     const src = storageBuffer(device, rgba);
-    const direct = ref instanceof VsrPipeline && ref.direct;
+    const direct = ref.direct;
     const outBytes = direct ? 3 * args.outWidth * args.outHeight * 2 : 4 * args.outWidth * args.outHeight;
     const out = device.createBuffer({ size: outBytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
     const enc = device.createCommandEncoder();
@@ -328,7 +337,7 @@ async function deviceRecovery() {
   b.destroy();
   const sameDevice = first.device === second.device;
   manager.release();
-  return { lost, elapsed, sameDevice, back: Array.from(back), refs: manager.referenceCount, hasF16: second.hasF16, current: manager.current !== null };
+  return { lost, elapsed, sameDevice, back: Array.from(back), refs: manager.referenceCount, hasF16: second.device.features.has('shader-f16'), current: manager.current !== null };
 }
 
 async function info() {
@@ -339,7 +348,7 @@ async function info() {
     architecture: a.architecture,
     description: a.description,
     features: [...ctx.device.features].sort(),
-    hasF16: ctx.hasF16,
+    hasF16: ctx.device.features.has('shader-f16'),
     hasTimestamps: ctx.hasTimestamps,
     storageFormat: ctx.storageFormat,
     maxComputeWorkgroupStorageSize: ctx.device.limits.maxComputeWorkgroupStorageSize,
@@ -347,14 +356,13 @@ async function info() {
 }
 
 export interface BenchArgs {
-  pipeline: ModelId | 'q0';
+  pipeline: ModelId;
   width: number;
   height: number;
   outWidth: number;
   outHeight: number;
   frames: number;
   warmup: number;
-  lanczosUpscale?: boolean | 'generic';
   compareTilings?: boolean;
   compareCubicProducts?: boolean;
   compareZeroGain?: boolean;
@@ -376,16 +384,17 @@ async function bench(args: BenchArgs) {
   document.body.appendChild(canvas);
   const gctx = canvas.getContext('webgpu')!;
   configureCanvas(gctx, ctx);
-  const pipes: (VsrPipeline | BasicPipeline)[] = [];
+  const pipes: VsrPipeline[] = [];
   const compare = args.compareTilings || args.compareCubicProducts || args.compareZeroGain || args.compareKernels;
   for (const optimized of compare ? [false, true] : [undefined]) {
     const compactConvolutions = args.compareTilings ? optimized : undefined;
     const cubicProducts = args.compareCubicProducts ? optimized : undefined;
     const bypassZeroGain = args.compareZeroGain ? optimized : undefined;
     const optimizedKernels = args.compareKernels ? optimized : undefined;
-    const pipe = args.pipeline === 'q0'
-      ? new BasicPipeline({ storageFormat: ctx.storageFormat, lanczosUpscale: args.lanczosUpscale ?? true, cubicProducts })
-      : new VsrPipeline({ model: args.pipeline, storageFormat: ctx.storageFormat, weights: await realBundle(args.pipeline), compactConvolutions, bypassZeroGain, cubicProducts, optimizedKernels });
+    const pipe = new VsrPipeline({
+      model: args.pipeline, storageFormat: ctx.storageFormat, weights: await realBundle(args.pipeline),
+      compactConvolutions, bypassZeroGain, cubicProducts, optimizedKernels,
+    });
     await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
     if (args.compareZeroGain) pipe.setSharpness(0);
     else if (args.sharpness !== undefined) pipe.setSharpness(args.sharpness);
@@ -452,7 +461,7 @@ async function bench(args: BenchArgs) {
   return result;
 }
 
-const api = { info, runNetwork, runHeadFixture, runConv, runBicubic, runProduction, deviceRecovery, bench };
+const api = { info, runNetwork, runHeadFixture, runConv, runResample, runProduction, deviceRecovery, bench };
 export type HarnessApi = typeof api;
 (globalThis as unknown as { mvsr: HarnessApi }).mvsr = api;
 document.title = 'webgpu-vsr harness ready';

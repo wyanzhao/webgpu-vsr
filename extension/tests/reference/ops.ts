@@ -334,7 +334,7 @@ export function resamplePlanar(
   return out;
 }
 
-/** Quality 0 source: layout-1 preprocess H(v/255) planes of an RGBA8 image. */
+/** Binary16 RGB planes of an RGBA8 image for testing the resampler. */
 export function planarFromRgba8(rgba: Uint8Array, w: number, h: number): Float32Array {
   const out = new Float32Array(3 * w * h);
   for (let p = 0; p < w * h; p++) {

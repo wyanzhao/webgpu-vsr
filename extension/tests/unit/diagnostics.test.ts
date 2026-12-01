@@ -16,7 +16,7 @@ describe('developer diagnostics', () => {
         syntheticGpuLatencyMs: {
           'rtx-vsr-medium': 40,
           'rtx-vsr-low': 5000,
-          'bicubic-q0': 0,
+          'bicubic-q0': 10,
           'rtx-vsr-high': 10,
           constructor: 3,
           __proto__: 4,
@@ -24,14 +24,14 @@ describe('developer diagnostics', () => {
         other: true,
       }),
     ).toEqual({ syntheticGpuLatencyMs: { 'rtx-vsr-medium': 40, 'rtx-vsr-low': MAX_SYNTHETIC_LATENCY_MS } });
-    for (const junk of [undefined, null, 7, 'x', [], { syntheticGpuLatencyMs: [5] }, { syntheticGpuLatencyMs: { 'bicubic-q0': Number.NaN } }, { syntheticGpuLatencyMs: { 'bicubic-q0': -1 } }, { syntheticGpuLatencyMs: { 'bicubic-q0': '9' } }]) {
+    for (const junk of [undefined, null, 7, 'x', [], { syntheticGpuLatencyMs: [5] }, { syntheticGpuLatencyMs: { 'rtx-vsr-low': Number.NaN } }, { syntheticGpuLatencyMs: { 'rtx-vsr-low': -1 } }, { syntheticGpuLatencyMs: { 'rtx-vsr-low': '9' } }]) {
       expect(sanitizeDiagnostics(junk)).toEqual(defaultDiagnostics());
     }
   });
 
   it('looks up the latency of a pipeline (0 when unset)', () => {
-    const d = sanitizeDiagnostics({ syntheticGpuLatencyMs: { 'bicubic-q0': 12.5 } });
-    expect(syntheticLatencyFor(d, 'bicubic-q0')).toBe(12.5);
+    const d = sanitizeDiagnostics({ syntheticGpuLatencyMs: { 'rtx-vsr-medium': 12.5 } });
+    expect(syntheticLatencyFor(d, 'rtx-vsr-medium')).toBe(12.5);
     expect(syntheticLatencyFor(d, 'rtx-vsr-low')).toBe(0);
     expect(syntheticLatencyFor(d, 'toString')).toBe(0);
   });

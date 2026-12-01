@@ -23,7 +23,7 @@ source; otherwise the page's own picture is left as is.
 
 ## Features
 
-- Low and medium reconstructed networks, plus Lanczos-3 upscaling (**Basic** in the popup).
+- NVIDIA RTX VSR Low and Medium reconstructed networks.
 - GPU processing driven by decoded video frames, without CPU pixel readbacks.
 - Picture-only hiding that preserves native controls, WebVTT captions and pointer input.
 - Player resize, theater mode and container fullscreen support, with a 4K (3840x2160) output ceiling.
@@ -34,8 +34,7 @@ source; otherwise the page's own picture is left as is.
 ## Requirements
 
 - macOS on Apple Silicon.
-- Chrome with WebGPU and `shader-f16` for the neural models. Without `shader-f16`, the
-  implementation runs Quality 0 without that feature.
+- Chrome with WebGPU and `shader-f16`. Native playback continues when a compatible adapter is unavailable.
 - Tested browser generation: Chrome / Chromium 156. The manifest minimum is Chrome 135;
   versions other than 156 have not been validated.
 - For building: Node.js and npm. The documented build environment uses Node 26.
@@ -131,11 +130,10 @@ Open a video page and click the extension icon:
 - **Enable on this site** controls the current tab's hostname, including embedded players
   when the top-level site is disabled. Disabling globally or for a site removes the canvas
   and HUD and restores native playback.
-- **Quality** selects 0 (Basic), 1 (low) or 2 (medium). Low is the default. The choice is
-  a ceiling for the automatic downgrade controller.
+- **Quality** selects RTX VSR Low or Medium. Low is the default. The choice is
+  a ceiling for automatic downgrade. The previous Basic setting migrates to Low.
 - **Sharpness** controls the learned residual. The default of 0.25 uses half the network's
   residual. Use 0.5 for its native strength or 0 to keep only the source baseline.
-  The Basic filter has no learned residual.
 - **Performance HUD** shows the resolution, active model, GPU time, frame rate and drops.
   It stays hidden when processing is disabled globally, for the frame or top-level site,
   or by the built-in site rule. The popup also lists videos in the current tab and their processing state.
@@ -148,9 +146,12 @@ The toolbar badge reads `ON` when a video is active, `OFF` when disabled globall
 that site, and `ERR` when no video is active and a GPU session has failed. It is empty
 when no video is active or failed. It does not indicate an output resolution tier.
 
-Processing starts only when the eligibility gate passes. If the displayed picture is
-less than 1.15x the source resolution, native playback remains visible. Try a lower source
-resolution or a larger player if the popup reports `no-upscale-needed`.
+Processing starts when the displayed picture is at least 1.15x larger than the source
+on both axes and the other eligibility checks pass. The target is the video's rendered
+region in CSS pixels multiplied by the browser's device pixel ratio, capped at 4K.
+The inactive HUD lists the source and player target separately. An active HUD reports
+the pipeline's actual output. A smaller player on a 4K display can still show
+`no-upscale-needed`; enlarging the player changes that target.
 
 ## How it works
 
@@ -163,7 +164,7 @@ resolution or a larger player if the popup reports `no-upscale-needed`.
    `VideoPictureGuard` moves only the video picture out of view with `object-position`
    and clears its background. Controls and captions stay above the canvas; input reaches
    the video. Teardown restores the original presentation.
-5. A deadline-based controller steps medium → low → Quality 0 → native playback when
+5. A deadline-based controller steps Medium → Low → native playback when
    sustained late frames, a watchdog timeout or a full frame ring require it. GPU mean
    time alone does not trigger a downgrade. There is no automatic upgrade.
 
@@ -176,9 +177,7 @@ See the binding [implementation notes](docs/IMPLEMENTATION_NOTES.md) for exact c
 
 ## Performance
 
-See the [current neural tier and fixed-scale Basic measurements](docs/BENCHMARKS.md#fixed-scale-basic-and-convolution-workgroups)
-and the [Lanczos-3 quality comparison](docs/BENCHMARKS.md#basic-upscaling-ab-2026-11-30).
-The earlier Quality 0 results below use Catmull-Rom.
+See the [neural tier measurements at default sharpness](docs/BENCHMARKS.md#full-enhancement-at-default-sharpness).
 
 Measured on 2026-11-01 with the production texture-to-canvas path, back-to-back frames,
 GPU timestamps, 40 warm-up frames and 200 measured frames per case. These are compute-pass
@@ -196,8 +195,6 @@ Cool machine; Playwright Chromium 156 headless, macOS 27.2.
 | medium | 960x540 → 1920x1080 | 4.848 | 4.943 | 37.860 |
 | low | 1280x720 → 1920x1080 | 3.411 | 3.439 | 48.805 |
 | medium | 1280x720 → 1920x1080 | 7.974 | 8.036 | 74.102 |
-| Quality 0 | 960x540 → 1920x1080 | 0.255 | 0.256 | 0.124 |
-| Quality 0 | 1280x720 → 1920x1080 | 0.255 | 0.256 | 0.124 |
 
 Allocated MB counts pipeline buffers and the frame ring (MB = 10^6 bytes).
 Under the 4K ceiling (2026-11-02, same machine): low 1920x1080 → 3840x2160 measures
@@ -217,8 +214,6 @@ Mac mini, 16 GB, macOS 27.0.1; branded Google Chrome 156.0.8078.79 headless.
 | medium | 960x540 → 1920x1080 | 13.133 | 13.205 |
 | low | 1280x720 → 1920x1080 | 8.696 | 8.873 |
 | medium | 1280x720 → 1920x1080 | 22.296 | 22.487 |
-| Quality 0 | 960x540 → 1920x1080 | 0.718 | 0.732 |
-| Quality 0 | 1280x720 → 1920x1080 | 0.720 | 0.749 |
 
 ## Validation summary
 
@@ -238,8 +233,8 @@ bit-exact agreement with NVIDIA hardware output; see
 On base-class GPUs represented by the M6 12-core, use low up to 720p60 and medium for
 30 fps content. Medium measured 13.1 ms at 540p and 22.3 ms at 720p in the benchmark.
 At 720p60, low sits near the controller threshold while the page decodes and composites;
-one of two M6 downgrade runs also stepped from low to Quality 0. The controller steps
-down automatically when needed. The tables above describe only the measured hardware.
+one of two M6 downgrade runs also exceeded the Low budget. The current controller restores
+native playback in that case. The tables above describe only the measured hardware.
 
 ## Limitations
 

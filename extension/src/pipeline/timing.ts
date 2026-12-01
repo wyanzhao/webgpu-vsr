@@ -3,7 +3,7 @@
  * (docs/IMPLEMENTATION_NOTES.md section 6).
  *
  * Two independent protections decide when the session must step down one quality tier
- * (medium -> low -> quality0_bicubic) and, below Quality 0, stop processing altogether
+ * (Medium -> Low) and stop processing when Low exceeds budget
  * (`throttle`, which fails eligibility point 9 and restores the native video):
  *
  * 1. Sustained budget violation. A completed frame is LATE when it missed two frame slots
@@ -29,7 +29,7 @@
  *    paced GPU time always passes the 0.70 condition and completion jitter puts 20-50 % of
  *    on-time frames just past one interval (low 1080p60 -> 3200x1800 on an M5 Max: latency
  *    p50 16 ms, max 20 ms against a 16.7 ms slot, 0 drops), which stepped a pipeline with
- *    twice the needed capacity down to Quality 0. A GPU that cannot keep up backs up the
+ *    twice the needed capacity down to the lightest tier. A GPU that cannot keep up backs up the
  *    3-slot ring, so its frames wait behind the ones queued ahead and exceed two slots.
  * 2. Timeout watchdog. Submitted frames are tracked in queue (FIFO) order. A frame's clock starts
  *    when it reaches the head of the GPU queue (its submission, or the completion of the frame
@@ -53,13 +53,13 @@
 import type { QualityTier, TimingSource } from './types';
 
 /** Lightest first. */
-export const TIER_ORDER: readonly QualityTier[] = ['quality0_bicubic', 'low', 'medium'];
+export const TIER_ORDER: readonly QualityTier[] = ['low', 'medium'];
 
 export function tierRank(tier: QualityTier): number {
   return TIER_ORDER.indexOf(tier);
 }
 
-/** The next lighter tier, or null below Quality 0. */
+/** The next lighter tier, or null below Low. */
 export function lowerTier(tier: QualityTier): QualityTier | null {
   const rank = tierRank(tier);
   return rank > 0 ? (TIER_ORDER[rank - 1] as QualityTier) : null;
@@ -243,7 +243,7 @@ export class BudgetController {
     return this.ceilingTier;
   }
 
-  /** True once processing must stop (Quality 0 still over budget or timing out). */
+  /** True once processing must stop (Low still over budget or timing out). */
   get throttled(): boolean {
     return this.isThrottled;
   }

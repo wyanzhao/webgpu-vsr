@@ -155,7 +155,7 @@ function isTabId(v: unknown): v is number {
 export function isUserSettings(v: unknown): v is UserSettings {
   if (!isRecord(v)) return false;
   if (typeof v.enabled !== 'boolean' || typeof v.hudEnabled !== 'boolean') return false;
-  if (v.qualityLevel !== 0 && v.qualityLevel !== 1 && v.qualityLevel !== 2) return false;
+  if (v.qualityLevel !== 1 && v.qualityLevel !== 2) return false;
   if (typeof v.sharpness !== 'number' || !(v.sharpness >= 0 && v.sharpness <= 1)) return false;
   if (!isRecord(v.siteOverrides)) return false;
   return Object.values(v.siteOverrides).every((x) => typeof x === 'boolean');

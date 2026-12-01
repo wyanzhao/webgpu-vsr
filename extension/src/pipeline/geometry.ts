@@ -82,18 +82,15 @@ export interface OutputDecision extends Size {
 /**
  * Output-size decision (notes 3.12). For the VSR models: if the clamped target covers the
  * internal 2W x 2H image in both axes, present the internal image directly (the compositor
- * scales the rest); otherwise resample internal -> target. Quality 0 always resamples the
- * source to the target.
+ * scales the rest); otherwise resample internal -> target.
  */
 export function decideOutput(
   inWidth: number,
   inHeight: number,
   displayWidth: number,
   displayHeight: number,
-  quality0: boolean,
 ): OutputDecision {
   const target = clampToCeiling(displayWidth, displayHeight);
-  if (quality0) return { ...target, mode: 'resample' };
   const internal = internalSize(inWidth, inHeight);
   if (target.width >= internal.width && target.height >= internal.height) {
     return { ...internal, mode: 'direct' };

@@ -197,7 +197,7 @@ function rig(initial: Partial<UserSettings> = {}, deviceManager?: GpuDeviceManag
   video.objectPositionWrites.length = 0;
 
   const device = new FakeDevice();
-  const gpu = { adapter: {}, device, hasF16: true, hasTimestamps: false, storageFormat: 'bgra8unorm' } as unknown as GpuContext;
+  const gpu = { adapter: {}, device, hasTimestamps: false, storageFormat: 'bgra8unorm' } as unknown as GpuContext;
   const manager = {
     current: gpu,
     acquire: async () => gpu,
@@ -401,7 +401,7 @@ describe('VideoSRSession: validated first frame', () => {
     const requestDevice = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(replacement).mockResolvedValueOnce(healthy);
     const sleep = vi.fn(async (_ms: number) => undefined);
     const manager = new GpuDeviceManager({
-      gpu: { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU,
+      gpu: { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU,
       sleep,
     });
     const restored = vi.fn((ctx: GpuContext) => {
@@ -447,7 +447,7 @@ describe('VideoSRSession: validated first frame', () => {
       .mockRejectedValue(new Error('no more devices'));
     const sleep = vi.fn(async (_ms: number) => undefined);
     const manager = new GpuDeviceManager({
-      gpu: { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU,
+      gpu: { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU,
       sleep, maxAttempts: 2,
     });
     manager.onRestored((ctx) => {
@@ -488,7 +488,7 @@ describe('VideoSRSession: validated first frame', () => {
     const delay = new Promise<void>((resolve) => { resume = resolve; });
     const sleep = vi.fn((_ms: number) => sleep.mock.calls.length === 1 ? Promise.resolve() : delay);
     const manager = new GpuDeviceManager({
-      gpu: { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU,
+      gpu: { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU,
       sleep,
     });
     manager.onRestored((ctx) => {
@@ -532,7 +532,7 @@ describe('VideoSRSession: validated first frame', () => {
     const requestDevice = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(lostReplacement).mockResolvedValueOnce(healthy);
     const sleep = vi.fn(async (_ms: number) => undefined);
     const manager = new GpuDeviceManager({
-      gpu: { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU,
+      gpu: { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU,
       sleep,
     });
     const restored = vi.fn();
@@ -572,7 +572,7 @@ describe('VideoSRSession: validated first frame', () => {
     const recoveryDelay = new Promise<void>((resolve) => { recover = resolve; });
     const requestDevice = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(healthy);
     const manager = new GpuDeviceManager({
-      gpu: { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU,
+      gpu: { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU,
       sleep: () => recoveryDelay,
     });
     const r = rig({}, manager);
@@ -625,7 +625,7 @@ describe('VideoSRSession: validated first frame', () => {
     const recoveryDelay = new Promise<void>((resolve) => { recover = resolve; });
     const requestDevice = vi.fn().mockResolvedValueOnce(first).mockResolvedValueOnce(healthy);
     const manager = new GpuDeviceManager({
-      gpu: { requestAdapter: async () => ({ features: new Set(), limits: {}, requestDevice }) } as unknown as GPU,
+      gpu: { requestAdapter: async () => ({ features: new Set(['shader-f16']), limits: {}, requestDevice }) } as unknown as GPU,
       sleep: () => recoveryDelay,
     });
     let notify!: (gpu: GpuContext, generation: number) => void;

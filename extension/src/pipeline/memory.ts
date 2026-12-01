@@ -109,14 +109,6 @@ export function planFits(current: VsrMemoryPlan, next: VsrMemoryPlan): boolean {
   });
 }
 
-/** Buffers of the Quality 0 bicubic pipeline: one params slot and the exact cubic weight table. */
-export function planBicubicMemory(): { name: 'params' | 'cubic'; bytes: number }[] {
-  return [
-    { name: 'params', bytes: UNIFORM_SLOT_BYTES },
-    { name: 'cubic', bytes: CUBIC_TABLE_BYTES },
-  ];
-}
-
 /** Bytes of one timestamp query result. */
 export const QUERY_BYTES = 8;
 

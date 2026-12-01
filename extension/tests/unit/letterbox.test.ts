@@ -167,12 +167,10 @@ describe('4K ceiling and backing store', () => {
   });
 
   it('computeCanvasResolution presents the internal 2x image when the target covers it', () => {
-    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 960, 540, 2)).toEqual({ width: 1920, height: 1080, presentsInternal: true });
-    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 640, 360, 2)).toEqual({ width: 1280, height: 720, presentsInternal: true });
+    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 960, 540)).toEqual({ width: 1920, height: 1080, presentsInternal: true });
+    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 640, 360)).toEqual({ width: 1280, height: 720, presentsInternal: true });
     // target smaller than 2W x 2H -> resample to the target
-    expect(computeCanvasResolution({ width: 1600, height: 900 }, 960, 540, 2)).toEqual({ width: 1600, height: 900, presentsInternal: false });
-    // Quality 0 (no internal image) always renders at the target
-    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 640, 360, null)).toEqual({ width: 1920, height: 1080, presentsInternal: false });
+    expect(computeCanvasResolution({ width: 1600, height: 900 }, 960, 540)).toEqual({ width: 1600, height: 900, presentsInternal: false });
   });
 });
 

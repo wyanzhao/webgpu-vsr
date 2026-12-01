@@ -368,11 +368,10 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
 
   test('(f) production path: VideoFrame -> importExternalTexture -> canvas equals the buffer variant', async ({ gpuPage }) => {
     test.setTimeout(300000);
-    const cases: { pipeline: ModelId | 'q0'; w: number; h: number; ow: number; oh: number }[] = [
+    const cases: { pipeline: ModelId; w: number; h: number; ow: number; oh: number }[] = [
       { pipeline: 'low', w: 100, h: 60, ow: 200, oh: 120 },
       { pipeline: 'medium', w: 64, h: 48, ow: 128, oh: 96 },
       { pipeline: 'low', w: 100, h: 60, ow: 150, oh: 90 },
-      { pipeline: 'q0', w: 100, h: 60, ow: 237, oh: 141 },
     ];
     for (const c of cases) {
       const rgba = makeRgba8(c.w, c.h, c.w + c.oh);
@@ -422,12 +421,12 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     }
   });
 
-  test('cubic product tables preserve Basic and VSR browser output', async ({ gpuPage }) => {
+  test('cubic product tables preserve VSR browser output', async ({ gpuPage }) => {
     const width = 160;
     const height = 96;
     const rgba = toBase64(makeRgba8(width, height, 776));
-    for (const pipeline of ['q0', 'low', 'medium'] as const) {
-      const args = { pipeline, width, height, outWidth: 240, outHeight: 144, rgba, lanczosUpscale: false };
+    for (const pipeline of ['low', 'medium'] as const) {
+      const args = { pipeline, width, height, outWidth: 240, outHeight: 144, rgba };
       const fractionTable = await call(gpuPage, 'runProduction', { ...args, cubicProducts: false });
       const products = await call(gpuPage, 'runProduction', args);
       expect(products.canvas).toBe(fractionTable.canvas);
@@ -435,7 +434,7 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     }
   });
 
-  test('(g) Quality 0 Catmull-Rom resampler is bit-exact against the reference', async ({ gpuPage }) => {
+  test('(g) planar Catmull-Rom resampler is bit-exact against the reference', async ({ gpuPage }) => {
     const cases: [number, number, number, number][] = [
       [100, 60, 237, 141],
       [64, 36, 1920, 1080],
@@ -447,69 +446,17 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     ];
     for (const [w, h, ow, oh] of cases) {
       const rgba = makeRgba8(w, h, w * h);
-      const r = await call(gpuPage, 'runBicubic', { width: w, height: h, outWidth: ow, outHeight: oh, data: toBase64(rgba) });
-      const s = resampleScale(w, h, ow, oh);
-      const expected = resamplePlanar(planarFromRgba8(rgba, w, h), w, h, ow, oh, s.x, s.y);
-      const got = fromBase64(r.output);
-      let mismatches = 0;
-      for (let i = 0; i < expected.length; i++) if (got[i] !== expected[i]) mismatches++;
-      expect(mismatches, `${w}x${h}->${ow}x${oh}`).toBe(0);
-      expect(r.scaleFactor).toBeCloseTo(ow / w, 12);
-    }
-  });
-
-  test('(g2) Basic Lanczos upscaling matches a direct six-tap-per-axis reference', async ({ gpuPage }) => {
-    function taps(pos: number, src: number, dst: number) {
-      const center = (pos + 0.5) * src / dst - 0.5;
-      const first = Math.floor(center) - 2;
-      const weights = Array.from({ length: 6 }, (_, i) => {
-        const p = Math.PI * (center - first - i);
-        return p === 0 ? 1 : Math.abs(p) >= 3 * Math.PI ? 0 : 3 * Math.sin(p) * Math.sin(p / 3) / (p * p);
-      });
-      const sum = weights.reduce((a, b) => a + b);
-      return weights.map((weight, i) => ({ pixel: Math.min(src - 1, Math.max(0, i + first)), weight: weight / sum }));
-    }
-    for (const [w, h, ow, oh] of [[33, 17, 50, 51], [49, 7, 49, 13], [1, 3, 70, 3], [33, 17, 31, 51]]) {
-      const rgba = makeRgba8(w, h, 318);
-      const r = await call(gpuPage, 'runProduction', {
-        pipeline: 'q0', lanczosUpscale: true, width: w, height: h, outWidth: ow, outHeight: oh, rgba: toBase64(rgba),
-      });
-      const canvas = fromBase64(r.canvas);
-      const buffer = fromBase64(r.buffer);
-      if (ow < w || oh < h) {
-        const s = resampleScale(w, h, ow, oh);
-        const expected = resamplePlanar(planarFromRgba8(rgba, w, h), w, h, ow, oh, s.x, s.y);
-        expect(canvas).toEqual(expected);
-        expect(buffer).toEqual(expected);
-        continue;
+      const planar = planarFromRgba8(rgba, w, h);
+      const data = toBase64(bytesFromHalves(planar));
+      const scale = resampleScale(w, h, ow, oh);
+      const expected = resamplePlanar(planar, w, h, ow, oh, scale.x, scale.y);
+      for (const cubicProducts of [false, true]) {
+        const output = await call(gpuPage, 'runResample', { width: w, height: h, outWidth: ow, outHeight: oh, data, cubicProducts });
+        const got = fromBase64(output);
+        let mismatches = 0;
+        for (let i = 0; i < expected.length; i++) if (got[i] !== expected[i]) mismatches++;
+        expect(mismatches, `${w}x${h}->${ow}x${oh} (products: ${cubicProducts})`).toBe(0);
       }
-      const tx = Array.from({ length: ow }, (_, x) => taps(x, w, ow));
-      const ty = Array.from({ length: oh }, (_, y) => taps(y, h, oh));
-      const expected = new Uint8Array(ow * oh * 4).fill(255);
-      for (let y = 0; y < oh; y++) {
-        for (let x = 0; x < ow; x++) {
-          for (let c = 0; c < 3; c++) {
-            let sum = 0;
-            for (const sy of ty[y]) {
-              for (const sx of tx[x]) sum += sy.weight * sx.weight * rgba[(sy.pixel * w + sx.pixel) * 4 + c];
-            }
-            expected[(y * ow + x) * 4 + c] = Math.min(255, Math.max(0, Math.round(sum)));
-          }
-        }
-      }
-      expect(diffStats(canvas, expected).maxAbs, `${w}x${h}->${ow}x${oh} canvas`).toBeLessThanOrEqual(1);
-      expect(diffStats(buffer, expected).maxAbs, `${w}x${h}->${ow}x${oh} buffer`).toBeLessThanOrEqual(1);
-    }
-  });
-
-  test('(g3) fixed 2x Basic produces the same pixels as generic Lanczos', async ({ gpuPage }) => {
-    for (const [width, height] of [[1, 1], [33, 17], [64, 36], [127, 71]]) {
-      const rgba = makeRgba8(width, height, 378);
-      const args = { pipeline: 'q0' as const, width, height, outWidth: 2 * width, outHeight: 2 * height, rgba: toBase64(rgba) };
-      const fixed = await call(gpuPage, 'runProduction', { ...args, lanczosUpscale: true });
-      const generic = await call(gpuPage, 'runProduction', { ...args, lanczosUpscale: 'generic' });
-      expect(fixed.canvas, `${width}x${height} external texture`).toBe(generic.canvas);
-      expect(fixed.buffer, `${width}x${height} RGBA buffer`).toBe(generic.buffer);
     }
   });
 

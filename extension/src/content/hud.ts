@@ -39,18 +39,19 @@ export function formatHudLines(report: VideoReport): string[] {
       lines.push(`WebGPU VSR · OFF · [${report.point ?? '?'}] ${report.reasonText ?? report.reason ?? ''}`.trimEnd());
       break;
   }
-  if (t) {
+  if (report.state === 'active' && t) {
     const scale = t.inputWidth > 0 ? t.outputWidth / t.inputWidth : 0;
     lines.push(`Res   ${dims(t.inputWidth, t.inputHeight)} → ${dims(t.outputWidth, t.outputHeight)} (${scale.toFixed(2)}x)`);
     lines.push(`Model ${t.activeModel}`);
     lines.push(`GPU   ${t.gpuTimeMeanMs.toFixed(2)} ms mean · ${t.gpuTimeP95Ms.toFixed(2)} ms p95 (${t.timingSource === 'timestamp' ? 'GPU timestamps' : 'CPU cadence'})`);
     lines.push(`FPS   ${t.fps.toFixed(1)} · dropped ${t.droppedFrames}`);
   } else {
-    const target = report.targetWidth > 0 && report.targetHeight > 0 ? dims(report.targetWidth, report.targetHeight) : '–';
-    lines.push(`Res   ${dims(report.sourceWidth, report.sourceHeight)} → ${target} target`);
+    const source = report.sourceWidth > 0 && report.sourceHeight > 0 ? dims(report.sourceWidth, report.sourceHeight) : '–';
+    const target = report.targetWidth > 0 && report.targetHeight > 0 ? `${dims(report.targetWidth, report.targetHeight)} px` : '–';
+    lines.push(`Source ${source}`);
+    lines.push(`Player target ${target}`);
+    lines.push('VSR output –');
     lines.push('Model –');
-    lines.push('GPU   –');
-    lines.push('FPS   –');
   }
   return lines;
 }

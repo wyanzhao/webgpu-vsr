@@ -1,11 +1,11 @@
 /**
- * Singleton GPUDevice management: high-performance adapter, optional features
- * (shader-f16, timestamp-query, bgra8unorm-storage), device-loss detection and automatic
+ * Singleton GPUDevice management: high-performance adapter with shader-f16, optional
+ * timestamp-query and bgra8unorm-storage, device-loss detection and automatic
  * re-acquisition with exponential backoff, plus the canvas configuration helper.
  */
-import type { GpuContext, QualityTier } from './types';
+import type { GpuContext } from './types';
 
-export const OPTIONAL_FEATURES = ['shader-f16', 'timestamp-query', 'bgra8unorm-storage'] as const;
+export const OPTIONAL_FEATURES = ['timestamp-query', 'bgra8unorm-storage'] as const;
 export const RECOVERY_BASE_DELAY_MS = 1000;
 export const RECOVERY_MAX_ATTEMPTS = 6;
 export const RECOVERY_STABILITY_WINDOW_MS = 10_000;
@@ -43,26 +43,17 @@ const RAISED_LIMITS = ['maxComputeWorkgroupStorageSize', 'maxStorageBuffersPerSh
 export async function createGpuContext(gpu: GPU): Promise<GpuContext> {
   const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) throw new WebGpuUnavailableError('no WebGPU adapter');
-  const requiredFeatures = OPTIONAL_FEATURES.filter((f) => adapter.features.has(f));
+  if (!adapter.features.has('shader-f16')) throw new WebGpuUnavailableError('RTX VSR requires the shader-f16 feature');
+  const requiredFeatures: GPUFeatureName[] = ['shader-f16', ...OPTIONAL_FEATURES.filter((feature) => adapter.features.has(feature))];
   const requiredLimits: Record<string, number> = {};
   for (const name of RAISED_LIMITS) requiredLimits[name] = adapter.limits[name];
   const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
   return {
     adapter,
     device,
-    hasF16: device.features.has('shader-f16'),
     hasTimestamps: device.features.has('timestamp-query'),
     storageFormat: device.features.has('bgra8unorm-storage') ? 'bgra8unorm' : 'rgba8unorm',
   };
-}
-
-/** Without shader-f16 the neural tiers cannot compile: only Quality 0 (f32 bicubic) runs. */
-export function allowedQualities(ctx: Pick<GpuContext, 'hasF16'>): QualityTier[] {
-  return ctx.hasF16 ? ['quality0_bicubic', 'low', 'medium'] : ['quality0_bicubic'];
-}
-
-export function effectiveQuality(ctx: Pick<GpuContext, 'hasF16'>, requested: QualityTier): QualityTier {
-  return allowedQualities(ctx).includes(requested) ? requested : 'quality0_bicubic';
 }
 
 /**

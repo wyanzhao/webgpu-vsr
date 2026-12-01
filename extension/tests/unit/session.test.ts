@@ -8,16 +8,12 @@ import {
   RateLimiter,
   classifyVideoFrameError,
   createPipeline,
-  internalScaleForTier,
   pipelineIdForTier,
-  planOutput,
   requestedTier,
-  selectTier,
 } from '../../src/content/session';
 import { ContentController, type VideoSessionContext } from '../../src/content/index';
 import { FakeEnv, FakeNode } from './fake_dom';
 import { EligibilityLatches } from '../../src/content/eligibility';
-import { computeCanvasResolution, computeTargetResolution } from '../../src/content/overlay';
 import { WebGpuUnavailableError, type GpuDeviceManager } from '../../src/pipeline/device';
 import type { GpuContext, QualityTier } from '../../src/pipeline/types';
 import { QUALITY_PIPELINE_IDS, defaultSettings, type QualityLevel } from '../../src/shared/settings';
@@ -34,73 +30,20 @@ afterEach(() => {
 
 describe('tier selection', () => {
   it('maps quality levels to tiers and pipeline ids', () => {
-    expect(QUALITY_TIERS).toEqual({ 0: 'quality0_bicubic', 1: 'low', 2: 'medium' });
-    for (const level of [0, 1, 2] as QualityLevel[]) {
+    expect(QUALITY_TIERS).toEqual({ 1: 'low', 2: 'medium' });
+    for (const level of [1, 2] as QualityLevel[]) {
       const tier = requestedTier({ qualityLevel: level });
       expect(pipelineIdForTier(tier)).toBe(QUALITY_PIPELINE_IDS[level]);
     }
   });
 
-  it('locks to Quality 0 without shader-f16', () => {
-    for (const level of [0, 1, 2] as QualityLevel[]) {
-      expect(selectTier({ qualityLevel: level }, { hasF16: false })).toBe('quality0_bicubic');
-      expect(selectTier({ qualityLevel: level }, { hasF16: true })).toBe(QUALITY_TIERS[level]);
-    }
-  });
-
   it('creates the pipeline class of each tier with the matching id', () => {
     const gpu = { storageFormat: 'bgra8unorm' } as GpuContext;
-    for (const tier of ['quality0_bicubic', 'low', 'medium'] as QualityTier[]) {
+    for (const tier of ['low', 'medium'] as QualityTier[]) {
       const p = createPipeline(tier, gpu);
       expect(p.id).toBe(pipelineIdForTier(tier));
       expect(typeof p.execute).toBe('function');
     }
-  });
-});
-
-describe('output planning', () => {
-  it('presents the VSR image directly when the target covers 2W x 2H, else resamples', () => {
-    expect(planOutput(960, 540, { width: 1920, height: 1080 }, 'low')).toEqual({ width: 1920, height: 1080, mode: 'direct' });
-    expect(planOutput(960, 540, { width: 1200, height: 675 }, 'medium')).toEqual({ width: 1200, height: 675, mode: 'resample' });
-    expect(planOutput(640, 272, { width: 1280, height: 544 }, 'low')).toEqual({ width: 1280, height: 544, mode: 'direct' });
-    expect(planOutput(960, 540, { width: 1920, height: 1080 }, 'quality0_bicubic')).toEqual({ width: 1920, height: 1080, mode: 'resample' });
-    expect(internalScaleForTier('quality0_bicubic')).toBeNull();
-    expect(internalScaleForTier('low')).toBe(2);
-    expect(internalScaleForTier('medium')).toBe(2);
-  });
-
-  it("matches the overlay's canvas backing store for every tier (decideOutput == computeCanvasResolution)", () => {
-    const sources = [
-      [960, 540],
-      [1280, 720],
-      [640, 272],
-      [854, 480],
-      [720, 404],
-      [1440, 1080],
-      [480, 640],
-    ];
-    const displays = [
-      [1200, 675],
-      [1920, 1080],
-      [2560, 1440],
-      [1000, 1333.5],
-      [800, 340],
-      [3456, 1944],
-    ];
-    let checked = 0;
-    for (const [w, h] of sources as [number, number][]) {
-      for (const [dw, dh] of displays as [number, number][]) {
-        const target = computeTargetResolution(dw, dh);
-        for (const tier of ['quality0_bicubic', 'low', 'medium'] as QualityTier[]) {
-          const plan = planOutput(w, h, target, tier);
-          const canvas = computeCanvasResolution(target, w, h, internalScaleForTier(tier));
-          expect([plan.width, plan.height]).toEqual([canvas.width, canvas.height]);
-          expect(plan.mode === 'direct').toBe(canvas.presentsInternal);
-          checked++;
-        }
-      }
-    }
-    expect(checked).toBe(7 * 6 * 3);
   });
 });
 
@@ -274,7 +217,7 @@ describe('VideoSRSession without a GPU', () => {
     session.destroy();
     session.destroy();
     expect(state.refs).toBe(1);
-    resolve({ hasF16: true } as GpuContext);
+    resolve({} as GpuContext);
     await flush();
     expect(state.refs).toBe(0);
     expect(state.releases).toBe(1);

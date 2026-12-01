@@ -1,7 +1,8 @@
 # Playback validation
 
 These are the real-site and local-player checks recorded on 2026-11-01. They are bounded
-playback observations on the environments below. Back-to-back compute benchmarks and
+playback observations on the environments below. The historical Quality 0 fallback has
+since been removed. A Low throttle now restores native playback. Back-to-back compute benchmarks and
 numerical parity are documented separately in [Benchmarks](BENCHMARKS.md); binding
 behaviour is described in [Implementation Notes](IMPLEMENTATION_NOTES.md).
 

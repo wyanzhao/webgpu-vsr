@@ -57,18 +57,15 @@ function pairedStats(times: number[]) {
   return { a: stats(before), b: stats(after), deltas: stats(deltas) };
 }
 
-const CASES: { name: string; pipeline: ModelId | 'q0'; w: number; h: number; ow: number; oh: number }[] = [
+const CASES: { name: string; pipeline: ModelId; w: number; h: number; ow: number; oh: number }[] = [
   { name: 'low 960x540->1920x1080 (direct)', pipeline: 'low', w: 960, h: 540, ow: 1920, oh: 1080 },
   { name: 'medium 960x540->1920x1080 (direct)', pipeline: 'medium', w: 960, h: 540, ow: 1920, oh: 1080 },
   { name: 'low 1280x720->1920x1080 (resample)', pipeline: 'low', w: 1280, h: 720, ow: 1920, oh: 1080 },
   { name: 'medium 1280x720->1920x1080 (resample)', pipeline: 'medium', w: 1280, h: 720, ow: 1920, oh: 1080 },
-  { name: 'q0 960x540->1920x1080', pipeline: 'q0', w: 960, h: 540, ow: 1920, oh: 1080 },
-  { name: 'q0 1280x720->1920x1080', pipeline: 'q0', w: 1280, h: 720, ow: 1920, oh: 1080 },
   { name: 'low 1280x720->2560x1440 (direct)', pipeline: 'low', w: 1280, h: 720, ow: 2560, oh: 1440 },
   { name: 'medium 1280x720->2560x1440 (direct)', pipeline: 'medium', w: 1280, h: 720, ow: 2560, oh: 1440 },
   { name: 'low 1920x1080->3840x2160 (direct)', pipeline: 'low', w: 1920, h: 1080, ow: 3840, oh: 2160 },
   { name: 'medium 1920x1080->3840x2160 (direct)', pipeline: 'medium', w: 1920, h: 1080, ow: 3840, oh: 2160 },
-  { name: 'q0 1920x1080->3840x2160', pipeline: 'q0', w: 1920, h: 1080, ow: 3840, oh: 2160 },
 ];
 
 async function measureGpu(page: Page, args: BenchArgs) {
@@ -112,49 +109,6 @@ test.describe('GPU benchmarks (timestamp queries)', () => {
     }
     // performance target: low 540p -> 1080p well inside the 6.5 ms design budget
     expect(results['low 960x540->1920x1080 (direct)'].median).toBeLessThan(6.5);
-  });
-
-  test('Basic source filter A/B', async ({ benchPage }) => {
-    await openHarness(benchPage, TEST_ORIGIN);
-    for (const c of CASES.filter((candidate) => candidate.pipeline === 'q0')) {
-      for (const lanczosUpscale of [false, 'generic', 'generic', false, false, 'generic', 'generic', false] as const) {
-        const r = await measureGpu(benchPage, {
-          pipeline: 'q0', width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh, frames: 100, warmup: 40, lanczosUpscale,
-        });
-        const s = stats(r.times);
-        const filter = lanczosUpscale ? 'Lanczos-3' : 'Catmull-Rom';
-        console.log(`[bench] ${c.name} ${filter} ${s.median.toFixed(3)} ms median / ${s.p95.toFixed(3)} ms p95`);
-      }
-    }
-  });
-
-  test('Basic exact 2x A/B', async ({ benchPage }) => {
-    await openHarness(benchPage, TEST_ORIGIN);
-    const info = await call(benchPage, 'info');
-    console.log(`[bench] adapter ${info.vendor} ${info.architecture} features=${info.features.join(',')}`);
-    for (const [width, height] of [[960, 540], [1920, 1080]]) {
-      for (const lanczosUpscale of ['generic', 'generic', true, true, 'generic', true, 'generic', true] as const) {
-        const r = await measureGpu(benchPage, {
-          pipeline: 'q0', width, height, outWidth: 2 * width, outHeight: 2 * height, frames: 100, warmup: 40, lanczosUpscale,
-        });
-        const s = stats(r.times);
-        const completion = stats(r.completionTimes);
-        const filter = lanczosUpscale === 'generic' ? 'generic Lanczos-3' : 'fixed 2x Lanczos-3';
-        console.log(
-          `[bench] Basic ${width}x${height} ${filter}: ${s.median.toFixed(3)} ms median / ${s.p95.toFixed(3)} ms p95 GPU, ` +
-          `${(r.wallMs / r.frames).toFixed(3)} ms/frame wall, ${completion.median.toFixed(2)} ms submit-to-callback median`,
-        );
-      }
-    }
-  });
-
-  test('Basic cubic products A/B', async ({ benchPage }) => {
-    await openHarness(benchPage, TEST_ORIGIN);
-    for (const [width, height, outWidth, outHeight] of [[1280, 720, 854, 480], [1600, 900, 1920, 800]]) {
-      await compareCubicProducts(benchPage, `Basic cubic ${width}x${height}->${outWidth}x${outHeight}`, {
-        pipeline: 'q0', width, height, outWidth, outHeight, lanczosUpscale: true,
-      });
-    }
   });
 
   test('VSR cubic products A/B', async ({ benchPage }) => {
@@ -230,7 +184,7 @@ test.describe('GPU benchmarks (timestamp queries)', () => {
 
   test('Full enhancement kernel A/B', async ({ benchPage }) => {
     await openHarness(benchPage, TEST_ORIGIN);
-    for (const c of [CASES[0], CASES[1], CASES[2], CASES[3], CASES[8], CASES[9]]) {
+    for (const c of [CASES[0], CASES[1], CASES[2], CASES[3], CASES[6], CASES[7]]) {
       const r = await measureGpu(benchPage, {
         pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh,
         frames: 96, warmup: 24, compareKernels: true, sharpness: 0.25,

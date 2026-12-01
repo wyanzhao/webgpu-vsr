@@ -1,6 +1,6 @@
 /**
  * WGSL specialisation: every kernel is ONE template in src/shaders; this module prepends
- * `enable f16;` when f16 types are used, the shared declarations and the specialisation constants, resolves
+ * `enable f16;`, the shared declarations and the specialisation constants, resolves
  * `#if FLAG / #else / #endif` blocks and appends the source/output I/O functions of the
  * requested variant (external texture vs buffer input, canvas vs buffer output). All other
  * shader code is shared between variants.
@@ -10,9 +10,7 @@ import foldWgsl from '../shaders/fold.wgsl';
 import convWgsl from '../shaders/conv.wgsl';
 import headWgsl from '../shaders/sr_head.wgsl';
 import resampleWgsl from '../shaders/resample.wgsl';
-import lanczosWgsl from '../shaders/lanczos.wgsl';
-import lanczos2xWgsl from '../shaders/lanczos_2x.wgsl';
-import { lanczos3Taps } from './lanczos_weights';
+import { resampleScale } from './geometry';
 import { BASELINE_COEFFICIENTS, type ModelId, type OutputKind, type SourceKind } from './types';
 
 export { BASELINE_COEFFICIENTS };
@@ -68,9 +66,7 @@ function constBlock(consts: Record<string, number>): string {
 }
 
 function assemble(body: string, consts: Record<string, number>, flags: Record<string, boolean>, io: string, extra = ''): string {
-  const code = [commonWgsl, constBlock(consts), extra, io, preprocess(body, flags)].join('\n\n');
-  const usesF16 = /\bf16\b/.test(code.replace(/\/\/[^\n]*|\/\*[\s\S]*?\*\//g, ''));
-  return usesF16 ? `enable f16;\n\n${code}` : code;
+  return ['enable f16;', commonWgsl, constBlock(consts), extra, io, preprocess(body, flags)].join('\n\n');
 }
 
 function halfLiteral(v: number): string {
@@ -151,16 +147,10 @@ export interface HeadSpec {
   storageFormat: GPUTextureFormat;
 }
 
-export const LANCZOS_2X_TILE_HEIGHT = 16;
-
 export interface ResampleSpec {
   kind: 'resample';
-  /** 'planar' = VSR internal FP16 image; texture/rgba8 = Quality 0 source frame. */
-  source: 'planar' | 'texture' | 'rgba8';
   output: OutputKind;
   storageFormat: GPUTextureFormat;
-  lanczos?: boolean;
-  lanczos2x?: boolean;
   cubicProducts?: boolean;
 }
 
@@ -280,17 +270,11 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
       }, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
     }
     case 'resample': {
-      const src =
-        spec.source === 'planar'
-          ? `@group(0) @binding(1) var<storage, read> SRC_PLANAR: array<f16>;
+      const src = `@group(0) @binding(1) var<storage, read> SRC_PLANAR: array<f16>;
 fn load_src(x: i32, y: i32) -> vec3<f32> {
   let i = u32(y) * P.aux0 + u32(x);
   return vec3<f32>(f32(SRC_PLANAR[i]), f32(SRC_PLANAR[P.aux1 + i]), f32(SRC_PLANAR[2u * P.aux1 + i]));
-}`
-          : sourceSnippet(spec.source, 1) + (spec.lanczos ? '' : `
-fn load_src(x: i32, y: i32) -> vec3<f32> {
-  return hr3(src_rgb(x, y));
-}`);
+}`;
       const out =
         spec.output === 'canvas'
           ? `${storageTextureDecl(2, spec.storageFormat)}
@@ -302,18 +286,7 @@ fn store_out(x: u32, y: u32, bytes: vec3<f32>) {
   let b = vec3<u32>(bytes);
   OUT_PX[y * P.out_w + x] = b.x | (b.y << 8u) | (b.z << 16u) | (255u << 24u);
 }`;
-      const io = `${src}\n${out}`;
-      if (spec.lanczos) {
-        if (spec.source === 'planar') throw new Error('Lanczos expects an original video frame');
-        if (spec.lanczos2x) {
-          const phases = [-0.25, 0.25].map((center, i) =>
-            `const PHASE_${i} = array<f32, 6>(${lanczos3Taps(center).weights.map(Math.fround).join(', ')});`,
-          ).join('\n');
-          return assemble(`${resampleWgsl}\n${lanczos2xWgsl}`, { TY: LANCZOS_2X_TILE_HEIGHT }, { LANCZOS: true, CUBIC_PRODUCTS: false }, io, phases);
-        }
-        return assemble(`${resampleWgsl}\n${lanczosWgsl}`, {}, { LANCZOS: true, CUBIC_PRODUCTS: false }, io);
-      }
-      return assemble(resampleWgsl, {}, { LANCZOS: false, CUBIC_PRODUCTS: spec.cubicProducts ?? false }, io);
+      return assemble(resampleWgsl, {}, { CUBIC_PRODUCTS: spec.cubicProducts ?? false }, `${src}\n${out}`);
     }
   }
 }
@@ -350,6 +323,12 @@ export interface LayerParamsData {
   f1?: number;
   f2?: number;
   f3?: number;
+}
+
+/** Uniform for the contiguous planar RGB image produced by the model head. */
+export function resampleParams(sw: number, sh: number, ow: number, oh: number): LayerParamsData {
+  const scale = resampleScale(sw, sh, ow, oh);
+  return { inW: sw, inH: sh, outW: ow, outH: oh, srcW: sw, srcH: sh, aux0: sw, aux1: sw * sh, f0: scale.x, f1: scale.y };
 }
 
 export const LAYER_PARAMS_BYTES = 64;

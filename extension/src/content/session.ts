@@ -5,8 +5,7 @@
  * Lifecycle: attach() acquires the shared GPUDevice (gpuDeviceManager), creates the sibling
  * {@link CanvasOverlay}, configures its WebGPU context for compute writes, creates the 3-slot
  * {@link FrameRing} and starts the requestVideoFrameCallback loop. The pipeline is created lazily
- * from the first VideoFrame: Basic resampling or RTX VSR low / medium, chosen from
- * settings.qualityLevel through effectiveQuality() (no shader-f16 -> Quality 0) and lowered by the
+ * from the first VideoFrame. The selected RTX VSR model may be lowered by the
  * {@link BudgetController}. It is initialised with the VideoFrame's display size and the overlay's
  * canvas backing store, which the overlay sizes by the same rule as decideOutput() (4K ceiling;
  * VSR presents its 2W x 2H image directly when the target covers it).
@@ -21,7 +20,7 @@
  * Failure handling: SecurityError (tainted frame) latches taint and stops (never retried);
  * DRM events / mediaKeys stop at once; device loss restores the video, drops GPU objects and
  * re-binds when gpuDeviceManager restores a device; a budget downgrade swaps pipelines without a
- * gap (the old pipeline renders until the new one is initialised); a throttle (Quality 0 still
+ * gap (the old pipeline renders until the new one is initialised); a throttle (Low still
  * over budget or timing out) stops processing and asks the controller to re-run the gate, whose
  * point 9 then fails. Every stop restores the native video immediately.
  */
@@ -30,9 +29,7 @@ import { LOG_PREFIX, hasWebGpuApi } from '../shared/env';
 import type { SessionTelemetry } from '../shared/messages';
 import { QUALITY_PIPELINE_IDS, type QualityLevel, type UserSettings } from '../shared/settings';
 import { defaultDiagnostics, syntheticLatencyFor, type Diagnostics } from '../shared/diagnostics';
-import { GpuDeviceManager, WebGpuUnavailableError, configureCanvas, effectiveQuality, gpuDeviceManager } from '../pipeline/device';
-import { decideOutput, type OutputDecision, type Size } from '../pipeline/geometry';
-import { BasicPipeline } from '../pipeline/resample_pipeline';
+import { GpuDeviceManager, WebGpuUnavailableError, configureCanvas, gpuDeviceManager } from '../pipeline/device';
 import { FrameRing, type FrameSlot } from '../pipeline/ring';
 import { BudgetController, FrameRateEstimator, type BudgetEvent } from '../pipeline/timing';
 import type { FrameTiming, GpuContext, ModelId, QualityTier, SRComputePipeline } from '../pipeline/types';
@@ -49,35 +46,18 @@ import type { VideoSessionContext, VideoSessionFactory, VideoSessionHandle } fro
 
 /** settings.qualityLevel -> pipeline tier. */
 export const QUALITY_TIERS: Readonly<Record<QualityLevel, QualityTier>> = Object.freeze({
-  0: 'quality0_bicubic',
   1: 'low',
   2: 'medium',
 });
 
-const TIER_LEVEL: Readonly<Record<QualityTier, QualityLevel>> = Object.freeze({ quality0_bicubic: 0, low: 1, medium: 2 });
+const TIER_LEVEL: Readonly<Record<QualityTier, QualityLevel>> = Object.freeze({ low: 1, medium: 2 });
 
 export function requestedTier(settings: Pick<UserSettings, 'qualityLevel'>): QualityTier {
   return QUALITY_TIERS[settings.qualityLevel];
 }
 
-/** The tier the user asked for, limited by the device (no shader-f16 -> Quality 0). */
-export function selectTier(settings: Pick<UserSettings, 'qualityLevel'>, gpu: Pick<GpuContext, 'hasF16'>): QualityTier {
-  return effectiveQuality(gpu, requestedTier(settings));
-}
-
-/** 'bicubic-q0' | 'rtx-vsr-low' | 'rtx-vsr-medium' */
 export function pipelineIdForTier(tier: QualityTier): string {
   return QUALITY_PIPELINE_IDS[TIER_LEVEL[tier]];
-}
-
-/** The overlay's internal scale: 2 for the VSR models, none (render at the target) for Quality 0. */
-export function internalScaleForTier(tier: QualityTier): number | null {
-  return tier === 'quality0_bicubic' ? null : 2;
-}
-
-/** Output size of a pipeline for a source and the overlay's device-pixel target (notes 3.12). */
-export function planOutput(inWidth: number, inHeight: number, target: Size, tier: QualityTier): OutputDecision {
-  return decideOutput(inWidth, inHeight, target.width, target.height, tier === 'quality0_bicubic');
 }
 
 export type FrameErrorKind = 'tainted' | 'unavailable' | 'fatal';
@@ -189,7 +169,6 @@ function cachedWeights(model: ModelId): Promise<WeightBundle> {
 }
 
 export function createPipeline(tier: QualityTier, gpu: GpuContext): SRComputePipeline {
-  if (tier === 'quality0_bicubic') return new BasicPipeline({ storageFormat: gpu.storageFormat, lanczosUpscale: true });
   return new VsrPipeline({ model: tier, storageFormat: gpu.storageFormat, weights: () => cachedWeights(tier) });
 }
 
@@ -341,7 +320,7 @@ export class VideoSRSession implements VideoSessionHandle {
       this.kick();
     }
     if (settings.qualityLevel !== previous.qualityLevel) {
-      this.budget.reset(this.gpu ? selectTier(settings, this.gpu) : requestedTier(settings));
+      this.budget.reset(requestedTier(settings));
       if (this.pendingSpec && this.pendingSpec.tier !== this.budget.tier) this.cancelPipelineBuild();
       // A new quality is the user's cue to retry a throttled session.
       if (this.stopReason === 'throttled') this.resume();
@@ -355,7 +334,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.frameRate.reset();
     this.budget.setFrameRate(null);
     this.ringDrops = 0;
-    this.budget.reset(this.gpu ? selectTier(this.settings, this.gpu) : this.budget.ceiling);
+    this.budget.reset(requestedTier(this.settings));
     this.overlay?.restoreVideo();
     if (this.stopReason === 'throttled') this.resume();
     this.kick();
@@ -436,7 +415,7 @@ export class VideoSRSession implements VideoSessionHandle {
       if (current) this.onDeviceRestored(current, this.services.deviceManager.generation);
       return;
     }
-    this.budget.reset(selectTier(this.settings, gpu));
+    this.budget.reset(requestedTier(this.settings));
     this.bindDevice(gpu);
   }
 
@@ -447,7 +426,6 @@ export class VideoSRSession implements VideoSessionHandle {
       this.gpuGeneration++;
       if (!this.overlay) {
         this.overlay = new CanvasOverlay(this.video, {
-          internalScale: internalScaleForTier(this.budget.tier),
           env: this.services.overlayEnvironment,
           onLayout: () => {
             if (!this.video.paused) return;
@@ -598,8 +576,7 @@ export class VideoSRSession implements VideoSessionHandle {
       }
       if (active.tier !== wanted) {
         // Downgrade (or quality change): build the new tier while the current one keeps drawing.
-        const out = planOutput(inWidth, inHeight, layout.target, wanted);
-        this.requestPipeline({ tier: wanted, inWidth, inHeight, outWidth: out.width, outHeight: out.height });
+        this.requestPipeline({ tier: wanted, inWidth, inHeight, outWidth: canvas.width, outHeight: canvas.height });
       }
       slotHeld = false;
       this.encodeAndSubmit(frame, slot, active, now);
@@ -756,9 +733,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const previous = this.pipeline;
     this.pipeline = { ...spec, impl, validated: false, firstToken: null, latestCompleted: null };
     this.pipelineInits++;
-    // VSR <-> Quality 0 changes the canvas backing store (decideOutput); in-flight frames of the
-    // previous pipeline keep their buffers alive until the GPU finished them.
-    this.overlay?.setInternalScale(internalScaleForTier(spec.tier));
+    // In-flight frames retain the previous pipeline's GPU resources until they complete.
     previous?.impl.destroy();
     this.reportTelemetry(true);
     this.pendingStill = true;
@@ -903,7 +878,6 @@ export class VideoSRSession implements VideoSessionHandle {
     const manager = this.services.deviceManager;
     if (generation !== this.deviceGeneration || generation !== manager.generation || manager.current !== gpu) return;
     this.deviceLost = false;
-    if (TIER_LEVEL[this.budget.tier] > TIER_LEVEL[selectTier(this.settings, gpu)]) this.budget.reset(selectTier(this.settings, gpu));
     this.bindDevice(gpu);
   };
 

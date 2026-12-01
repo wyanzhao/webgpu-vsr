@@ -10,7 +10,7 @@ semantics/HIGH-CLOSURE.md, PIXEL-FOLD.md, PREPROCESS-SEMANTICS.md, RUNTIME-CONTR
 - Apple M5 Max, 40-core GPU, macOS 27.2, Xcode with Metal toolchain (`xcrun metal` works).
 - Node 26 (`Math.f16round`, `Float16Array` are available), Python 3.15 without numpy.
 - The minimum Chrome version is 135, which provides `Math.f16round` and `Float16Array`.
-  Quality 0 runs without `shader-f16`; only the neural models require that feature.
+  GPU acquisition requires `shader-f16` on the adapter for the RTX VSR models.
 - Playwright 1.64 bundled Chromium 156. Use `chromium.launchPersistentContext(userDataDir,
   { channel: 'chromium', headless: true, args: [...] })`; new-headless mode supports
   extensions and WebGPU on Metal. Branded Google Chrome ignores `--load-extension`.
@@ -95,8 +95,7 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
     when `g == 1` use the exact expression above, otherwise `out = H(B + g*(T - 0.5))`
     (f32 arithmetic followed by one half rounding).
 11. **Resample** (`dlpp_ResampleAndComposeFP16E`), used when the output size differs from
-    the internal `2W x 2H` (scale `float(2W)/float(OW)`), and for Basic when either axis
-    shrinks (source = preprocess layout 1: `H(R), H(G), H(B)` in [0,1] at W x H, scale `W/OW`):
+    the internal planar FP16 RGB `2W x 2H` output (scale `float(2W)/float(OW)`):
     `c = (u + 0.5)*scale - 0.5`, taps `floor(c)-1..+2` clamped to `[0, valid-1]` (edge
     replication); Catmull-Rom cubic, **a = -0.5** — the PTX constants are 1.5, -2.5, 2.0, 0.5,
     -0.5, 1.0 (`P-1 = -0.5t^3 + t^2 - 0.5t`, `P0 = 1.5t^3 - 2.5t^2 + 1`,
@@ -109,7 +108,7 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
     half FMA, and an f32 `fma` followed by a rounding to half rounds twice, which gives a
     different weight for exactly one of the 15,361 half fractions in [0, 1]
     (t = 0.022247314453125: w1 = 0.9990234375 instead of 0.99853515625; reached e.g. by
-    1280 -> 854 wide, column 194: 78 differing bytes in the unit test's 854x480 frame). The kernel
+    1280 -> 854 wide, column 194, covered by the GPU parity suite). The kernel
     therefore reads the four weights of its half t from a 15,361-entry table indexed by the half
     bit pattern of t (`src/pipeline/cubic_weights.ts`, single rounding evaluated exactly in
     float64; 122,888 bytes). The geometry-specific layout stores the
@@ -121,15 +120,7 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
     3840x2160 (long side ≤ 3840, short side ≤ 2160, aspect preserved). If target ≥ internal
     `2W x 2H` in both axes, present the internal image directly (compositor scales the rest);
     otherwise resample internal → target.
-13. **Basic upscale** uses Lanczos-3 when neither axis shrinks. The CPU builds six normalized
-    weights and the first tap index for each output column and row at pipeline initialization.
-    One workgroup loads the source footprint of a 32x8 output tile, shares horizontal results,
-    and then filters vertically in f32. The shader uses edge replication and the same rounded
-    8-bit store as the cubic resampler. At exactly 2× in both axes, the two phases are
-    shader constants and one thread emits two adjacent columns in a 32x16 output tile.
-    The fixed-scale dispatch needs only the parameter uniform and uses the same filter
-    and rounding as the arbitrary-ratio dispatch. Both work without `shader-f16`.
-14. **Zero residual gain** in Low or Medium uses the same SR head baseline and 8-bit
+13. **Zero residual gain** in Low or Medium uses the same SR head baseline and 8-bit
     conversion. The head specialization omits the learned residual and the frame encoder
     starts at the head. For an indirect output, the existing cubic dispatch consumes its
     planar result. A nonzero gain selects the full network on the next submission.
@@ -157,7 +148,7 @@ Level `ℓ` spatial size `Pℓ = P0 / 4^ℓ`. Buffers (FP16 unless stated):
 | `cat_ℓ` (ℓ=0..3) | `Pℓ * 2*Kℓ` | interleaved `[U | skip]`. U-half holds encoder input `x_ℓ` (x0 = F), later the upconv U, later the decoder output `d`. Skip-half holds `s_ℓ`. |
 | `x4b4` | `P4 * (K3 + K4)` | disjoint bottleneck input `x4` / output `b4` slices |
 | `mid` | `max(max_ℓ Pℓ*Kℓ, 3 * 2W * 2H)` on the resample path; otherwise `max_ℓ Pℓ*Kℓ` | scratch for every `ELU(C3_0(...))`; after the last scratch read, aliases the unpadded planar RGB `internal` head output when resampling |
-| `cubic` | 15,361 x 4 halves (122,888 B) | exact resample weights per half fraction (resample path and Quality 0 only) |
+| `cubic` | 15,361 x 4 halves (122,888 B) | exact resample weights per half fraction (model resample path only) |
 | weights | bundle size | one storage buffer, tensor offsets passed as element offsets |
 
 Dispatch order per frame (all in ONE compute pass; WebGPU orders dispatches):
@@ -197,15 +188,15 @@ activation pool is correct.
 ```ts
 // src/pipeline/types.ts
 export type ModelId = 'low' | 'medium';
-export type QualityTier = 'medium' | 'low' | 'quality0_bicubic';
+export type QualityTier = ModelId;
 export interface GpuContext {
   adapter: GPUAdapter; device: GPUDevice;
-  hasF16: boolean; hasTimestamps: boolean;
+  hasTimestamps: boolean;
   storageFormat: GPUTextureFormat;   // 'bgra8unorm' if bgra8unorm-storage else 'rgba8unorm'
 }
 export interface SRComputePipeline {
-  readonly id: string;            // 'rtx-vsr-low' | 'rtx-vsr-medium' | 'bicubic-q0'
-  readonly scaleFactor: number;   // internal scale (2 for VSR, outW/inW for bicubic)
+  readonly id: string;            // 'rtx-vsr-low' | 'rtx-vsr-medium'
+  readonly scaleFactor: number;   // internal model scale (2)
   initialize(device: GPUDevice, inWidth: number, inHeight: number,
              outWidth: number, outHeight: number): Promise<void>;
   execute(commandEncoder: GPUCommandEncoder, externalTexture: GPUExternalTexture,
@@ -216,12 +207,11 @@ export interface SRComputePipeline {
 }
 ```
 
-Settings (`src/shared/settings.ts`): `{ enabled: boolean; qualityLevel: 0 | 1 | 2;
+Settings (`src/shared/settings.ts`): `{ enabled: boolean; qualityLevel: 1 | 2;
 sharpness: number; hudEnabled: boolean; siteOverrides: Record<string, boolean> }`,
 defaults `{ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, siteOverrides: {} }`.
-Quality 0 = Basic, 1 = low, 2 = medium. The Basic tier uses the existing `bicubic-q0`
-identifier for telemetry and diagnostics. High/ultra (quality 3/4) exist only in
-the native benchmark: the folded browser path cannot run them in budget. A content-type
+Quality 1 is Low and 2 is Medium. The former Basic setting (0) migrates to Low on read.
+High/ultra (quality 3/4) exist only in the native benchmark: the folded browser path cannot run them in budget. A content-type
 mode (anime / live action) is not exposed: SDK 1.1 has no content-type variants.
 
 Telemetry (`SessionTelemetry`): `inputWidth, inputHeight, outputWidth, outputHeight, fps,
@@ -244,7 +234,8 @@ tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overl
   The controller requires a factory. A video is `eligible` from passing the gate until its session presents the first frame (the HUD header
   reads `ELIGIBLE · starting`).
 - Gate point 8 = `factory.isGpuAvailable()`: WebGPU entry point present and no
-  `WebGpuUnavailableError` from `acquire()` and no failed device recovery in this frame (both latch
+  `WebGpuUnavailableError` from `acquire()` (including a missing `shader-f16` feature) and no
+  failed device recovery in this frame (both latch
   for the frame's lifetime). It stays true while a lost device is being recovered, so a recovering
   session is not destroyed by an unrelated re-evaluation.
 - Gate point 9 = `handle.isBudgetHealthy()`. A throttling session stops, restores the video and
@@ -289,9 +280,8 @@ tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overl
   eligibility again. An eligible new source gets a fresh session and keeps the native picture
   visible until its first validated frame, even if the old source stopped before a deferred evaluation.
 - Pipeline input = the VideoFrame's display size; output = the canvas backing store actually
-  applied by the overlay. The overlay sizes it with `computeCanvasResolution(target, W, H,
-  internalScale)` (`internalScale` 2 for VSR, none for Quality 0), which is the `decideOutput()`
-  rule; `session.test.ts` checks the two agree on 126 source/display/tier combinations. Using the
+  applied by the overlay. `computeCanvasResolution(target, W, H)` applies the same
+  `decideOutput()` rule to Low and Medium. Using the
   applied backing (not the instantaneous target) keeps the overlay's fullscreen-transition debounce
   from causing a re-initialisation per animation frame. Any mismatch (first frame, source
   resolution change, backing change) restores the video and builds a new pipeline; frames are
@@ -480,22 +470,21 @@ tests `tests/unit/{timing,session,diagnostics}.test.ts`, `tests/e2e/{video_overl
 - Why two slots: the governor-filled GPU time always passes the 0.70 condition under paced
   playback, and completion jitter then puts 20-50 % of on-time frames just past one interval
   (low 1080p60 -> 3200x1800 on the M5 Max: latency p50 16 ms, max 20 ms, 0 drops), which
-  stepped a pipeline with twice the needed capacity down to Quality 0 in two of three runs. A
+  stepped a pipeline with twice the needed capacity down to the former Quality 0 tier in two of three runs. A
   GPU that cannot keep up backs up the 3-slot ring, so its frames wait behind queued frames and
   exceed two slots; the ring-full and watchdog rules are unchanged.
 - Why observed time: the watchdog runs on the page's main thread. A 400 ms page busy loop
   can delay both frame callbacks and completion notifications; that blocked interval is not
   charged to the GPU (`downgrade.spec.ts`). A hung GPU is caught: after a stall the heartbeat keeps observing and 250 ms without progress step down;
   the ring-full rule catches a hung GPU on a page whose main thread is blocked most of the time.
-- Step order medium -> low -> quality0_bicubic; a step below Quality 0 is `throttle`.
+- Medium steps down to Low. A step below Low throttles the session and restores native playback.
 - Hysteresis: a step clears both windows and the counters, restarts the warm-up, and (timeout or
   ring-full steps) restarts the watchdog clock. Watchdog (timeout) steps occur at most once per
-  250 ms of observed time (medium -> throttle in about 750 ms through watchdog steps alone).
+  250 ms of observed time (medium -> throttle in about 500 ms through watchdog steps alone).
   Ring-full steps are count-based: each step requires 15 consecutive drops, without a 250 ms
   minimum interval. Samples carry the tier of the pipeline that rendered them; samples of any
   other tier (frames in flight across a switch) are ignored.
-- Never upgrades: the tier only moves down from the ceiling (the user's quality limited by
-  shader-f16); `reset(ceiling)` on a quality or source change is the only way up. There is no automatic
+- Never upgrades: the tier only moves down from the user's selected ceiling. `reset(ceiling)` on a quality or source change is the only way up. There is no automatic
   recovery to a higher tier because it would oscillate around the threshold.
 - Synthetic latency (6.6) is added to the measured GPU time and to the latency before the
   controller sees them.
@@ -507,9 +496,8 @@ an already active tier. The active pipeline stays in use, no replacement is requ
 same tier, and cancelled build failures are ignored.
 
 The controller changes its tier at once; the session builds the new pipeline while the old one keeps
-rendering, swaps after `initialize()` resolved, then sets the overlay's internal scale (VSR <->
-Quality 0 changes the backing store), destroys the old pipeline (in-flight frames keep their buffers
-alive) and requests the current frame immediately, retaining the request until a ring slot is
+rendering, swaps after `initialize()` resolves, destroys the old pipeline (in-flight frames keep
+their buffers alive), and requests the current frame immediately, retaining the request until a ring slot is
 available. Telemetry `activeModel` is the pipeline actually
 running. Weight bundles are fetched and SHA-256-validated once per content-script lifetime per
 model and shared by later pipelines. Builds are revisioned; a stale build is destroyed on arrival.
@@ -551,8 +539,7 @@ world (CDP) in `video_overlay.spec.ts`.
   to the service worker about once per second, so the e2e suite observes fast tier
   changes through the HUD and presented frames through a page-world rVFC sampler.
 - Developer diagnostics (not in the popup): `chrome.storage.local` key `diagnostics` =
-  `{ syntheticGpuLatencyMs: { '<pipeline id>': ms } }`, ids `rtx-vsr-medium | rtx-vsr-low |
-  bicubic-q0`, values clamped to (0, 1000]; sanitised like the settings and watched live. It
+  `{ syntheticGpuLatencyMs: { '<pipeline id>': ms } }`, ids `rtx-vsr-medium` and `rtx-vsr-low`, values clamped to (0, 1000]; sanitised like the settings and watched live. It
   inflates the GPU times and submit -> done latencies the controller and the telemetry see, as if
   the GPU work took that much longer; it does not slow the GPU.
 
@@ -566,7 +553,6 @@ means under paced playback (one frame per video frame, not back-to-back like BEN
 | low, 960x540 30 fps -> 1200x675 (resample) | 6.0 - 6.3 |
 | low, 1280x720 60 fps -> 1600x900 (resample) | 11.7 - 12.3 |
 | medium, 1280x720 60 fps -> 1600x900 (resample) | about 10.4 (50.4 with 40 ms synthetic latency) |
-| Quality 0, 1280x720 60 fps -> 1600x900 | 1.6 - 1.9 |
 
 These are 3-7x the back-to-back benchmark times because the GPU runs at a low clock under the
 paced load (production-pipeline measurement: low 1280x720 -> 1600x900 reads 12.6 ms
@@ -576,8 +562,8 @@ in a 1600x900 player for 12 s at low (GPU mean 12.5-13.9 ms, p95 12.6-15.6 ms ov
 medium (mean 12.5-14.1 ms, p95 12.9-14.3 ms) with no tier change; the rVFC cadence was 46-59 fps in
 those runs (headless Chromium's own cadence varies in that range on this clip). It also survives four
 400 ms main-thread stalls at medium. The
-downgrade tests still drive medium and low with synthetic latency; the 60 fps leak test runs
-Quality 0 so it measures the frame loop alone, and counts the content script's VideoFrames through
+downgrade tests drive Medium and Low with synthetic latency. The 60 fps leak test runs Low
+and counts the content script's VideoFrames through
 its isolated world (every frame created is closed; a missing `close()` is detected directly, since
 it does not reliably stall this Chromium build's playback).
 
