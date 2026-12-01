@@ -7,13 +7,14 @@ import { describe, expect, it } from 'vitest';
 import {
   CUBIC_TABLE_BYTES,
   CUBIC_TABLE_ENTRIES,
+  cubicProductTable,
   cubicWeightTable,
   cubicWeightsForFraction,
   halfFromBits,
   halfToBits,
   roundToHalf,
 } from '../../src/pipeline/cubic_weights';
-import { BicubicPipeline } from '../../src/pipeline/resample_pipeline';
+import { BasicPipeline } from '../../src/pipeline/resample_pipeline';
 import { resampleScale } from '../../src/pipeline/geometry';
 import { cubicWeights, planarFromRgba8, resamplePlanar } from '../reference/ops';
 import { halfFromBits as refHalfFromBits } from '../reference/half';
@@ -80,6 +81,12 @@ describe('cubic weight table', () => {
     expect(cubicWeightsForFraction(1)).toEqual([0, 0, 1, 0]);
   });
 
+  it('limits product table size to the cost of the general cubic table', () => {
+    expect(cubicProductTable(1280, 720, 854, 480)?.byteLength).toBeLessThan(CUBIC_TABLE_BYTES);
+    expect(cubicProductTable(1708, 960, 1519, 854)).toBeNull();
+    expect(cubicProductTable(8192, 1, 8192, 1)).toBeNull();
+  });
+
   it('differs from the double-rounded f32 emulation at exactly one fraction', () => {
     const differing: number[] = [];
     for (let i = 0; i < CUBIC_TABLE_ENTRIES; i++) {
@@ -97,11 +104,45 @@ describe('cubic weight table', () => {
 });
 
 describe('Quality 0 resampler on Dawn (exact weights)', () => {
+  it('refreshes the shape-specific taps when a resize can reuse the buffer', async () => {
+    const ctx = await nodeGpuContext();
+    const { device } = ctx;
+    const [w, h] = [160, 96];
+    const rgba = makeRgba8(w, h, 2345);
+    const pipe = new BasicPipeline({ storageFormat: ctx.storageFormat, source: 'rgba8', output: 'buffer' });
+    const src = device.createBuffer({ size: rgba.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
+    device.queue.writeBuffer(src, 0, rgba);
+    let firstBytes = 0;
+    try {
+      for (const [ow, oh] of [[144, 60], [100, 60]]) {
+        await pipe.initialize(device, w, h, ow, oh);
+        firstBytes ||= pipe.memoryBytes();
+        expect(pipe.memoryBytes()).toBe(firstBytes);
+        const out = device.createBuffer({ size: 4 * ow * oh, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
+        try {
+          const enc = device.createCommandEncoder();
+          pipe.encodeFrame(enc, { kind: 'rgba8', buffer: src }, { kind: 'buffer', buffer: out });
+          device.queue.submit([enc.finish()]);
+          const got = new Uint8Array(await readBack(device, out, out.size));
+          const sc = resampleScale(w, h, ow, oh);
+          const expected = resamplePlanar(planarFromRgba8(rgba, w, h), w, h, ow, oh, sc.x, sc.y);
+          expect(got).toEqual(expected);
+        } finally {
+          out.destroy();
+        }
+      }
+      expect(firstBytes).toBeLessThan(CUBIC_TABLE_BYTES);
+    } finally {
+      src.destroy();
+      pipe.destroy();
+    }
+  });
+
   it('is byte-exact against the reference at 1280x720 -> 854x480 (the double-rounded fraction)', async () => {
     const ctx = await nodeGpuContext();
     const [w, h, ow, oh] = [1280, 720, 854, 480];
     const rgba = makeRgba8(w, h, 1234);
-    const pipe = new BicubicPipeline({ storageFormat: ctx.storageFormat, source: 'rgba8', output: 'buffer' });
+    const pipe = new BasicPipeline({ storageFormat: ctx.storageFormat, source: 'rgba8', output: 'buffer' });
     await pipe.initialize(ctx.device, w, h, ow, oh);
     const { device } = ctx;
     const src = device.createBuffer({ size: rgba.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
@@ -126,18 +167,21 @@ describe('Quality 0 resampler on Dawn (exact weights)', () => {
 });
 
 describe('Quality 0 without shader-f16 on Dawn', () => {
-  it('compiles texture and rgba8 pipelines and matches the f16 device byte-for-byte', async () => {
+  it.each([
+    { w: 67, h: 43, ow: 101, oh: 65, products: false },
+    { w: 68, h: 44, ow: 102, oh: 66, products: true },
+  ])('matches the f16 device byte-for-byte (cubic products: $products)', async ({ w, h, ow, oh, products }) => {
     const ctx = await nodeGpuContext();
     expect(ctx.hasF16).toBe(true);
     const adapter = await nodeGpu().requestAdapter();
     expect(adapter).not.toBeNull();
     const plain = await adapter!.requestDevice({ requiredFeatures: [] });
     expect(plain.features.has('shader-f16')).toBe(false);
-    const [w, h, ow, oh] = [67, 43, 101, 65];
+    expect(cubicProductTable(w, h, ow, oh) !== null).toBe(products);
     const rgba = makeRgba8(w, h, 1234);
-    const texture = new BicubicPipeline({ storageFormat: 'rgba8unorm', source: 'texture' });
+    const texture = new BasicPipeline({ storageFormat: 'rgba8unorm', source: 'texture' });
     const render = async (device: GPUDevice): Promise<Uint8Array> => {
-      const pipe = new BicubicPipeline({ storageFormat: 'rgba8unorm', source: 'rgba8', output: 'buffer' });
+      const pipe = new BasicPipeline({ storageFormat: 'rgba8unorm', source: 'rgba8', output: 'buffer' });
       const src = device.createBuffer({ size: rgba.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
       const out = device.createBuffer({ size: 4 * ow * oh, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
       try {

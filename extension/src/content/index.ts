@@ -27,13 +27,14 @@ import {
   type TelemetryUpdateMessage,
   type VideoReport,
 } from '../shared/messages';
-import { loadSettings, sanitizeSettings, settingsEqual, siteOverrideFor, watchSettings, type UserSettings } from '../shared/settings';
+import { loadSettings, sanitizeSettings, settingsEqual, watchSettings, type UserSettings } from '../shared/settings';
 import { VideoDiscovery } from './discovery';
 import {
   EligibilityLatches,
   collectEligibilityInput,
   evaluateEligibility,
   probeVideoFrame,
+  settingsBlockReason,
   type EligibilityResult,
   type ProbedFrame,
 } from './eligibility';
@@ -148,6 +149,16 @@ const URGENT_REPORT_DELAY_MS = 50;
 const TELEMETRY_REPORT_INTERVAL_MS = 1000;
 const EVALUATION_DEBOUNCE_MS = 30;
 
+function insertionContext(video: HTMLVideoElement) {
+  return { src: video.src, currentSrc: video.currentSrc, parent: video.parentElement };
+}
+
+type InsertionContext = ReturnType<typeof insertionContext>;
+
+function insertionContextChanged(previous: InsertionContext | undefined, video: HTMLVideoElement): boolean {
+  return previous !== undefined && (previous.src !== video.src || previous.currentSrc !== video.currentSrc || previous.parent !== video.parentElement);
+}
+
 export class ContentController {
   private settings: UserSettings;
   private readonly siteRule: SiteRule;
@@ -160,12 +171,8 @@ export class ContentController {
   private readonly send: (message: TelemetryUpdateMessage) => Promise<void>;
   private readonly onStop: (() => void) | null;
   private readonly latches = new EligibilityLatches();
-  private readonly unsupportedInsertions = new WeakMap<HTMLVideoElement, {
-    src: string; currentSrc: string; parent: HTMLElement | null;
-  }>();
-  private readonly unsupportedHudInsertions = new WeakMap<HTMLVideoElement, {
-    src: string; currentSrc: string; parent: HTMLElement | null;
-  }>();
+  private readonly unsupportedInsertions = new WeakMap<HTMLVideoElement, InsertionContext>();
+  private readonly unsupportedHudInsertions = new WeakMap<HTMLVideoElement, InsertionContext>();
   private readonly entries = new Map<HTMLVideoElement, VideoEntry>();
   private readonly discovery: VideoDiscovery;
   private readonly resizeObserver: ResizeObserver | null;
@@ -253,10 +260,7 @@ export class ContentController {
     // Choosing another quality (or re-enabling) is the user's cue to retry throttled or failed
     // videos; cosmetic changes (HUD, sharpness) are not.
     const retry = next.qualityLevel !== previous.qualityLevel || (next.enabled && !previous.enabled);
-    const override = siteOverrideFor(next, this.hostname);
-    const topOverride = this.topHostname === null ? undefined : siteOverrideFor(next, this.topHostname);
-    const disabled = !next.enabled || override === false || topOverride === false ||
-      (override === undefined && !this.siteRule.enabled);
+    const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
     for (const entry of this.entries.values()) {
       if (retry) {
         entry.budgetThrottled = false;
@@ -264,8 +268,7 @@ export class ContentController {
       }
       if (disabled) {
         this.dropHandle(entry);
-        entry.hud?.destroy();
-        entry.hud = null;
+        this.dropHud(entry);
         continue;
       }
       const handle = entry.handle;
@@ -346,8 +349,7 @@ export class ContentController {
     const entry = this.entries.get(video);
     if (!entry) return;
     this.dropHandle(entry);
-    entry.hud?.destroy();
-    entry.hud = null;
+    this.dropHud(entry);
     for (const fn of entry.cleanup) fn();
     this.latches.reset(video);
     this.entries.delete(video);
@@ -405,16 +407,16 @@ export class ContentController {
     if (this.stopped || this.discovery.stateOf(entry.video) !== 'ATTACHED') return;
     const video = entry.video;
     const latched = this.unsupportedInsertions.get(video);
-    if (latched && (latched.src !== video.src || latched.currentSrc !== video.currentSrc || latched.parent !== video.parentElement)) {
+    if (insertionContextChanged(latched, video)) {
       if (entry.handle?.hasInsertionLayoutFailure?.()) this.dropHandle(entry);
       this.unsupportedInsertions.delete(video);
     }
     const hudLatched = this.unsupportedHudInsertions.get(video);
-    if (hudLatched && (hudLatched.src !== video.src || hudLatched.currentSrc !== video.currentSrc || hudLatched.parent !== video.parentElement)) {
+    if (insertionContextChanged(hudLatched, video)) {
       this.unsupportedHudInsertions.delete(video);
     }
     if (entry.handle?.hasInsertionLayoutFailure?.()) {
-      this.unsupportedInsertions.set(video, { src: video.src, currentSrc: video.currentSrc, parent: video.parentElement });
+      this.unsupportedInsertions.set(video, insertionContext(video));
     }
     const factory = this.factory;
     const input = collectEligibilityInput(entry.video, {
@@ -494,7 +496,7 @@ export class ContentController {
     const handle = entry.handle;
     if (handle?.hasInsertionLayoutFailure?.()) {
       const video = entry.video;
-      this.unsupportedInsertions.set(video, { src: video.src, currentSrc: video.currentSrc, parent: video.parentElement });
+      this.unsupportedInsertions.set(video, insertionContext(video));
     }
     entry.handle = null;
     entry.active = false;
@@ -532,21 +534,22 @@ export class ContentController {
     };
   }
 
+  private dropHud(entry: VideoEntry): void {
+    entry.hud?.destroy();
+    entry.hud = null;
+  }
+
   private syncHud(entry: VideoEntry): void {
     // A detached video keeps its (hidden) HUD for the grace period; late session reports
     // (frames that were still in flight) must not tear it down.
     if (this.discovery.stateOf(entry.video) !== 'ATTACHED') return;
     const r = entry.result;
     // Only for videos that are actually on screen (passed the presentation and geometry points).
-    const override = siteOverrideFor(this.settings, this.hostname);
-    const topOverride = this.topHostname === null ? undefined : siteOverrideFor(this.settings, this.topHostname);
-    const disabled = !this.settings.enabled || override === false || topOverride === false ||
-      (override === undefined && !this.siteRule.enabled);
+    const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
     const show = !disabled && this.settings.hudEnabled && !this.unsupportedHudInsertions.has(entry.video) &&
       r !== null && (r.point === null || r.point >= 4) && entry.video.parentElement !== null;
     if (!show) {
-      entry.hud?.destroy();
-      entry.hud = null;
+      this.dropHud(entry);
       return;
     }
     if (!entry.hud) {
@@ -557,9 +560,8 @@ export class ContentController {
     }
     if (entry.hud.hasInsertionLayoutFailure) {
       const video = entry.video;
-      this.unsupportedHudInsertions.set(video, { src: video.src, currentSrc: video.currentSrc, parent: video.parentElement });
-      entry.hud.destroy();
-      entry.hud = null;
+      this.unsupportedHudInsertions.set(video, insertionContext(video));
+      this.dropHud(entry);
       return;
     }
     entry.hud.setAnchor(entry.video);

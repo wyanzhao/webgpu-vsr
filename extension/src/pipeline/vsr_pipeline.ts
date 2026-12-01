@@ -23,11 +23,11 @@ import {
   type ShaderSpec,
 } from './shader_source';
 import { resampleGroups, resampleParams, sourceResource, targetResource } from './resample_pipeline';
-import type { FrameSlot } from './ring';
 import type { FrameSource, FrameTarget, ModelId, OutputKind, SRComputePipeline, SourceKind } from './types';
 import { FOLD_CHANNELS, MODEL_CHANNELS, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
 import { loadWeightBundle, uploadWeightBundle, vec4Offset } from '../weights/loader';
-import { cubicWeightTable } from './cubic_weights';
+import { cubicProductTable, cubicWeightTable } from './cubic_weights';
+import { isDirectOutput } from './geometry';
 
 export interface VsrPipelineOptions {
   model: ModelId;
@@ -38,6 +38,14 @@ export interface VsrPipelineOptions {
   source?: SourceKind;
   /** Output variant ('canvas' in production; 'buffer' = planar FP16 / packed RGBA8). */
   output?: OutputKind;
+  /** Use false for an A/B comparison with the standard convolution tiling. */
+  compactConvolutions?: boolean;
+  /** Use false to benchmark the original folded input and head dispatches. */
+  optimizedKernels?: boolean;
+  /** Use false to compare zero gain against the full network. */
+  bypassZeroGain?: boolean;
+  /** Use false to compare resampling against the fraction table. */
+  cubicProducts?: boolean;
 }
 
 /** Base URL of the bundled weights: the extension origin when running inside Chrome. */
@@ -79,8 +87,8 @@ export class VsrPipeline implements SRComputePipeline {
   private allocated: VsrMemoryPlan | null = null;
   private plan: VsrMemoryPlan | null = null;
   private steps: CompiledStep[] = [];
+  private baselineHead: CompiledStep | null = null;
   private sharpness = 0.5;
-  private frameCounter = 0;
 
   constructor(private readonly options: VsrPipelineOptions) {
     this.model = options.model;
@@ -123,7 +131,11 @@ export class VsrPipeline implements SRComputePipeline {
     if (!this.weightBuffer) {
       this.weightBuffer = this.weightLedger.adopt(uploadWeightBundle(device, this.bundle), `weights-${this.model}`);
     }
-    const plan = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight);
+    const direct = isDirectOutput(inWidth, inHeight, outWidth, outHeight);
+    const products = !direct && this.options.cubicProducts !== false
+      ? cubicProductTable(2 * inWidth, 2 * inHeight, outWidth, outHeight)
+      : null;
+    const plan = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength);
     if (!this.allocated || !planFits(this.allocated, plan)) {
       this.ledger.releaseAll();
       this.buffers.clear();
@@ -133,18 +145,29 @@ export class VsrPipeline implements SRComputePipeline {
             ? GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST
             : GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST;
         const buffer = this.ledger.createBuffer(device, { label: `vsr-${b.name}`, size: b.bytes, usage });
-        if (b.name === 'cubic') device.queue.writeBuffer(buffer, 0, cubicWeightTable());
         this.buffers.set(b.name, buffer);
       }
       this.allocated = plan;
     }
+    if (!direct) device.queue.writeBuffer(this.buffer('cubic'), 0, products ?? cubicWeightTable());
     this.plan = plan;
-    const steps = buildVsrProgram(this.model, plan, (l, k, o) => this.offset(l, k, o), this.source, this.output, this.options.storageFormat);
+    const steps = buildVsrProgram(
+      this.model, plan, (l, k, o) => this.offset(l, k, o), this.source, this.output, this.options.storageFormat, this.options.compactConvolutions, !!products, this.options.optimizedKernels,
+    );
+    const headSlot = steps.length - (plan.direct ? 1 : 2);
+    const head = steps[headSlot];
+    const baselineSpec: HeadSpec | null = this.options.bypassZeroGain !== false && head.spec.kind === 'head'
+      ? { ...head.spec, k0: 0, featStride: 0, baselineOnly: true }
+      : null;
     device.pushErrorScope('validation');
     let initialized = false;
     let scopeError: GPUError | null;
     try {
-      const pipelines = await Promise.all(steps.map((s) => getComputePipeline(device, s.spec)));
+      const [pipelines, baseline] = await Promise.all([
+        Promise.all(steps.map((s) => getComputePipeline(device, s.spec))),
+        baselineSpec && getComputePipeline(device, baselineSpec),
+      ]);
+      this.baselineHead = baseline && baselineSpec ? { ...head, spec: baselineSpec, slot: headSlot, pipeline: baseline } : null;
       const params = this.buffers.get('params')!;
       this.steps = steps.map((s, i) => {
         device.queue.writeBuffer(params, i * UNIFORM_SLOT_BYTES, encodeLayerParams(s.params));
@@ -177,21 +200,9 @@ export class VsrPipeline implements SRComputePipeline {
     this.encodeFrame(commandEncoder, { kind: 'texture', texture: externalTexture }, { kind: 'canvas', view: targetCanvasView }, timestampWrites);
   }
 
-  /** Execute with a frame-ring slot: its uniform carries this frame's parameters. */
-  executeSlot(commandEncoder: GPUCommandEncoder, externalTexture: GPUExternalTexture, targetCanvasView: GPUTextureView, slot: FrameSlot): void {
-    this.encodeFrame(
-      commandEncoder,
-      { kind: 'texture', texture: externalTexture },
-      { kind: 'canvas', view: targetCanvasView },
-      slot.timestampWrites,
-      slot.uniformBuffer,
-    );
-  }
-
   /**
-   * Record the whole network into one compute pass. `frameUniform` (a ring slot buffer) is
-   * filled with the current frame parameters; without it the pipeline's own uniform is used.
-   * `stopAfter` ends the pass after the named dispatch (see stepLabels) to inspect
+   * Record the whole network into one compute pass. `stopAfter` ends the pass
+   * after the named dispatch (see stepLabels) to inspect
    * intermediate activations.
    */
   encodeFrame(
@@ -199,19 +210,20 @@ export class VsrPipeline implements SRComputePipeline {
     source: FrameSource,
     target: FrameTarget,
     timestampWrites?: GPUComputePassTimestampWrites,
-    frameUniform?: GPUBuffer,
     stopAfter?: string,
   ): void {
     const device = this.device;
     if (!device || !this.plan || !this.steps.length) throw new Error('VsrPipeline.execute before initialize');
     if (source.kind !== this.source) throw new Error(`pipeline expects a '${this.source}' source, got '${source.kind}'`);
     if (target.kind !== this.output) throw new Error(`pipeline expects a '${this.output}' target, got '${target.kind}'`);
-    this.frameCounter = (this.frameCounter + 1) >>> 0;
-    const frame = frameUniform ?? this.buffers.get('frame')!;
-    if (frameUniform) device.queue.writeBuffer(frameUniform, 0, encodeFrameParams(this.sharpness, this.frameCounter));
+    const frame = this.buffers.get('frame')!;
     const pass = encoder.beginComputePass(timestampWrites ? { label: this.id, timestampWrites } : { label: this.id });
     if (stopAfter !== undefined && !this.steps.some((s) => s.label === stopAfter)) throw new Error(`no dispatch named ${stopAfter}`);
-    for (const step of this.steps) {
+    // The head is the only consumer of the neural feature maps. Zero gain uses
+    // the exact source baseline and, if needed, the same final resample dispatch.
+    const baseline = this.sharpness === 0 && stopAfter === undefined ? this.baselineHead : null;
+    for (let i = baseline?.slot ?? 0; i < this.steps.length; i++) {
+      const step = i === baseline?.slot ? baseline : this.steps[i];
       const bindGroup = step.bindGroup ?? this.frameBindGroup(step, source, target, frame);
       pass.setPipeline(step.pipeline);
       pass.setBindGroup(0, bindGroup);
@@ -223,8 +235,11 @@ export class VsrPipeline implements SRComputePipeline {
 
   setSharpness(sharpness: number): void {
     const data = encodeFrameParams(sharpness);
+    if (sharpness === this.sharpness) return;
     this.sharpness = sharpness;
     const frame = this.buffers.get('frame');
+    // Writes and draws are ordered on the queue. The session encodes and submits each
+    // frame synchronously, well before another settings callback can change the gain.
     if (this.device && frame) this.device.queue.writeBuffer(frame, 0, data);
   }
 
@@ -260,6 +275,7 @@ export class VsrPipeline implements SRComputePipeline {
     this.allocated = null;
     this.plan = null;
     this.steps = [];
+    this.baselineHead = null;
   }
 
   private buffer(name: BufferRef): GPUBuffer {
@@ -280,13 +296,14 @@ export class VsrPipeline implements SRComputePipeline {
       entries.push({ binding: 1, resource: { buffer: this.buffer('cat0') } }, { binding: 2, resource: sourceResource(source) });
     } else if (kind === 'head') {
       const out: GPUBindingResource = this.plan!.direct ? targetResource(target) : { buffer: this.buffer(INTERNAL_ALIAS) };
-      entries.push(
-        { binding: 1, resource: { buffer: frame } },
-        { binding: 2, resource: { buffer: this.buffer('weights') } },
-        { binding: 3, resource: { buffer: this.buffer('cat0') } },
-        { binding: 4, resource: sourceResource(source) },
-        { binding: 5, resource: out },
-      );
+      if (!step.spec.baselineOnly) {
+        entries.push(
+          { binding: 1, resource: { buffer: frame } },
+          { binding: 2, resource: { buffer: this.buffer('weights') } },
+          { binding: 3, resource: { buffer: this.buffer('cat0') } },
+        );
+      }
+      entries.push({ binding: 4, resource: sourceResource(source) }, { binding: 5, resource: out });
     } else if (kind === 'resample') {
       entries.push(
         { binding: 1, resource: { buffer: this.buffer(INTERNAL_ALIAS) } },
@@ -312,12 +329,15 @@ export type TensorOffsetFn = (layer: LayerName, kind: 'weight' | 'bias', op: Ten
  * uniform parameters, workgroup counts and buffer bindings of every dispatch, in order.
  */
 export function buildVsrProgram(
-model: ModelId,
-plan: VsrMemoryPlan,
-offsetOf: TensorOffsetFn,
-source: SourceKind,
-output: OutputKind,
-storageFormat: GPUTextureFormat,
+  model: ModelId,
+  plan: VsrMemoryPlan,
+  offsetOf: TensorOffsetFn,
+  source: SourceKind,
+  output: OutputKind,
+  storageFormat: GPUTextureFormat,
+  allowCompact = true,
+  cubicProducts = false,
+  optimizedKernels = true,
 ): VsrStep[] {
   const K = MODEL_CHANNELS[model];
   const L = plan.levels;
@@ -327,6 +347,8 @@ storageFormat: GPUTextureFormat,
   const H = plan.input.height;
   const steps: VsrStep[] = [];
   const catName = (l: number) => `cat${l}` as VsrBufferName;
+  // The 1280x720 source aligns to 1280x736 and folds to 640x368.
+  const compactModel = allowCompact && L[0].width * L[0].height <= 640 * 368 ? model : undefined;
   const conv = (
     label: string,
     spec: Omit<ConvSpec, 'kind' | 'kb' | 'tx' | 'ty' | 'cch'>,
@@ -336,7 +358,7 @@ storageFormat: GPUTextureFormat,
     op3: TensorOp,
     buffers: BufferRef[],
   ) => {
-    const t = convTiling(spec.k, spec.proj?.cin ?? 0, L[outLevel].width * L[outLevel].height);
+    const t = convTiling(spec.k, spec.proj?.cin ?? 0, L[outLevel].width * L[outLevel].height, compactModel);
     const tileIn = spec.upsample ? { w: t.tx / 2, h: t.ty / 2 } : { w: t.tx, h: t.ty };
     const full: ConvSpec = { kind: 'conv', ...spec, ...t, cch: convChunk(spec.cin, tileIn.w, tileIn.h) };
     const params: LayerParamsData = {
@@ -357,6 +379,8 @@ storageFormat: GPUTextureFormat,
     });
   };
 
+  // The diagnostic half4 source can supply all four lanes.
+  const foldedRgb = optimizedKernels && source !== 'half4';
   const fold: FoldSpec = { kind: 'fold', source, catStride: cs[0] };
   steps.push({
     label: 'fold',
@@ -368,7 +392,7 @@ storageFormat: GPUTextureFormat,
   for (let i = 0; i < 4; i++) {
     const layer = `rb${i}` as LayerName;
     const cin = i === 0 ? FOLD_CHANNELS : K[i - 1];
-    conv(`${layer}A`, { cin, inStride: cs[i], inOffset: 0, k: K[i], outStride: K[i], outOffset: 0, upsample: false }, i, i, layer, '3x3_0', [
+    conv(`${layer}A`, { cin, inStride: cs[i], inOffset: 0, k: K[i], outStride: K[i], outOffset: 0, upsample: false, foldedRgb: i === 0 && foldedRgb ? 'input' : undefined }, i, i, layer, '3x3_0', [
       catName(i),
       'mid',
     ]);
@@ -384,6 +408,7 @@ storageFormat: GPUTextureFormat,
         outOffset: K[i],
         upsample: false,
         proj: { cin, offset: 0 },
+        foldedRgb: i === 0 && foldedRgb ? 'projection' : undefined,
         pool: { stride: poolStride, offset: 0 },
       },
       i,
@@ -434,7 +459,7 @@ storageFormat: GPUTextureFormat,
     );
   }
   const headOutput: OutputKind = plan.direct ? output : 'buffer';
-  const head: HeadSpec = { kind: 'head', k0: K[0], featStride: cs[0], source, output: headOutput, storageFormat };
+  const head: HeadSpec = { kind: 'head', k0: K[0], featStride: cs[0], source, output: headOutput, storageFormat, optimized: optimizedKernels };
   steps.push({
     label: 'head',
     spec: head,
@@ -450,10 +475,14 @@ storageFormat: GPUTextureFormat,
       srcW: W,
       srcH: H,
     },
-    groups: [L[0].width / 8, L[0].height / 8],
+    // Each 8x8 feature tile covers 16x16 source pixels. Whole tiles beyond
+    // the picture have no writes. The head still reads the padded feature extent.
+    groups: optimizedKernels
+      ? [Math.ceil(W / 16), Math.ceil(H / 16)]
+      : [L[0].width / 8, L[0].height / 8],
   });
   if (!plan.direct) {
-    const spec: ResampleSpec = { kind: 'resample', source: 'planar', output, storageFormat };
+    const spec: ResampleSpec = { kind: 'resample', source: 'planar', output, storageFormat, cubicProducts: cubicProducts || undefined };
     const ow = plan.output.width;
     const oh = plan.output.height;
     steps.push({ label: 'resample', spec, params: resampleParams(2 * W, 2 * H, 2 * W, ow, oh), groups: resampleGroups(ow, oh) });

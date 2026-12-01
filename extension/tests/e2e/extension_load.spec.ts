@@ -117,7 +117,7 @@ test.describe('extension load', () => {
     // onInstalled wrote the defaults (IMPLEMENTATION_NOTES section 5).
     await expect
       .poll(() => worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings))
-      .toEqual({ enabled: true, qualityLevel: 1, sharpness: 0.5, hudEnabled: false, siteOverrides: {} });
+      .toEqual({ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, siteOverrides: {} });
 
     // Round-trip a request through the runtime message router from an extension page.
     const page = await context.newPage();
@@ -237,7 +237,7 @@ test.describe('extension load', () => {
     await expect(page.locator('#hud')).not.toBeChecked();
     await expect(page.locator('#quality')).toHaveValue('1');
     await expect(page.locator('#quality option')).toHaveText(['Medium', 'Low', 'Basic']);
-    await expect(page.locator('#sharpness')).toHaveValue('0.5');
+    await expect(page.locator('#sharpness')).toHaveValue('0.25');
     await expect(page.locator('#status')).not.toHaveText('…');
     const logo = await page.locator('.logo').evaluate((img: HTMLImageElement) => img.naturalWidth);
     expect(logo).toBe(48);

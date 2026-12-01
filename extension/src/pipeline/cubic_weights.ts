@@ -1,3 +1,5 @@
+import { resampleScale } from './geometry';
+
 /**
  * Exact Catmull-Rom (a = -0.5) tap weights of dlpp_ResampleAndComposeFP16E for every half
  * fraction t in [0, 1] (docs/IMPLEMENTATION_NOTES.md 3.11, semantics/resample.ptx).
@@ -92,11 +94,77 @@ let table: Uint32Array | null = null;
 export function cubicWeightTable(): Uint32Array {
   if (table) return table;
   const out = new Uint32Array(2 * CUBIC_TABLE_ENTRIES);
+  const weights = new Float16Array(out.buffer);
   for (let i = 0; i < CUBIC_TABLE_ENTRIES; i++) {
-    const w = cubicWeightsForFraction(halfFromBits(i)).map(halfToBits);
-    out[2 * i] = ((w[0] as number) | ((w[1] as number) << 16)) >>> 0;
-    out[2 * i + 1] = ((w[2] as number) | ((w[3] as number) << 16)) >>> 0;
+    weights.set(cubicWeightsForFraction(halfFromBits(i)), 4 * i);
   }
   table = out;
   return out;
+}
+
+/** Four u32 words per output coordinate: two packed tap pairs, phase index, padding. */
+const AXIS_WORDS = 4;
+const PRODUCT_WORDS = 8; // 16 half-rounded products packed in pairs
+const MAX_PHASE_PAIRS = 1024;
+
+function packPair(low: number, high: number): number {
+  return low | (high << 16);
+}
+
+/**
+ * Precalculate the clamped source coordinates and the 16 half-rounded weight products
+ * for each phase pair in this output shape. Fall back to the fraction table for scale
+ * ratios with too many phases or when the product table would use more GPU memory.
+ */
+export function cubicProductTable(sw: number, sh: number, ow: number, oh: number): Uint32Array<ArrayBuffer> | null {
+  const scale = resampleScale(sw, sh, ow, oh);
+  const axisWords = AXIS_WORDS * (ow + oh);
+  const pairLimit = Math.min(MAX_PHASE_PAIRS, Math.floor((CUBIC_TABLE_BYTES / 4 - axisWords) / PRODUCT_WORDS));
+  if (sw > 65536 || sh > 65536 || pairLimit < 1) return null;
+  const axes = new Uint32Array(axisWords);
+
+  function fillAxis(input: number, output: number, factor: number, start: number, phaseStride: number) {
+    const clamp = (tap: number) => Math.min(input - 1, Math.max(0, tap));
+    const phases = new Map<number, number>();
+    const fractions: number[] = [];
+    for (let i = 0; i < output; i++) {
+      // Fused f32 center coordinate. The product and subtraction are exact in
+      // float64 at the supported texture sizes, leaving just one f32 rounding.
+      const center = Math.fround((i + 0.5) * factor - 0.5);
+      const base = Math.floor(center);
+      const t = Math.f16round(Math.fround(center - base));
+      let phase = phases.get(t);
+      if (phase === undefined) {
+        phase = fractions.length;
+        if ((phase + 1) * phaseStride > pairLimit) return null;
+        phases.set(t, phase);
+        fractions.push(t);
+      }
+      const at = AXIS_WORDS * (start + i);
+      axes[at] = packPair(clamp(base - 1), clamp(base));
+      axes[at + 1] = packPair(clamp(base + 1), clamp(base + 2));
+      axes[at + 2] = phase * phaseStride;
+    }
+    return fractions;
+  }
+
+  const xs = fillAxis(sw, ow, scale.x, 0, 1);
+  if (!xs) return null;
+  const ys = fillAxis(sh, oh, scale.y, ow, xs.length);
+  if (!ys) return null;
+  const table = new Uint32Array(axisWords + PRODUCT_WORDS * xs.length * ys.length);
+  table.set(axes);
+  // A half store applies the single rounding to each product. The GPU reads
+  // pairs of these halves as u32 words.
+  const products = new Float16Array(table.buffer, axisWords * 4);
+  let at = 0;
+  const xWeights = xs.map(cubicWeightsForFraction);
+  for (const wy of ys.map(cubicWeightsForFraction)) {
+    for (const wx of xWeights) {
+      for (const y of wy) {
+        for (const x of wx) products[at++] = x * y;
+      }
+    }
+  }
+  return table;
 }

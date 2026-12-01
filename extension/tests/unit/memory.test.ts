@@ -1,8 +1,8 @@
 import { afterAll, describe, expect, it } from 'vitest';
 import { GpuMemoryLedger, UNIFORM_SLOT_BYTES, bufferSize, planBicubicMemory, planFits, planVsrMemory, vsrDispatchCount } from '../../src/pipeline/memory';
-import { CUBIC_TABLE_BYTES } from '../../src/pipeline/cubic_weights';
+import { CUBIC_TABLE_BYTES, cubicProductTable } from '../../src/pipeline/cubic_weights';
 import { VsrPipeline } from '../../src/pipeline/vsr_pipeline';
-import { BicubicPipeline } from '../../src/pipeline/resample_pipeline';
+import { BasicPipeline } from '../../src/pipeline/resample_pipeline';
 import { FrameRing } from '../../src/pipeline/ring';
 import type { ModelId } from '../../src/pipeline/types';
 import { nodeBundle, nodeGpuContext } from '../harness/node_gpu';
@@ -38,8 +38,7 @@ describe('allocation plan', () => {
     const total = plan.activationBytes + WEIGHT_BYTES.low + ring.memoryBytes();
     ring.destroy();
     console.log(`[memory] low 960x540->1920x1080: activations ${(plan.activationBytes / MB).toFixed(3)} MB, total ${(total / MB).toFixed(3)} MB`);
-    // pins the figure reported in docs/BENCHMARKS.md (there is no VRAM ceiling; the total is tracked, not bounded)
-    expect(total).toBe(19_301_088);
+    expect(total).toBe(19_300_320);
   });
 
   it('re-anchoring fits smaller inputs into the existing allocation', () => {
@@ -88,7 +87,8 @@ describe('real pipeline allocations (Dawn)', () => {
         const pipe = new VsrPipeline({ model, storageFormat: ctx.storageFormat, weights: await nodeBundle(model) });
         pipes.push(pipe);
         await pipe.initialize(ctx.device, w, h, ow, oh);
-        const plan = planVsrMemory(model, w, h, ow, oh);
+        const products = cubicProductTable(2 * w, 2 * h, ow, oh);
+        const plan = planVsrMemory(model, w, h, ow, oh, products?.byteLength);
         expect(pipe.memoryBytes()).toBe(plan.activationBytes + WEIGHT_BYTES[model]);
         const labels = pipe.memoryBreakdown().map((b) => b.label);
         expect(labels).toContain(`weights-${model}`);
@@ -113,12 +113,14 @@ describe('real pipeline allocations (Dawn)', () => {
     await pipe.initialize(ctx.device, 1280, 720, 1920, 1080);
     expect(pipe.activationBuffer('cat0')).not.toBe(cat0);
     expect(pipe.internalBuffer()).not.toBeNull();
-    expect(pipe.memoryBytes()).toBe(planVsrMemory('low', 1280, 720, 1920, 1080).activationBytes + WEIGHT_BYTES.low);
+    const products = cubicProductTable(2560, 1440, 1920, 1080)!;
+    expect(products.byteLength).toBeLessThan(CUBIC_TABLE_BYTES);
+    expect(pipe.memoryBytes()).toBe(planVsrMemory('low', 1280, 720, 1920, 1080, products.byteLength).activationBytes + WEIGHT_BYTES.low);
   });
 
   it('Quality 0 owns a single uniform slot and the cubic weight table', async () => {
     const ctx = await nodeGpuContext();
-    const q0 = new BicubicPipeline({ storageFormat: ctx.storageFormat });
+    const q0 = new BasicPipeline({ storageFormat: ctx.storageFormat, cubicProducts: false });
     await q0.initialize(ctx.device, 960, 540, 1920, 1080);
     expect(planBicubicMemory()).toEqual([
       { name: 'params', bytes: UNIFORM_SLOT_BYTES },
@@ -129,6 +131,26 @@ describe('real pipeline allocations (Dawn)', () => {
     await q0.initialize(ctx.device, 1280, 720, 1600, 900); // same device: nothing reallocated
     expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + CUBIC_TABLE_BYTES);
     q0.destroy();
+    expect(q0.memoryBytes()).toBe(0);
+  });
+
+  it('reuses the uniform and accounts for each Basic filter across geometry changes', async () => {
+    const ctx = await nodeGpuContext();
+    const q0 = new BasicPipeline({ storageFormat: ctx.storageFormat, lanczosUpscale: true });
+    try {
+      await q0.initialize(ctx.device, 960, 540, 1920, 1080);
+      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES);
+      await q0.initialize(ctx.device, 960, 540, 1600, 900);
+      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + 32 * (1600 + 900));
+      await q0.initialize(ctx.device, 960, 540, 900, 500);
+      const products = cubicProductTable(960, 540, 900, 500)!;
+      expect(products.byteLength).toBeLessThan(CUBIC_TABLE_BYTES);
+      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES + products.byteLength);
+      await q0.initialize(ctx.device, 960, 540, 1920, 1080);
+      expect(q0.memoryBytes()).toBe(UNIFORM_SLOT_BYTES);
+    } finally {
+      q0.destroy();
+    }
     expect(q0.memoryBytes()).toBe(0);
   });
 });

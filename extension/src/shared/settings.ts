@@ -7,7 +7,7 @@
  * every read goes through {@link sanitizeSettings}.
  */
 
-/** 0 = Quality 0 (Catmull-Rom bicubic), 1 = RTX VSR low (folded), 2 = RTX VSR medium (folded). */
+/** 0 = Basic resampling, 1 = RTX VSR low (folded), 2 = RTX VSR medium (folded). */
 export type QualityLevel = 0 | 1 | 2;
 
 export interface UserSettings {
@@ -37,7 +37,7 @@ export const SETTINGS_STORAGE_KEY = 'settings';
 export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   enabled: true,
   qualityLevel: 1,
-  sharpness: 0.5,
+  sharpness: 0.25,
   hudEnabled: false,
   siteOverrides: Object.freeze({}) as Record<string, boolean>,
 });
@@ -46,7 +46,7 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
 export const MAX_SITE_OVERRIDES = 2000;
 
 export const QUALITY_LABELS: Readonly<Record<QualityLevel, string>> = Object.freeze({
-  0: 'Basic · Catmull-Rom bicubic',
+  0: 'Basic',
   1: 'RTX VSR Low',
   2: 'RTX VSR Medium',
 });
@@ -161,13 +161,7 @@ export function applySettingsPatch(current: UserSettings, rawPatch: unknown): Us
       else siteOverrides[host] = value;
     }
   }
-  return sanitizeSettings({
-    enabled: patch.enabled ?? base.enabled,
-    qualityLevel: patch.qualityLevel ?? base.qualityLevel,
-    sharpness: patch.sharpness ?? base.sharpness,
-    hudEnabled: patch.hudEnabled ?? base.hudEnabled,
-    siteOverrides,
-  });
+  return sanitizeSettings({ ...base, ...patch, siteOverrides });
 }
 
 export function settingsEqual(a: UserSettings, b: UserSettings): boolean {

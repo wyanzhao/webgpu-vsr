@@ -23,7 +23,7 @@ source; otherwise the page's own picture is left as is.
 
 ## Features
 
-- Low and medium reconstructed networks, plus Quality 0 Catmull-Rom bicubic resampling (**Basic** in the popup).
+- Low and medium reconstructed networks, plus Lanczos-3 upscaling (**Basic** in the popup).
 - GPU processing driven by decoded video frames, without CPU pixel readbacks.
 - Picture-only hiding that preserves native controls, WebVTT captions and pointer input.
 - Player resize, theater mode and container fullscreen support, with a 4K (3840x2160) output ceiling.
@@ -131,10 +131,11 @@ Open a video page and click the extension icon:
 - **Enable on this site** controls the current tab's hostname, including embedded players
   when the top-level site is disabled. Disabling globally or for a site removes the canvas
   and HUD and restores native playback.
-- **Quality** selects 0 (bicubic), 1 (low) or 2 (medium). Low is the default; the choice is
+- **Quality** selects 0 (Basic), 1 (low) or 2 (medium). Low is the default. The choice is
   a ceiling for the automatic downgrade controller.
-- **Sharpness** scales the learned residual from 0 to 1. The default, 0.5, is the network's
-  native output. Quality 0 has no learned residual and is unaffected by this control.
+- **Sharpness** controls the learned residual. The default of 0.25 uses half the network's
+  residual. Use 0.5 for its native strength or 0 to keep only the source baseline.
+  The Basic filter has no learned residual.
 - **Performance HUD** shows the resolution, active model, GPU time, frame rate and drops.
   It stays hidden when processing is disabled globally, for the frame or top-level site,
   or by the built-in site rule. The popup also lists videos in the current tab and their processing state.
@@ -174,6 +175,10 @@ Retina display a 720p video in a 1280x720 CSS-px player is therefore presented d
 See the binding [implementation notes](docs/IMPLEMENTATION_NOTES.md) for exact contracts.
 
 ## Performance
+
+See the [current neural tier and fixed-scale Basic measurements](docs/BENCHMARKS.md#fixed-scale-basic-and-convolution-workgroups)
+and the [Lanczos-3 quality comparison](docs/BENCHMARKS.md#basic-upscaling-ab-2026-11-30).
+The earlier Quality 0 results below use Catmull-Rom.
 
 Measured on 2026-11-01 with the production texture-to-canvas path, back-to-back frames,
 GPU timestamps, 40 warm-up frames and 200 measured frames per case. These are compute-pass

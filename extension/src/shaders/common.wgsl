@@ -21,12 +21,12 @@ struct LayerParams {
   f3: f32,
 }
 
-// Per-frame parameters (frame-ring slot uniform).
+// VSR head settings, updated when sharpness changes.
 struct FrameParams {
   gain: f32,   // residual gain g = 2 * sharpness
   exact: u32,  // 1 when g == 1: use the exact half composition H(H(B+T)-0.5)
-  frame: u32,  // frame counter (diagnostics)
-  pad: u32,
+  pad0: u32,
+  pad1: u32,
 }
 
 // Rounding policy. The Metal compiler may evaluate f16 arithmetic at higher precision and

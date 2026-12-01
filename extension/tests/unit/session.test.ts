@@ -53,7 +53,7 @@ describe('tier selection', () => {
     for (const tier of ['quality0_bicubic', 'low', 'medium'] as QualityTier[]) {
       const p = createPipeline(tier, gpu);
       expect(p.id).toBe(pipelineIdForTier(tier));
-      expect(typeof p.executeSlot).toBe('function');
+      expect(typeof p.execute).toBe('function');
     }
   });
 });

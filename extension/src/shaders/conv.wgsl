@@ -45,6 +45,24 @@ const TILE_N: u32 = SW * SH * CCH4;
 
 var<workgroup> tile: array<vec4<f16>, TILE_N>;
 
+fn dot_input(x: vec4<f32>, w: vec4<f32>) -> f32 {
+#if FOLD_INPUT
+  return dot(x.xyz, w.xyz);
+#else
+  return dot(x, w);
+#endif
+}
+
+#if PROJ
+fn dot_projection(x: vec4<f32>, w: vec4<f32>) -> f32 {
+#if FOLD_PROJECTION
+  return dot(x.xyz, w.xyz);
+#else
+  return dot(x, w);
+#endif
+}
+#endif
+
 @compute @workgroup_size(NT)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let kg = li / NB;
@@ -90,7 +108,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       }
       for (var kk = 0u; kk < KB; kk++) {
         let w = vec4<f32>(WT[P.w1 + (kg * KB + kk) * CINX4 + c]);
-        pacc[kk] += vec4<f32>(dot(xv[0], w), dot(xv[1], w), dot(xv[2], w), dot(xv[3], w));
+        pacc[kk] += vec4<f32>(dot_projection(xv[0], w), dot_projection(xv[1], w), dot_projection(xv[2], w), dot_projection(xv[3], w));
       }
     }
     for (var kk = 0u; kk < KB; kk++) {
@@ -147,16 +165,16 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
             let s0 = u32(((i32(s) - 1) >> 1u) + 1);
             let s1 = u32(((i32(s)) >> 1u) + 1);
             a += vec4<f32>(
-              dot(vec4<f32>(pt[r0 * 3u + s0]), w),
-              dot(vec4<f32>(pt[r0 * 3u + s1]), w),
-              dot(vec4<f32>(pt[r1 * 3u + s0]), w),
-              dot(vec4<f32>(pt[r1 * 3u + s1]), w));
+              dot_input(vec4<f32>(pt[r0 * 3u + s0]), w),
+              dot_input(vec4<f32>(pt[r0 * 3u + s1]), w),
+              dot_input(vec4<f32>(pt[r1 * 3u + s0]), w),
+              dot_input(vec4<f32>(pt[r1 * 3u + s1]), w));
 #else
             a += vec4<f32>(
-              dot(vec4<f32>(pt[r * 4u + s]), w),
-              dot(vec4<f32>(pt[r * 4u + s + 1u]), w),
-              dot(vec4<f32>(pt[(r + 1u) * 4u + s]), w),
-              dot(vec4<f32>(pt[(r + 1u) * 4u + s + 1u]), w));
+              dot_input(vec4<f32>(pt[r * 4u + s]), w),
+              dot_input(vec4<f32>(pt[r * 4u + s + 1u]), w),
+              dot_input(vec4<f32>(pt[(r + 1u) * 4u + s]), w),
+              dot_input(vec4<f32>(pt[(r + 1u) * 4u + s + 1u]), w));
 #endif
           }
         }

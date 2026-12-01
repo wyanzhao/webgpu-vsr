@@ -36,8 +36,13 @@ async function allSpecs(): Promise<Map<string, ShaderSpec>> {
           }
     }
   }
-  for (const source of ['texture', 'rgba8'] as const)
-    for (const output of OUTPUTS) for (const storageFormat of FORMATS) add({ kind: 'resample', source, output, storageFormat });
+  for (const source of ['texture', 'rgba8'] as const) {
+    for (const output of OUTPUTS) for (const storageFormat of FORMATS) {
+      add({ kind: 'resample', source, output, storageFormat });
+      add({ kind: 'resample', source, output, storageFormat, lanczos: true });
+      add({ kind: 'resample', source, output, storageFormat, lanczos: true, lanczos2x: true });
+    }
+  }
   return specs;
 }
 
@@ -56,7 +61,7 @@ describe('WGSL compilation on Dawn/Metal', () => {
     const kinds = new Map<string, number>();
     for (const s of specs.values()) kinds.set(s.kind, (kinds.get(s.kind) ?? 0) + 1);
     expect(kinds.get('fold')).toBe(SOURCES.length * 2); // x2: cat0 strides of low and medium
-    expect(kinds.get('resample')).toBe(3 * OUTPUTS.length * FORMATS.length); // planar, texture, rgba8
+    expect(kinds.get('resample')).toBe(7 * OUTPUTS.length * FORMATS.length); // cubic planar and three filter variants for texture/rgba8
     expect(kinds.get('head')).toBeGreaterThanOrEqual(2 * SOURCES.length * 2);
     expect(kinds.get('conv')).toBeGreaterThan(20);
   });

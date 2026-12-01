@@ -51,13 +51,16 @@ export interface VsrMemoryPlan {
   activationBytes: number;
 }
 
-/** Number of compute dispatches the VSR pipeline records per frame (one params slot each). */
+/** Number of compute dispatches in the full VSR program (one params slot each). */
 export function vsrDispatchCount(direct: boolean): number {
   // fold + 4 x (rbA, rbB) + (rb4A, rb4B) + 4 x (up, tbA, tbB) + head [+ resample]
   return 1 + 8 + 2 + 12 + 1 + (direct ? 0 : 1);
 }
 
-export function planVsrMemory(model: ModelId, inWidth: number, inHeight: number, outWidth: number, outHeight: number): VsrMemoryPlan {
+export function planVsrMemory(
+  model: ModelId, inWidth: number, inHeight: number, outWidth: number, outHeight: number,
+  cubicBytes = CUBIC_TABLE_BYTES,
+): VsrMemoryPlan {
   const K = MODEL_CHANNELS[model];
   const levels = levelSizes(inWidth, inHeight);
   const aligned = alignedSize(inWidth, inHeight);
@@ -81,7 +84,7 @@ export function planVsrMemory(model: ModelId, inWidth: number, inHeight: number,
   buffers.push({ name: 'params', bytes: vsrDispatchCount(direct) * UNIFORM_SLOT_BYTES });
   buffers.push({ name: 'frame', bytes: UNIFORM_SLOT_BYTES });
   // exact Catmull-Rom weights of the internal -> target resample (cubic_weights.ts)
-  if (!direct) buffers.push({ name: 'cubic', bytes: CUBIC_TABLE_BYTES });
+  if (!direct) buffers.push({ name: 'cubic', bytes: cubicBytes });
   return {
     model,
     input: { width: inWidth, height: inHeight },

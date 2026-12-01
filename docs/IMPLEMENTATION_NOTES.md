@@ -56,6 +56,8 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
 4. **RB** (encoder rb0..rb4, decoder inner RBs):
    `RB(x) = ELU(C3_1(ELU(C3_0(x)))) + C1(x)`; `C3_*` include their biases; `C1` (1x1 projection)
    is **biasless** (its stored bias is exactly zero — never add it). No activation after the sum.
+   For texture and RGBA8 sources, the first convolution and projection use the three RGB
+   lanes of each folded input pixel. The diagnostic half4 source retains all four lanes.
    ELU(v) = v if v >= 0 else exp(v) - 1.
 5. **Encoder**: `x0 = F`; for i in 0..3: `s_i = RB_i(x_i)` (kept as skip), `x_{i+1} = Pool(s_i)`;
    `b = RB_4(x_4)`. Resolutions: level i is `P0 / 2^i`.
@@ -76,21 +78,25 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
    `k = 16*color + 4*(oy % 4) + (ox % 4)`, `T = H((1 + tanh(z[fy,fx,k])) / 2)`.
    Compute tanh as the SASS does: `ep = exp2(z*log2e), em = exp2(-z*log2e)`,
    `t = (ep - em) / (ep + em)` in f32, `T = H(0.5 * (t + 1))`.
+   Each head workgroup covers 32x32 output pixels. Dispatch stops at the last
+   tile intersecting the picture. The 3x3 reads the whole padded feature extent for its halo.
 9. **Baseline B** from the ORIGINAL (unfolded, padded) source at scale 2, NOT 4:
    `fxs = (ox + 0.5)/2 - 0.5`, `ix = floor(fxs)`, taps `ix-1..ix+2` clamped to `[0, TW-1]`
    (same for y with TH). Source normalisation `N = H(H(I + 1) * 0.5)` per RGB channel.
+   The head evaluates `H((I + 1) * 0.5)`. For a half input the smallest nonzero magnitude
+   of `I + 1` is `2^-11`, so division by two preserves the binary16 rounding.
    Stored coefficients (phase = `ox % 2` horizontally, `oy % 2` vertically):
    phase 0: `[-0.03515625, 0.26171875, 0.87890625, -0.10546875]`,
    phase 1: `[-0.10546875, 0.87890625, 0.26171875, -0.03515625]` (all exactly representable).
    Half dot `D(v,w)`: `a = H(v0*w0); a = H(fma(v2,w2,a)); b = H(v1*w1); b = H(fma(v3,w3,b)); D = H(a+b)`.
    Four horizontal D (rows iy-1..iy+2), then vertical D over those → B.
 10. **Composition**: `out = H(H(B + T) - 0.5)`; final presentation clamps to [0,1].
-    `sharpness` setting (default 0.5) scales the learned residual: gain `g = 2*sharpness`;
+    `sharpness` setting (default 0.25) scales the learned residual: gain `g = 2*sharpness`;
     when `g == 1` use the exact expression above, otherwise `out = H(B + g*(T - 0.5))`
     (f32 arithmetic followed by one half rounding).
 11. **Resample** (`dlpp_ResampleAndComposeFP16E`), used when the output size differs from
-    the internal `2W x 2H` (scale `float(2W)/float(OW)`), and always for Quality 0 (source =
-    preprocess layout 1: planar `H(R), H(G), H(B)` in [0,1] at W x H, scale `W/OW`):
+    the internal `2W x 2H` (scale `float(2W)/float(OW)`), and for Basic when either axis
+    shrinks (source = preprocess layout 1: `H(R), H(G), H(B)` in [0,1] at W x H, scale `W/OW`):
     `c = (u + 0.5)*scale - 0.5`, taps `floor(c)-1..+2` clamped to `[0, valid-1]` (edge
     replication); Catmull-Rom cubic, **a = -0.5** — the PTX constants are 1.5, -2.5, 2.0, 0.5,
     -0.5, 1.0 (`P-1 = -0.5t^3 + t^2 - 0.5t`, `P0 = 1.5t^3 - 2.5t^2 + 1`,
@@ -106,12 +112,27 @@ Parameter names: `Flatten_DLPP_<model>_2x_<layer>_<kind>_<op>` with layer in
     1280 -> 854 wide, column 194: 78 differing bytes in the unit test's 854x480 frame). The kernel
     therefore reads the four weights of its half t from a 15,361-entry table indexed by the half
     bit pattern of t (`src/pipeline/cubic_weights.ts`, single rounding evaluated exactly in
-    float64; 122,888 bytes, one storage buffer per resampling pipeline). The direct 2x
-    presentation (`dlpp_postProcessE`) truncates instead: clamp, `trunc(v*255)`.
+    float64; 122,888 bytes). The geometry-specific layout stores the
+    clamped taps for each axis and the 16 half-rounded products per phase pair. It uses
+    the same accumulation and byte conversion, with the fraction table as the fallback
+    when phase count or allocation size exceeds the table budget. The direct 2x presentation
+    (`dlpp_postProcessE`) clamps then truncates to `trunc(v*255)`.
 12. Output ceiling: let target = video display rect in device pixels clamped to
     3840x2160 (long side ≤ 3840, short side ≤ 2160, aspect preserved). If target ≥ internal
     `2W x 2H` in both axes, present the internal image directly (compositor scales the rest);
     otherwise resample internal → target.
+13. **Basic upscale** uses Lanczos-3 when neither axis shrinks. The CPU builds six normalized
+    weights and the first tap index for each output column and row at pipeline initialization.
+    One workgroup loads the source footprint of a 32x8 output tile, shares horizontal results,
+    and then filters vertically in f32. The shader uses edge replication and the same rounded
+    8-bit store as the cubic resampler. At exactly 2× in both axes, the two phases are
+    shader constants and one thread emits two adjacent columns in a 32x16 output tile.
+    The fixed-scale dispatch needs only the parameter uniform and uses the same filter
+    and rounding as the arbitrary-ratio dispatch. Both work without `shader-f16`.
+14. **Zero residual gain** in Low or Medium uses the same SR head baseline and 8-bit
+    conversion. The head specialization omits the learned residual and the frame encoder
+    starts at the head. For an indirect output, the existing cubic dispatch consumes its
+    planar result. A nonzero gain selects the full network on the next submission.
 
 Numerics policy: weights and stored activations FP16; convolution accumulation in **f32**
 then rounded to half once per layer output (bias add in f32 before rounding); ELU in f32.
@@ -144,12 +165,17 @@ fold(tex→cat0.U) · for ℓ=0..3 { rbA(cat_ℓ.U → mid), rbB(mid + cat_ℓ.U
 cat_{ℓ+1}.U or x4) } · rb4A(x4→mid) · rb4B(mid+x4→b4) · for L=3..0 { up(prev→cat_L.U),
 tbA(cat_L→mid), tbB(mid + cat_L → cat_L.U in place) } · head(cat_0.U + source → canvas | internal)
 · [resample(internal → canvas)].
+Through 235,520 folded pixels (the aligned 1280x720 case), Low uses 16x8 spatial
+tiles at 16 channels and 8x4 at 32 channels. Medium uses 8x4 tiles at 64 channels.
+These tiles process four output channels per thread and preserve the convolution,
+channel order and residual rounding in the network contract.
+
 In-place `tbB`/`rbB` writes are race-free because the buffer bound read_write is only read at
 the thread's own pixel (1x1 projection); all 3x3 neighbourhood reads go to a different buffer.
 Never bind one GPUBuffer twice in a dispatch with a writable binding (usage-scope conflict).
 
 VRAM: there is no footprint ceiling. Footprints are measured and reported in [docs/BENCHMARKS.md](BENCHMARKS.md#gpu-memory); low 960x540 → 1920x1080
-totals 19.301 MB including weights and the frame ring, pinned by tests/unit/memory.test.ts.
+totals 19.300 MB including weights and the timestamped frame ring, pinned by tests/unit/memory.test.ts.
 
 Latency: the 6.5 ms per-frame target is not a release requirement for medium
 1280x720 → 1920x1080. The cool-machine M5 Max measurement is 7.97 ms (7.974 ms median); the
@@ -157,8 +183,11 @@ Latency: the 6.5 ms per-frame target is not a release requirement for medium
 records why 6.5 ms is out of reach under the exact-numerics contract. Low meets the target
 at both measured sizes; medium meets it at 960x540.
 
-Frame ring (triple buffering): 3 slots, each owning its uniform/param buffer, a 2-entry
-timestamp `GPUQuerySet` (when available), resolve + readback buffers and an in-flight flag.
+Frame ring (triple buffering): 3 slots, each with an in-flight flag and, when timestamp
+queries are available, a 2-entry `GPUQuerySet` plus resolve and readback buffers. Residual
+gain is a pipeline uniform updated on initialization or a sharpness change. The session
+submits each encoded frame before it handles the next settings event, and queue ordering
+preserves the gain for already-submitted work.
 A frame acquires a free slot or is dropped (counted) — the GPU never has more than 3 frames
 queued. Activations are not triplicated: the WebGPU queue serialises submissions, so a single
 activation pool is correct.
@@ -189,8 +218,9 @@ export interface SRComputePipeline {
 
 Settings (`src/shared/settings.ts`): `{ enabled: boolean; qualityLevel: 0 | 1 | 2;
 sharpness: number; hudEnabled: boolean; siteOverrides: Record<string, boolean> }`,
-defaults `{ enabled: true, qualityLevel: 1, sharpness: 0.5, hudEnabled: false, siteOverrides: {} }`.
-Quality 0 = Catmull-Rom bicubic, 1 = low, 2 = medium. High/ultra (quality 3/4) exist only in
+defaults `{ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, siteOverrides: {} }`.
+Quality 0 = Basic, 1 = low, 2 = medium. The Basic tier uses the existing `bicubic-q0`
+identifier for telemetry and diagnostics. High/ultra (quality 3/4) exist only in
 the native benchmark: the folded browser path cannot run them in budget. A content-type
 mode (anime / live action) is not exposed: SDK 1.1 has no content-type variants.
 

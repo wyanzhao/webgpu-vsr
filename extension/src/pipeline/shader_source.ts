@@ -10,7 +10,10 @@ import foldWgsl from '../shaders/fold.wgsl';
 import convWgsl from '../shaders/conv.wgsl';
 import headWgsl from '../shaders/sr_head.wgsl';
 import resampleWgsl from '../shaders/resample.wgsl';
-import { BASELINE_COEFFICIENTS, type OutputKind, type SourceKind } from './types';
+import lanczosWgsl from '../shaders/lanczos.wgsl';
+import lanczos2xWgsl from '../shaders/lanczos_2x.wgsl';
+import { lanczos3Taps } from './lanczos_weights';
+import { BASELINE_COEFFICIENTS, type ModelId, type OutputKind, type SourceKind } from './types';
 
 export { BASELINE_COEFFICIENTS };
 
@@ -24,14 +27,14 @@ const UNORM8_TABLE = Array.from({ length: 256 }, (_, v) => {
 /** Minimal `#if NAME` / `#if !NAME` / `#else` / `#endif` preprocessor (nesting allowed). */
 export function preprocess(source: string, flags: Record<string, boolean>): string {
   const out: string[] = [];
-  const stack: { active: boolean; parentActive: boolean; seenElse: boolean }[] = [];
+  const stack: { parentActive: boolean; seenElse: boolean }[] = [];
   let active = true;
   source.split('\n').forEach((line, i) => {
     const t = line.trim();
     const m = /^#if\s+(!?)([A-Z0-9_]+)$/.exec(t);
     if (m) {
       if (!(m[2] in flags)) throw new Error(`line ${i + 1}: undefined shader flag ${m[2]}`);
-      stack.push({ active, parentActive: active, seenElse: false });
+      stack.push({ parentActive: active, seenElse: false });
       active = active && (m[1] === '!' ? !flags[m[2]] : flags[m[2]]);
       return;
     }
@@ -80,15 +83,16 @@ function halfLiteral(v: number): string {
  * preprocessed I = [2R-1, 2G-1, 2B-1, 0] as exact halves held in f32).
  */
 export function sourceSnippet(kind: SourceKind, binding: number): string {
+  const preprocessRgb = `
+fn src_i(x: i32, y: i32) -> vec4<f32> {
+  return preprocess_i(src_rgb(x, y));
+}`;
   switch (kind) {
     case 'texture':
       return `@group(0) @binding(${binding}) var SRC_TEX: texture_external;
 fn src_rgb(x: i32, y: i32) -> vec3<f32> {
   return textureLoad(SRC_TEX, vec2<i32>(x, y)).rgb;
-}
-fn src_i(x: i32, y: i32) -> vec4<f32> {
-  return preprocess_i(src_rgb(x, y));
-}`;
+}${preprocessRgb}`;
     case 'rgba8':
       return `@group(0) @binding(${binding}) var<storage, read> SRC_PX: array<u32>;
 // float32(v / 255) correctly rounded, as dlpp_preProcessE computes it (div.rn.f64 + cvt.rn.f32)
@@ -96,10 +100,7 @@ const UNORM8 = array<f32, 256>(${UNORM8_TABLE});
 fn src_rgb(x: i32, y: i32) -> vec3<f32> {
   let p = SRC_PX[u32(y) * P.src_w + u32(x)];
   return vec3<f32>(UNORM8[p & 255u], UNORM8[(p >> 8u) & 255u], UNORM8[(p >> 16u) & 255u]);
-}
-fn src_i(x: i32, y: i32) -> vec4<f32> {
-  return preprocess_i(src_rgb(x, y));
-}`;
+}${preprocessRgb}`;
     case 'half4':
       return `@group(0) @binding(${binding}) var<storage, read> SRC_H4: array<vec4<f16>>;
 fn src_i(x: i32, y: i32) -> vec4<f32> {
@@ -131,6 +132,8 @@ export interface ConvSpec {
   outStride: number;
   outOffset: number;
   upsample: boolean;
+  /** The fourth lane of each folded source pixel is zero. */
+  foldedRgb?: 'input' | 'projection';
   /** RB part B: 1x1 projection input channels and channel offset inside DST. */
   proj?: { cin: number; offset: number };
   /** Fused 2x2 pool target (pixel stride and channel offset). */
@@ -141,10 +144,14 @@ export interface HeadSpec {
   kind: 'head';
   k0: number;
   featStride: number;
+  baselineOnly?: boolean;
+  optimized?: boolean;
   source: SourceKind;
   output: OutputKind;
   storageFormat: GPUTextureFormat;
 }
+
+export const LANCZOS_2X_TILE_HEIGHT = 16;
 
 export interface ResampleSpec {
   kind: 'resample';
@@ -152,6 +159,9 @@ export interface ResampleSpec {
   source: 'planar' | 'texture' | 'rgba8';
   output: OutputKind;
   storageFormat: GPUTextureFormat;
+  lanczos?: boolean;
+  lanczos2x?: boolean;
+  cubicProducts?: boolean;
 }
 
 export type ShaderSpec = FoldSpec | ConvSpec | HeadSpec | ResampleSpec;
@@ -170,16 +180,19 @@ function storageTextureDecl(binding: number, format: GPUTextureFormat): string {
 export const WIDE_BLOCK_MIN_PIXELS = 32768;
 
 /**
- * Tiling for a conv layer with K output channels: 128 threads, all K channels per
- * workgroup, each thread a 2x2 pixel block x KB channels. Large plain/up-conv layers with
+ * Tiling for a conv layer with K output channels. Each workgroup covers all K channels,
+ * and each thread owns a 2x2 pixel block x KB channels. Large plain/up-conv layers with
  * K >= 32 use KB = 16 (more reuse of every staged input value), and so do large encoder
  * projection layers (rbB), whose 1x1 input has at most K channels. Decoder projection layers
  * (tbB, 2K-channel 1x1 input), K = 16 layers and small levels use KB = 8 (register
  * pressure, enough workgroups to fill the GPU). `projectionCin` is the 1x1 input width of a
  * projection layer, 0 for a plain conv. Chosen from timestamp measurements on the M5 Max
- * and the M6 (docs/BENCHMARKS.md).
+ * and the M6 (docs/BENCHMARKS.md). Compact tiles use four channels per thread.
+ * Low uses them at K = 16 and 32. Medium uses them at K = 64.
  */
-export function convTiling(k: number, projectionCin = 0, outPixels = 0): { kb: number; tx: number; ty: number } {
+export function convTiling(k: number, projectionCin = 0, outPixels = 0, compactModel?: ModelId): { kb: number; tx: number; ty: number } {
+  if (compactModel === 'low' && k === 16) return { kb: 4, tx: 16, ty: 8 };
+  if ((compactModel === 'low' && k === 32) || (compactModel === 'medium' && k === 64)) return { kb: 4, tx: 8, ty: 4 };
   const large = outPixels >= WIDE_BLOCK_MIN_PIXELS;
   if (projectionCin > 0) {
     return large && projectionCin <= k && k >= 32 ? { kb: 16, tx: 16, ty: 8 } : k === 64 ? { kb: 8, tx: 8, ty: 8 } : { kb: 8, tx: 16, ty: k === 16 ? 16 : 8 };
@@ -237,7 +250,10 @@ export function buildShader(spec: ShaderSpec): string {
         consts.POOL_STRIDE4 = vec4Units('pool.stride', spec.pool.stride);
         consts.POOL_OFF4 = vec4Units('pool.offset', spec.pool.offset);
       }
-      return assemble(convWgsl, consts, { UPSAMPLE: spec.upsample, PROJ: !!spec.proj, POOL: !!spec.pool }, '');
+      return assemble(convWgsl, consts, {
+        UPSAMPLE: spec.upsample, PROJ: !!spec.proj, POOL: !!spec.pool,
+        FOLD_INPUT: spec.foldedRgb === 'input', FOLD_PROJECTION: spec.foldedRgb === 'projection',
+      }, '');
     }
     case 'head': {
       const c = BASELINE_COEFFICIENTS.map((row) => `vec4<f32>(${row.map(halfLiteral).join(', ')})`);
@@ -258,7 +274,10 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
   OUT_PLANAR[2u * plane + i] = f16(v.b);
 }`;
       const consts = { K04: vec4Units('k0', spec.k0), FEAT_STRIDE4: vec4Units('featStride', spec.featStride) };
-      return assemble(headWgsl, consts, {}, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
+      return assemble(headWgsl, consts, {
+        BASELINE_ONLY: spec.baselineOnly ?? false, OPTIMIZED: spec.optimized ?? false,
+        MORE_THREADS: !!spec.optimized && !spec.baselineOnly,
+      }, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
     }
     case 'resample': {
       const src =
@@ -268,10 +287,10 @@ fn load_src(x: i32, y: i32) -> vec3<f32> {
   let i = u32(y) * P.aux0 + u32(x);
   return vec3<f32>(f32(SRC_PLANAR[i]), f32(SRC_PLANAR[P.aux1 + i]), f32(SRC_PLANAR[2u * P.aux1 + i]));
 }`
-          : `${sourceSnippet(spec.source, 1)}
+          : sourceSnippet(spec.source, 1) + (spec.lanczos ? '' : `
 fn load_src(x: i32, y: i32) -> vec3<f32> {
   return hr3(src_rgb(x, y));
-}`;
+}`);
       const out =
         spec.output === 'canvas'
           ? `${storageTextureDecl(2, spec.storageFormat)}
@@ -283,7 +302,18 @@ fn store_out(x: u32, y: u32, bytes: vec3<f32>) {
   let b = vec3<u32>(bytes);
   OUT_PX[y * P.out_w + x] = b.x | (b.y << 8u) | (b.z << 16u) | (255u << 24u);
 }`;
-      return assemble(resampleWgsl, {}, {}, `${src}\n${out}`);
+      const io = `${src}\n${out}`;
+      if (spec.lanczos) {
+        if (spec.source === 'planar') throw new Error('Lanczos expects an original video frame');
+        if (spec.lanczos2x) {
+          const phases = [-0.25, 0.25].map((center, i) =>
+            `const PHASE_${i} = array<f32, 6>(${lanczos3Taps(center).weights.map(Math.fround).join(', ')});`,
+          ).join('\n');
+          return assemble(`${resampleWgsl}\n${lanczos2xWgsl}`, { TY: LANCZOS_2X_TILE_HEIGHT }, { LANCZOS: true, CUBIC_PRODUCTS: false }, io, phases);
+        }
+        return assemble(`${resampleWgsl}\n${lanczosWgsl}`, {}, { LANCZOS: true, CUBIC_PRODUCTS: false }, io);
+      }
+      return assemble(resampleWgsl, {}, { LANCZOS: false, CUBIC_PRODUCTS: spec.cubicProducts ?? false }, io);
     }
   }
 }
@@ -343,12 +373,12 @@ export function encodeLayerParams(p: LayerParamsData): ArrayBuffer {
 export const FRAME_PARAMS_BYTES = 16;
 
 /** FrameParams uniform: residual gain g = 2*sharpness and the exact-composition flag. */
-export function encodeFrameParams(sharpness: number, frame = 0): ArrayBuffer {
+export function encodeFrameParams(sharpness: number): ArrayBuffer {
   if (!(sharpness >= 0 && sharpness <= 1)) throw new RangeError(`sharpness must be in [0, 1], got ${sharpness}`);
   const buf = new ArrayBuffer(FRAME_PARAMS_BYTES);
   const gain = 2 * sharpness;
   new Float32Array(buf, 0, 1)[0] = gain;
-  new Uint32Array(buf, 4, 3).set([gain === 1 ? 1 : 0, frame >>> 0, 0]);
+  new Uint32Array(buf, 4, 1)[0] = gain === 1 ? 1 : 0;
   return buf;
 }
 

@@ -9,12 +9,12 @@
 import { HIDDEN_OBJECT_POSITION } from '../../src/content/overlay';
 import type { SessionTelemetry } from '../../src/shared/messages';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GpuSessionFactory, pipelineIdForTier, type RenderPipeline } from '../../src/content/session';
+import { GpuSessionFactory, pipelineIdForTier } from '../../src/content/session';
 import { ContentController, type VideoSessionContext, type VideoSessionHandle } from '../../src/content/index';
 import { EligibilityLatches } from '../../src/content/eligibility';
 import { defaultSiteRule } from '../../src/content/site_rules';
 import { GpuDeviceManager } from '../../src/pipeline/device';
-import type { GpuContext, QualityTier } from '../../src/pipeline/types';
+import type { GpuContext, QualityTier, SRComputePipeline } from '../../src/pipeline/types';
 import { defaultSettings, type UserSettings } from '../../src/shared/settings';
 import { FakeEnv, FakeNode } from './fake_dom';
 
@@ -101,7 +101,7 @@ class FakeDevice {
   }
 }
 
-class FakePipeline implements RenderPipeline {
+class FakePipeline implements SRComputePipeline {
   readonly id: string;
   readonly scaleFactor = 2;
   readonly inits: number[][] = [];
@@ -117,9 +117,6 @@ class FakePipeline implements RenderPipeline {
     this.inits.push([w, h, ow, oh]);
   }
   execute(): void {
-    throw new Error('the session records frames with executeSlot');
-  }
-  executeSlot(): void {
     if (this.failExecute) throw new Error('encoder failure');
     this.executed++;
   }
@@ -292,6 +289,44 @@ afterEach(() => {
 // ---------------------------------------------------------------------------------------------
 // Validated first frame and GPU errors
 // ---------------------------------------------------------------------------------------------
+
+function pausedController() {
+  const r = rig();
+  r.video.paused = true;
+  r.video.rect.height = 600;
+  r.video.style.removeProperty('object-position');
+  const doc = Object.assign(r.fx.doc, {
+    documentElement: r.parent,
+    querySelectorAll: (selector: string) => selector === 'video' ? [r.video] : [r.parent, r.video],
+  });
+  let periodic!: () => void;
+  vi.stubGlobal('document', doc);
+  vi.stubGlobal('window', {
+    document: doc,
+    location: { origin: 'https://example.com' },
+    devicePixelRatio: 1,
+    getComputedStyle: r.fx.env().getComputedStyle,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+    setTimeout,
+    clearTimeout,
+    setInterval: (cb: () => void) => { periodic = cb; return 1; },
+    clearInterval: () => undefined,
+  });
+  const controller = new ContentController({
+    settings: r.settings.current, siteRule: defaultSiteRule(), hostname: 'example.com', isTopFrame: true,
+    getUrl: () => 'https://example.com/player', send: async () => undefined,
+    sessionFactory: { isGpuAvailable: () => true, create: () => r.session },
+  });
+  return {
+    r,
+    controller,
+    async tick() {
+      periodic();
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    },
+  };
+}
 
 describe('controller disable during detach grace', () => {
   it.each(['extension', 'frame site', 'top-level site', 'site rule'] as const)(
@@ -937,33 +972,7 @@ describe('VideoSRSession: validated first frame', () => {
   );
 
   it('periodic evaluation refreshes paused object-position geometry and redraws the still frame', async () => {
-    const r = rig();
-    r.video.paused = true;
-    r.video.rect.height = 600;
-    r.video.style.removeProperty('object-position');
-    const doc = Object.assign(r.fx.doc, {
-      documentElement: r.parent,
-      querySelectorAll: (selector: string) => selector === 'video' ? [r.video] : [r.parent, r.video],
-    });
-    let periodic!: () => void;
-    vi.stubGlobal('document', doc);
-    vi.stubGlobal('window', {
-      document: doc,
-      location: { origin: 'https://example.com' },
-      devicePixelRatio: 1,
-      getComputedStyle: r.fx.env().getComputedStyle,
-      addEventListener: () => undefined,
-      removeEventListener: () => undefined,
-      setTimeout,
-      clearTimeout,
-      setInterval: (cb: () => void) => { periodic = cb; return 1; },
-      clearInterval: () => undefined,
-    });
-    const controller = new ContentController({
-      settings: r.settings.current, siteRule: defaultSiteRule(), hostname: 'example.com', isTopFrame: true,
-      getUrl: () => 'https://example.com/player', send: async () => undefined,
-      sessionFactory: { isGpuAvailable: () => true, create: () => r.session },
-    });
+    const { r, controller, tick } = pausedController();
     try {
       controller.start();
       await flush();
@@ -973,8 +982,7 @@ describe('VideoSRSession: validated first frame', () => {
       expect(canvas.style.getPropertyValue('top')).toBe('75px');
       const submits = r.device.submits;
       r.video.computed.objectPosition = 'left top';
-      periodic();
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await tick();
       expect(canvas.style.getPropertyValue('top')).toBe('0px');
       expect(r.device.submits).toBe(submits + 1);
     } finally {
@@ -983,33 +991,7 @@ describe('VideoSRSession: validated first frame', () => {
   });
 
   it('rejects an active session when the site object-position becomes an unsupported nested calc', async () => {
-    const r = rig();
-    r.video.paused = true;
-    r.video.rect.height = 600;
-    r.video.style.removeProperty('object-position');
-    const doc = Object.assign(r.fx.doc, {
-      documentElement: r.parent,
-      querySelectorAll: (selector: string) => selector === 'video' ? [r.video] : [r.parent, r.video],
-    });
-    let periodic!: () => void;
-    vi.stubGlobal('document', doc);
-    vi.stubGlobal('window', {
-      document: doc,
-      location: { origin: 'https://example.com' },
-      devicePixelRatio: 1,
-      getComputedStyle: r.fx.env().getComputedStyle,
-      addEventListener: () => undefined,
-      removeEventListener: () => undefined,
-      setTimeout,
-      clearTimeout,
-      setInterval: (cb: () => void) => { periodic = cb; return 1; },
-      clearInterval: () => undefined,
-    });
-    const controller = new ContentController({
-      settings: r.settings.current, siteRule: defaultSiteRule(), hostname: 'example.com', isTopFrame: true,
-      getUrl: () => 'https://example.com/player', send: async () => undefined,
-      sessionFactory: { isGpuAvailable: () => true, create: () => r.session },
-    });
+    const { r, controller, tick } = pausedController();
     try {
       controller.start();
       await flush();
@@ -1020,8 +1002,7 @@ describe('VideoSRSession: validated first frame', () => {
       expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
       const submits = r.device.submits;
       r.video.computed.objectPosition = '50% calc(100% - min(10%, 40px))';
-      periodic();
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await tick();
       expect(controller.reports()[0]?.reason).toBe('unsupported-layout');
       expect(r.video.style.getPropertyValue('object-position')).toBe('');
       expect(canvas.style.getPropertyValue('visibility')).toBe('hidden');

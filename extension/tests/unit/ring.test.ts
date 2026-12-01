@@ -4,7 +4,6 @@
  */
 import { describe, expect, it } from 'vitest';
 import { FrameRing, RING_SLOTS } from '../../src/pipeline/ring';
-import { UNIFORM_SLOT_BYTES } from '../../src/pipeline/memory';
 import { GpuDeviceManager, RECOVERY_BASE_DELAY_MS, allowedQualities, effectiveQuality } from '../../src/pipeline/device';
 import { nodeGpuContext } from '../harness/node_gpu';
 
@@ -84,14 +83,14 @@ describe('FrameRing', () => {
     ring.destroy();
   });
 
-  it('accounts its memory exactly: uniform + query set + resolve + readback per slot', async () => {
+  it('allocates only the query set, resolve and readback per timestamped slot', async () => {
     const { device } = await nodeGpuContext();
     const withTs = new FrameRing(device, true);
-    expect(withTs.memoryBytes()).toBe(RING_SLOTS * (UNIFORM_SLOT_BYTES + 2 * 8 + 16 + 16));
+    expect(withTs.memoryBytes()).toBe(RING_SLOTS * (2 * 8 + 16 + 16));
     withTs.destroy();
     expect(withTs.memoryBytes()).toBe(0);
     const noTs = new FrameRing(device, false);
-    expect(noTs.memoryBytes()).toBe(RING_SLOTS * UNIFORM_SLOT_BYTES);
+    expect(noTs.memoryBytes()).toBe(0);
     expect(noTs.acquire()!.timestampWrites).toBeUndefined();
     noTs.destroy();
   });

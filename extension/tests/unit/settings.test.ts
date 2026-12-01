@@ -43,7 +43,7 @@ describe('defaults', () => {
     expect({ ...DEFAULT_SETTINGS, siteOverrides: { ...DEFAULT_SETTINGS.siteOverrides } }).toEqual({
       enabled: true,
       qualityLevel: 1,
-      sharpness: 0.5,
+      sharpness: 0.25,
       hudEnabled: false,
       siteOverrides: {},
     });
@@ -176,10 +176,10 @@ describe('storage helpers', () => {
 
   it('initializeSettings fills missing fields without clobbering valid stored ones', async () => {
     const area = new MemoryArea();
-    area.data[SETTINGS_STORAGE_KEY] = { enabled: false, qualityLevel: 2 };
+    area.data[SETTINGS_STORAGE_KEY] = { enabled: false, qualityLevel: 2, sharpness: 0.5 };
     const { settings, wrote } = await initializeSettings(area);
     expect(wrote).toBe(true);
-    expect(settings).toEqual({ ...defaultSettings(), enabled: false, qualityLevel: 2 });
+    expect(settings).toEqual({ ...defaultSettings(), enabled: false, qualityLevel: 2, sharpness: 0.5 });
     expect(area.data[SETTINGS_STORAGE_KEY]).toEqual(settings);
 
     // Already canonical: no second write.

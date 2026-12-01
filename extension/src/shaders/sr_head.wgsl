@@ -6,8 +6,10 @@
 //   B = vertical D of four horizontal D over the clamped original source, N = H(H(I+1)*0.5)
 //   out = H(H(B + T) - 0.5)   (gain 1)   |   B + g*(T - 0.5) in f32 (other gains)
 //
-// Workgroup: an 8x8 tile of level-0 features -> 32x32 output pixels, 128 threads.
-// Phase 1: thread = 2x2 feature block x 8 hidden channels; the horizontal baseline dots
+// At zero residual gain, the BASELINE_ONLY specialization computes B alone.
+//
+// Workgroup: an 8x8 tile of level-0 features -> 32x32 output pixels. The optimized dispatch uses 256 threads for phase 1.
+// Phase 1: thread = 2x2 feature block x HB hidden channels; the horizontal baseline dots
 // D(row, wx) of every (output column, source row) of the tile are computed once into
 // workgroup memory. Phase 2: thread = 2 feature pixels x one output row phase (oy % 4) x
 // 4 column phases x 3 colours (12 learned channels per pixel), producing 8 RGB pixels.
@@ -15,22 +17,34 @@
 // P.in_w/in_h = level-0 size, P.src_w/src_h = W x H, P.out_w/out_h = 2W x 2H.
 
 const HT: u32 = 8u;
-const NT: u32 = 128u;
-const DW: u32 = HT + 2u;
+const PRESENT_THREADS: u32 = 128u;
+#if MORE_THREADS
+const HB: u32 = 4u;
+const NT: u32 = 256u;
+#else
+const HB: u32 = 8u;
+const NT: u32 = PRESENT_THREADS;
+#endif
 const ST: u32 = 2u * HT + 4u;
+#if !BASELINE_ONLY
+const DW: u32 = HT + 2u;
 const DTILE_N: u32 = DW * DW * K04;
+#endif
 
 @group(0) @binding(0) var<uniform> P: LayerParams;
+#if !BASELINE_ONLY
 @group(0) @binding(1) var<uniform> FR: FrameParams;
 @group(0) @binding(2) var<storage, read> WT: array<vec4<f16>>;
 @group(0) @binding(3) var<storage, read> FEAT: array<vec4<f16>>;
 
 var<workgroup> dtile: array<vec4<f16>, DTILE_N>;
 var<workgroup> hid: array<vec4<f16>, 1024>;
+#endif
 var<workgroup> ntile: array<vec4<f16>, 400>;
 // horizontal baseline dots: [source row (ST)][output column of the tile (4*HT)]
 var<workgroup> hrow: array<vec4<f16>, 640>;
 
+#if !BASELINE_ONLY
 // T = H(0.5 * (t + 1)) with t = tanh(z) evaluated from exp2(+-z log2 e) in f32.
 fn tanh_unit(z: vec4<f32>) -> vec4<f32> {
   let zl = z * 1.4426950408889634;
@@ -39,11 +53,13 @@ fn tanh_unit(z: vec4<f32>) -> vec4<f32> {
   let t = (ep - em) / (ep + em);
   return hr4(0.5 * (t + vec4<f32>(1.0)));
 }
+#endif
 
 @compute @workgroup_size(NT)
 fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) li: u32) {
   let fx0 = wg.x * HT;
   let fy0 = wg.y * HT;
+#if !BASELINE_ONLY
   let in_w = i32(P.in_w);
   let in_h = i32(P.in_h);
   for (var i = li; i < DTILE_N; i += NT) {
@@ -57,6 +73,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     }
     dtile[i] = v;
   }
+#endif
   // Normalised original source, clamped to [0, W-1] x [0, H-1] (edge replication).
   let sx0 = i32(2u * fx0) - 2;
   let sy0 = i32(2u * fy0) - 2;
@@ -66,18 +83,25 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let x = clamp(sx0 + i32(i % ST), 0, mx);
     let y = clamp(sy0 + i32(i / ST), 0, my);
     let s = src_i(x, y);
+#if OPTIMIZED
+    // s is already binary16. For a nonzero s+1 the smallest magnitude is
+    // 2^-11, so scaling by 0.5 commutes with the half rounding.
+    ntile[i] = vec4<f16>(hr4((s + vec4<f32>(1.0)) * 0.5));
+#else
     ntile[i] = vec4<f16>(hr4(hr4(s + vec4<f32>(1.0)) * 0.5));
+#endif
   }
   workgroupBarrier();
 
+#if !BASELINE_ONLY
   // Phase 1: hidden = H(ELU(C3(d) + b3)).
   {
     let blk = li % 16u;
     let hg = li / 16u;
     let bx = blk % 4u;
     let by = blk / 4u;
-    var acc: array<vec4<f32>, 8>;
-    for (var kk = 0u; kk < 8u; kk++) {
+    var acc: array<vec4<f32>, HB>;
+    for (var kk = 0u; kk < HB; kk++) {
       acc[kk] = vec4<f32>(0.0);
     }
     for (var c = 0u; c < K04; c++) {
@@ -87,8 +111,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
           pt[r * 4u + s] = dtile[((2u * by + r) * DW + 2u * bx + s) * K04 + c];
         }
       }
-      for (var kk = 0u; kk < 8u; kk++) {
-        let wbase = P.w3 + (hg * 8u + kk) * 9u * K04 + c;
+      for (var kk = 0u; kk < HB; kk++) {
+        let wbase = P.w3 + (hg * HB + kk) * 9u * K04 + c;
         var a = acc[kk];
         for (var r = 0u; r < 3u; r++) {
           for (var s = 0u; s < 3u; s++) {
@@ -103,8 +127,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         acc[kk] = a;
       }
     }
-    for (var k4 = 0u; k4 < 2u; k4++) {
-      let kc4 = hg * 2u + k4;
+    for (var k4 = 0u; k4 < HB / 4u; k4++) {
+      let kc4 = hg * (HB / 4u) + k4;
       let bias = vec4<f32>(WT[P.b3 + kc4]);
       for (var q = 0u; q < 4u; q++) {
         let px = 2u * bx + (q & 1u);
@@ -114,6 +138,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       }
     }
   }
+#endif
   // Horizontal baseline D for each output column and source row of the tile.
   for (var i = li; i < ST * 4u * HT; i += NT) {
     let oxl = i % (4u * HT);
@@ -132,11 +157,17 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   }
   workgroupBarrier();
 
+#if MORE_THREADS
+  if (li >= PRESENT_THREADS) {
+    return;
+  }
+#endif
   // Phase 2: z = H(C1(h) + b1); channels k = 16*colour + 4*dy + dx for dx = 0..3.
   let dy = li / 32u;
   let pp = li % 32u;
   let py = pp / 4u;
   let px0 = 2u * (pp % 4u);
+#if !BASELINE_ONLY
   let p0 = py * HT + px0;
   // z[2*colour + j]: the 4 column phases of colour `colour` at pixel px0 + j
   var z: array<vec4<f32>, 6>;
@@ -162,6 +193,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     tv[2u * col] = tanh_unit(hr4(z[2u * col] + bias));
     tv[2u * col + 1u] = tanh_unit(hr4(z[2u * col + 1u] + bias));
   }
+#endif
   let oy = 4u * (fy0 + py) + dy;
   let iy = (i32(oy) - 1) >> 1u;
   let cy = u32(iy - 1 - sy0);
@@ -173,13 +205,18 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
       if (ox >= P.out_w || oy >= P.out_h) {
         continue;
       }
+#if !BASELINE_ONLY
       let t = vec4<f32>(tv[j][dx], tv[2u + j][dx], tv[4u + j][dx], 0.0);
+#endif
       let b = half_dot(
         vec4<f32>(hrow[cy * 32u + oxl]),
         vec4<f32>(hrow[(cy + 1u) * 32u + oxl]),
         vec4<f32>(hrow[(cy + 2u) * 32u + oxl]),
         vec4<f32>(hrow[(cy + 3u) * 32u + oxl]),
         wy);
+#if BASELINE_ONLY
+      store_out(ox, oy, b);
+#else
       var outv: vec4<f32>;
       if (FR.exact == 1u) {
         outv = hr4(hr4(b + t) - vec4<f32>(0.5));
@@ -187,6 +224,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
         outv = hr4(b + FR.gain * (t - vec4<f32>(0.5)));
       }
       store_out(ox, oy, outv);
+#endif
     }
   }
 }

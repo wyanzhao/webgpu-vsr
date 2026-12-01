@@ -1,13 +1,13 @@
 /**
  * Triple-buffered frame ring (docs/IMPLEMENTATION_NOTES.md section 4).
  *
- * Each of the 3 slots owns a frame-uniform buffer, and when timestamp-query is available a
- * 2-entry query set, a resolve buffer and a MAP_READ readback buffer. acquire() returns
+ * When timestamp-query is available, each of the 3 slots owns a 2-entry query set,
+ * a resolve buffer and a MAP_READ readback buffer. acquire() returns
  * null when every slot is in flight: the caller drops that frame (the ring counts it), so
  * the GPU never has more than 3 frames queued. Activations are not triplicated: the queue
  * serialises submissions, so one activation pool is correct.
  */
-import { GpuMemoryLedger, UNIFORM_SLOT_BYTES } from './memory';
+import { GpuMemoryLedger } from './memory';
 import type { FrameTiming } from './types';
 
 export const RING_SLOTS = 3;
@@ -15,8 +15,6 @@ const TIMESTAMP_BYTES = 16;
 
 export interface FrameSlot {
   readonly index: number;
-  /** Per-slot frame uniform (FrameParams); pipelines write it with queue.writeBuffer. */
-  readonly uniformBuffer: GPUBuffer;
   /** Pass timestamp writes (begin -> 0, end -> 1) when timestamps are available. */
   readonly timestampWrites?: GPUComputePassTimestampWrites;
 }
@@ -51,12 +49,7 @@ export class FrameRing {
     this.now = options.now ?? (() => performance.now());
     const n = options.slots ?? RING_SLOTS;
     for (let i = 0; i < n; i++) {
-      const uniformBuffer = this.ledger.createBuffer(device, {
-        label: `ring-${i}-frame`,
-        size: UNIFORM_SLOT_BYTES,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-      const slot: SlotState = { index: i, uniformBuffer, inFlight: false, resolved: false };
+      const slot: SlotState = { index: i, inFlight: false, resolved: false };
       if (useTimestamps) {
         const querySet = this.ledger.createQuerySet(device, { label: `ring-${i}-ts`, type: 'timestamp', count: 2 });
         slot.querySet = querySet;

@@ -4,12 +4,14 @@
  * Chromium is launched with WebGPU developer features so timestamps are not quantised to
  * 100 us. Results are printed as `[bench]` lines and recorded in docs/BENCHMARKS.md.
  */
-import { mkdtempSync, rmSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { chromium, test as base, type BrowserContext, type Page } from '@playwright/test';
 import { GPU_ARGS, TEST_ORIGIN, expect, serveStatic } from './fixtures';
 import { call, openHarness } from '../harness/client';
+import type { BenchArgs } from '../harness/harness';
 import type { ModelId } from '../../src/pipeline/types';
 
 const test = base.extend<{ benchContext: BrowserContext; benchPage: Page }>({
@@ -41,6 +43,20 @@ function stats(times: number[]) {
   return { n: s.length, median: q(0.5), p95: q(0.95), min: s[0], max: s[s.length - 1], mean: s.reduce((a, b) => a + b, 0) / s.length };
 }
 
+function pairedStats(times: number[]) {
+  const before: number[] = [];
+  const after: number[] = [];
+  const deltas: number[] = [];
+  // Consecutive A/B/B/A frames on the same queue.
+  for (let i = 0; i < times.length; i += 4) {
+    const [a1, b1, b2, a2] = times.slice(i, i + 4);
+    before.push(a1, a2);
+    after.push(b1, b2);
+    deltas.push(100 * (b1 + b2 - a1 - a2) / (a1 + a2));
+  }
+  return { a: stats(before), b: stats(after), deltas: stats(deltas) };
+}
+
 const CASES: { name: string; pipeline: ModelId | 'q0'; w: number; h: number; ow: number; oh: number }[] = [
   { name: 'low 960x540->1920x1080 (direct)', pipeline: 'low', w: 960, h: 540, ow: 1920, oh: 1080 },
   { name: 'medium 960x540->1920x1080 (direct)', pipeline: 'medium', w: 960, h: 540, ow: 1920, oh: 1080 },
@@ -55,6 +71,24 @@ const CASES: { name: string; pipeline: ModelId | 'q0'; w: number; h: number; ow:
   { name: 'q0 1920x1080->3840x2160', pipeline: 'q0', w: 1920, h: 1080, ow: 3840, oh: 2160 },
 ];
 
+async function measureGpu(page: Page, args: BenchArgs) {
+  const timings = await call(page, 'bench', args);
+  expect(timings.times).toHaveLength(args.frames);
+  expect(timings.timingSources).toEqual(['timestamp']);
+  return timings;
+}
+
+async function compareCubicProducts(page: Page, label: string, args: Omit<BenchArgs, 'frames' | 'warmup'>) {
+  const r = await measureGpu(page, { ...args, frames: 120, warmup: 24, compareCubicProducts: true });
+  expect(r.comparisonPipelineBytes).toBeLessThan(r.pipelineBytes);
+  const { a, b, deltas } = pairedStats(r.times);
+  console.log(
+    `[bench] ${label}: fraction table ${a.median.toFixed(3)} ms / ${a.p95.toFixed(3)} ms p95, ` +
+    `products ${b.median.toFixed(3)} ms / ${b.p95.toFixed(3)} ms p95, paired median change ${deltas.median.toFixed(1)}%, ` +
+    `${r.pipelineBytes} -> ${r.comparisonPipelineBytes} bytes`,
+  );
+}
+
 test.describe('GPU benchmarks (timestamp queries)', () => {
   test.setTimeout(600000);
 
@@ -64,19 +98,164 @@ test.describe('GPU benchmarks (timestamp queries)', () => {
     console.log(`[bench] adapter ${info.vendor} ${info.architecture} features=${info.features.join(',')}`);
     const results: Record<string, ReturnType<typeof stats>> = {};
     for (const c of CASES) {
-      const r = await call(benchPage, 'bench', { pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh, frames: 200, warmup: 40 });
-      expect(r.times).toHaveLength(200);
-      expect(r.timingSources).toEqual(['timestamp']);
+      const r = await measureGpu(benchPage, { pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh, frames: 200, warmup: 40 });
       const s = stats(r.times);
+      const completion = stats(r.completionTimes);
       results[c.name] = s;
       console.log(
         `[bench] ${c.name}: median ${s.median.toFixed(3)} ms, p95 ${s.p95.toFixed(3)} ms, min ${s.min.toFixed(3)}, max ${s.max.toFixed(3)} ` +
           `(n=${s.n}, memory ${(r.memoryBytes / 1e6).toFixed(3)} MB = pipeline ${(r.pipelineBytes / 1e6).toFixed(3)} + ring ${(r.ringBytes / 1e6).toFixed(6)}, ` +
-          `ring-full waits ${r.waits}, wall ${(r.wallMs / r.frames).toFixed(2)} ms/frame)`,
+          `ring-full waits ${r.waits}, wall ${(r.wallMs / r.frames).toFixed(2)} ms/frame, ` +
+          `submit-to-callback ${completion.median.toFixed(2)} ms median / ${completion.p95.toFixed(2)} ms p95)`,
       );
       for (const t of r.times) expect(t).toBeGreaterThan(0);
     }
     // performance target: low 540p -> 1080p well inside the 6.5 ms design budget
     expect(results['low 960x540->1920x1080 (direct)'].median).toBeLessThan(6.5);
+  });
+
+  test('Basic source filter A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const c of CASES.filter((candidate) => candidate.pipeline === 'q0')) {
+      for (const lanczosUpscale of [false, 'generic', 'generic', false, false, 'generic', 'generic', false] as const) {
+        const r = await measureGpu(benchPage, {
+          pipeline: 'q0', width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh, frames: 100, warmup: 40, lanczosUpscale,
+        });
+        const s = stats(r.times);
+        const filter = lanczosUpscale ? 'Lanczos-3' : 'Catmull-Rom';
+        console.log(`[bench] ${c.name} ${filter} ${s.median.toFixed(3)} ms median / ${s.p95.toFixed(3)} ms p95`);
+      }
+    }
+  });
+
+  test('Basic exact 2x A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    const info = await call(benchPage, 'info');
+    console.log(`[bench] adapter ${info.vendor} ${info.architecture} features=${info.features.join(',')}`);
+    for (const [width, height] of [[960, 540], [1920, 1080]]) {
+      for (const lanczosUpscale of ['generic', 'generic', true, true, 'generic', true, 'generic', true] as const) {
+        const r = await measureGpu(benchPage, {
+          pipeline: 'q0', width, height, outWidth: 2 * width, outHeight: 2 * height, frames: 100, warmup: 40, lanczosUpscale,
+        });
+        const s = stats(r.times);
+        const completion = stats(r.completionTimes);
+        const filter = lanczosUpscale === 'generic' ? 'generic Lanczos-3' : 'fixed 2x Lanczos-3';
+        console.log(
+          `[bench] Basic ${width}x${height} ${filter}: ${s.median.toFixed(3)} ms median / ${s.p95.toFixed(3)} ms p95 GPU, ` +
+          `${(r.wallMs / r.frames).toFixed(3)} ms/frame wall, ${completion.median.toFixed(2)} ms submit-to-callback median`,
+        );
+      }
+    }
+  });
+
+  test('Basic cubic products A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const [width, height, outWidth, outHeight] of [[1280, 720, 854, 480], [1600, 900, 1920, 800]]) {
+      await compareCubicProducts(benchPage, `Basic cubic ${width}x${height}->${outWidth}x${outHeight}`, {
+        pipeline: 'q0', width, height, outWidth, outHeight, lanczosUpscale: true,
+      });
+    }
+  });
+
+  test('VSR cubic products A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const c of [CASES[2], CASES[3]]) {
+      await compareCubicProducts(benchPage, `${c.name} cubic`, {
+        pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh,
+      });
+    }
+  });
+
+  test('Zero residual gain A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const c of [CASES[0], CASES[1], CASES[2], CASES[3]]) {
+      const r = await measureGpu(benchPage, {
+        pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh,
+        frames: 120, warmup: 24, compareZeroGain: true,
+      });
+      const { a, b, deltas } = pairedStats(r.times);
+      console.log(
+        `[bench] zero gain ${c.name}: full network ${a.median.toFixed(3)} ms / ${a.p95.toFixed(3)} ms p95, ` +
+        `baseline ${b.median.toFixed(3)} ms / ${b.p95.toFixed(3)} ms p95, paired median change ${deltas.median.toFixed(1)}%`,
+      );
+    }
+  });
+
+  test('VSR residual gain quality A/B', async ({ benchPage }) => {
+    const dir = process.env.VSR_QUALITY_DIR ?? '';
+    test.skip(!dir, 'Set VSR_QUALITY_DIR to the output of tools/make_quality_set.sh');
+    await openHarness(benchPage, TEST_ORIGIN);
+    const inputWidth = 960;
+    const inputHeight = 540;
+    const outWidth = 2 * inputWidth;
+    const outHeight = 2 * inputHeight;
+    const filenames = readdirSync(join(dir, 'ref')).filter((name) => name.endsWith('.png')).sort();
+    expect(filenames.length).toBeGreaterThan(0);
+    const decode = (path: string) => execFileSync('ffmpeg', [
+      '-nostdin', '-loglevel', 'error', '-i', path, '-frames:v', '1', '-pix_fmt', 'rgba', '-f', 'rawvideo', '-',
+    ], { maxBuffer: 4 * outWidth * outHeight + 1024 });
+    for (const input of ['clean', 'h264']) {
+      const scores = { low: [] as number[][], medium: [] as number[][] };
+      for (const name of filenames) {
+        const rgba = decode(join(dir, input, name)).toString('base64');
+        const ref = decode(join(dir, 'ref', name));
+        expect(ref.length).toBe(4 * outWidth * outHeight);
+        for (const pipeline of ['low', 'medium'] as const) {
+          const psnr: number[] = [];
+          for (const sharpness of [0.5, 0.25]) {
+            const result = await call(benchPage, 'runProduction', {
+              pipeline, width: inputWidth, height: inputHeight, outWidth, outHeight, rgba, sharpness,
+            });
+            const pixels = Buffer.from(result.canvas, 'base64');
+            expect(pixels.length).toBe(ref.length);
+            let error = 0;
+            for (let i = 0; i < ref.length; i += 4) {
+              const lumaError = 0.2126 * (pixels[i] - ref[i]) + 0.7152 * (pixels[i + 1] - ref[i + 1]) +
+                0.0722 * (pixels[i + 2] - ref[i + 2]);
+              error += lumaError * lumaError;
+            }
+            psnr.push(10 * Math.log10(255 ** 2 * outWidth * outHeight / error));
+          }
+          scores[pipeline].push(psnr);
+        }
+      }
+      for (const [pipeline, values] of Object.entries(scores)) {
+        const a = stats(values.map(([before]) => before)).mean;
+        const b = stats(values.map(([, after]) => after)).mean;
+        const improved = values.filter(([before, after]) => after > before).length;
+        console.log(`[quality] ${pipeline} ${input}: PSNR-Y ${a.toFixed(3)} -> ${b.toFixed(3)} dB, ${improved}/${values.length} frames improved`);
+      }
+    }
+  });
+
+  test('Full enhancement kernel A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const c of [CASES[0], CASES[1], CASES[2], CASES[3], CASES[8], CASES[9]]) {
+      const r = await measureGpu(benchPage, {
+        pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh,
+        frames: 96, warmup: 24, compareKernels: true, sharpness: 0.25,
+      });
+      const { a, b, deltas } = pairedStats(r.times);
+      console.log(
+        `[bench] ${c.name} full enhancement: ${a.median.toFixed(3)} -> ${b.median.toFixed(3)} ms median GPU, ` +
+        `${a.p95.toFixed(3)} -> ${b.p95.toFixed(3)} ms p95, paired median change ${deltas.median.toFixed(2)}%`,
+      );
+    }
+  });
+
+  test('Convolution tiling A/B', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const pipeline of ['low', 'medium'] as const) {
+      for (const [width, height, outWidth, outHeight] of [[1280, 720, 1920, 1080], [960, 540, 1920, 1080], [640, 360, 1280, 720]]) {
+        const r = await measureGpu(benchPage, {
+          pipeline, width, height, outWidth, outHeight, frames: 120, warmup: 24, compareTilings: true,
+        });
+        const { a, b, deltas } = pairedStats(r.times);
+        console.log(
+          `[bench] ${pipeline} ${width}x${height}: standard ${a.median.toFixed(3)} ms, compact ${b.median.toFixed(3)} ms GPU, ` +
+          `paired median change ${deltas.median.toFixed(1)}%`,
+        );
+      }
+    }
   });
 });

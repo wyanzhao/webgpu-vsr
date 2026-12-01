@@ -192,6 +192,21 @@ function isTranslation(transform: string): boolean {
   return values.length === 16 && values.every((v, i) => i === 12 || i === 13 || v === identity[i]);
 }
 
+/**
+ * An explicit frame-site preference takes precedence over the built-in rule. Turning off
+ * the tab's site also disables its cross-origin players, and a disabled frame site stays
+ * off wherever it is embedded.
+ */
+export function settingsBlockReason(
+  settings: UserSettings, hostname: string, topHostname: string | null, siteRuleEnabled: boolean,
+): IneligibleReason | null {
+  if (!settings.enabled) return 'extension-disabled';
+  const override = siteOverrideFor(settings, hostname);
+  const topOverride = topHostname === null ? undefined : siteOverrideFor(settings, topHostname);
+  if (override === false || topOverride === false) return 'site-disabled';
+  return override === undefined && !siteRuleEnabled ? 'site-rule-disabled' : null;
+}
+
 /** Evaluates the 9 points in order; see the module comment. */
 export function evaluateEligibility(input: EligibilityInput): EligibilityResult {
   const g = input.geometry;
@@ -253,14 +268,9 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   // 6. Dynamic range
   if (isHdrTransfer(frame.transfer)) return fail('hdr');
 
-  // 7. User / site settings. An explicit per-site user choice wins over the built-in rule. The
-  //    popup's switch names the tab's site: turning it off also stops embedded players (iframes
-  //    of other origins), and a player's own host turned off stays off on every embedding page.
-  if (!input.settings.enabled) return fail('extension-disabled');
-  const override = siteOverrideFor(input.settings, input.hostname);
-  const topOverride = input.topHostname !== null ? siteOverrideFor(input.settings, input.topHostname) : undefined;
-  if (override === false || topOverride === false) return fail('site-disabled');
-  if (override === undefined && !input.siteRuleEnabled) return fail('site-rule-disabled');
+  // 7. User / site settings
+  const settingsBlock = settingsBlockReason(input.settings, input.hostname, input.topHostname, input.siteRuleEnabled);
+  if (settingsBlock !== null) return fail(settingsBlock);
 
   // 8. WebGPU device availability
   if (!input.gpuAvailable()) return fail('webgpu-unavailable');

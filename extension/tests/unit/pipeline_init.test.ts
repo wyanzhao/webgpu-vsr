@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { VsrPipeline } from '../../src/pipeline/vsr_pipeline';
-import { BicubicPipeline } from '../../src/pipeline/resample_pipeline';
+import { BasicPipeline } from '../../src/pipeline/resample_pipeline';
 import { nodeBundle } from '../harness/node_gpu';
 
 function rejectingDevice(error: Error, popRejects: boolean) {
@@ -35,7 +35,7 @@ describe('pipeline initialisation error scopes', () => {
   it('the bicubic pipeline propagates compilation failure without leaving an error scope', async () => {
     const error = new Error('compilation failed');
     const f = rejectingDevice(error, false);
-    const pipe = new BicubicPipeline({ storageFormat: 'rgba8unorm', source: 'rgba8', output: 'buffer' });
+    const pipe = new BasicPipeline({ storageFormat: 'rgba8unorm', source: 'rgba8', output: 'buffer' });
     try {
       await expect(pipe.initialize(f.device, 32, 32, 64, 64)).rejects.toBe(error);
       expect(f.pushErrorScope.mock.calls.length).toBe(f.popErrorScope.mock.calls.length);
