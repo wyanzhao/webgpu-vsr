@@ -193,6 +193,7 @@ export class ComposedPipeline {
 
   // Byte tracking for owned intermediate textures
   private intermediateBytes = 0;
+  private initGen = 0;
 
   constructor(config: ComposedPipelineConfig) {
     if (!config.vsr && !config.trueHdr && !config.vfg) {
@@ -277,18 +278,29 @@ export class ComposedPipeline {
     if (inW < 1 || inH < 1 || outW < 1 || outH < 1) {
       throw new Error(`invalid ComposedPipeline dimensions ${inW}x${inH} -> ${outW}x${outH}`);
     }
+    const gen = ++this.initGen;
     const device = ctx.device;
     const deviceChanged = this.ctx?.device !== device;
+    const { vsr, trueHdr, vfg } = this.features;
+
+    // 1. Resolve required weight bundles before mutating or allocating GPU resources so a
+    //    concurrent destroy() or weight load failure leaves zero leaked allocations.
+    const [trueHdrBundle, vfgBundle] = await Promise.all([
+      trueHdr ? this.resolveTrueHdrBundle() : Promise.resolve(null),
+      vfg ? this.resolveVfgBundle() : Promise.resolve(null),
+    ]);
+    if (gen !== this.initGen) return;
+
     if (deviceChanged) {
       this.releaseGpuResources();
       this.ctx = ctx;
     }
 
-    const { vsr, trueHdr, vfg } = this.features;
     const texUsage =
       GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC;
 
-    // 1. Allocate/reuse persistent intermediate rgba16float textures (only what enabled stages need).
+    // 2. Allocate/reuse persistent intermediate rgba16float textures (only what enabled stages need).
+    let mutatedTextures = false;
     if (vfg && (deviceChanged || !this.slotTextures || this.inW !== inW || this.inH !== inH)) {
       this.destroyVfgTextures();
       const s0 = device.createTexture({ label: 'composed-vfg-slot0', size: [inW, inH], format: 'rgba16float', usage: texUsage });
@@ -298,6 +310,7 @@ export class ComposedPipeline {
       this.slotViews = [s0.createView(), s1.createView()];
       this.interpTex = interp;
       this.interpView = interp.createView();
+      mutatedTextures = true;
     }
 
     if (vsr && trueHdr && (deviceChanged || !this.vsrOutTex || this.outW !== outW || this.outH !== outH)) {
@@ -309,15 +322,10 @@ export class ComposedPipeline {
         usage: texUsage,
       });
       this.vsrOutView = this.vsrOutTex.createView();
+      mutatedTextures = true;
     }
 
     this.recomputeIntermediateBytes(inW, inH, outW, outH);
-
-    // 2. Resolve required weight bundles in parallel.
-    const [trueHdrBundle, vfgBundle] = await Promise.all([
-      trueHdr ? this.resolveTrueHdrBundle() : Promise.resolve(null),
-      vfg ? this.resolveVfgBundle() : Promise.resolve(null),
-    ]);
 
     // 3. Compile auxiliary ingest / SDR blit shaders and initialize enabled sub-pipelines in parallel.
     const tasks: Promise<unknown>[] = [];
@@ -326,14 +334,14 @@ export class ComposedPipeline {
       if (!this.ingestExtPipe || deviceChanged) {
         tasks.push(
           getAuxPipeline(device, { kind: 'ingest_ext' }).then((p) => {
-            this.ingestExtPipe = p;
+            if (gen === this.initGen) this.ingestExtPipe = p;
           }),
         );
       }
       if (!this.ingestTex2dPipe || deviceChanged) {
         tasks.push(
           getAuxPipeline(device, { kind: 'ingest_tex2d' }).then((p) => {
-            this.ingestTex2dPipe = p;
+            if (gen === this.initGen) this.ingestTex2dPipe = p;
           }),
         );
       }
@@ -341,7 +349,7 @@ export class ComposedPipeline {
         if (!this.blitSdrPipe || deviceChanged) {
           tasks.push(
             getAuxPipeline(device, { kind: 'blit_sdr', storageFormat: ctx.storageFormat }).then((p) => {
-              this.blitSdrPipe = p;
+              if (gen === this.initGen) this.blitSdrPipe = p;
             }),
           );
         }
@@ -407,7 +415,18 @@ export class ComposedPipeline {
       );
     }
 
-    await Promise.all(tasks);
+    try {
+      await Promise.all(tasks);
+    } catch (err) {
+      if (gen === this.initGen && mutatedTextures) {
+        this.inW = 0;
+        this.inH = 0;
+        this.outW = 0;
+        this.outH = 0;
+      }
+      throw err;
+    }
+    if (gen !== this.initGen) return;
     this.inW = inW;
     this.inH = inH;
     this.outW = outW;
@@ -642,6 +661,7 @@ export class ComposedPipeline {
 
   /** Release all owned intermediate textures and sub-pipelines (device-cached weight buffers stay alive). */
   destroy(): void {
+    this.initGen++;
     this.releaseGpuResources();
     this.ctx = null;
   }

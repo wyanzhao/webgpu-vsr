@@ -80,9 +80,9 @@ function alignUp(v: number, a: number): number {
 
 /**
  * Exact port of FGX_Small `get_network_geometry(W_in, H_in, ratio)` with default
- * `FGX_FLOW_RESOLUTION = 540`. Landscape inputs taller than `targetHeight` are
- * downscaled to `targetHeight` (rounded up to a multiple of 4) and reflect-padded
- * to a multiple of 16.
+ * `FGX_FLOW_RESOLUTION = 540`. Inputs whose shorter side exceeds `targetHeight`
+ * (both landscape and portrait) are downscaled so the shorter side equals `targetHeight`
+ * (rounded up to a multiple of 4) and reflect-padded to a multiple of 16.
  */
 export function computeVfgGeometry(
   inW: number,
@@ -91,10 +91,16 @@ export function computeVfgGeometry(
 ): VfgNetworkGeometry {
   let netW = inW;
   let netH = inH;
-  if (targetHeight > 0 && inW >= inH && inH > targetHeight) {
-    const scale = targetHeight / inH;
-    netW = alignUp(Math.ceil(inW * scale), 4);
-    netH = alignUp(Math.ceil(inH * scale), 4);
+  if (targetHeight > 0) {
+    if (inW >= inH && inH > targetHeight) {
+      const scale = targetHeight / inH;
+      netW = alignUp(Math.ceil(inW * scale), 4);
+      netH = alignUp(Math.ceil(inH * scale), 4);
+    } else if (inW < inH && inW > targetHeight) {
+      const scale = targetHeight / inW;
+      netW = alignUp(Math.ceil(inW * scale), 4);
+      netH = alignUp(Math.ceil(inH * scale), 4);
+    }
   }
   const padW = alignUp(netW, 16);
   const padH = alignUp(netH, 16);

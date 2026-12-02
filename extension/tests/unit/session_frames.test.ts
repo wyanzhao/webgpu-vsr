@@ -2218,4 +2218,127 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
       session.destroy();
     }
   });
+
+  it('recovers VFG automatically from Level 2 (degraded) after cooldown and 16 healthy real frames', async () => {
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      const p = r.pipes[0]!;
+      r.device.completeAll();
+      await flush();
+
+      // Prime 120 Hz display & 30 fps cadence
+      let ts = r.state.clock;
+      for (let i = 0; i < 6; i++) {
+        ts += 8.33;
+        r.fireRaf(ts);
+      }
+      r.state.clock = ts;
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+
+      // Trigger Level 2 degradation (4 missed midpoints, no active TrueHDR debanding -> jumps straight to Level 2)
+      for (let i = 0; i < 5; i++) {
+        r.frame(33.33);
+        r.device.completeAll();
+        await flush();
+      }
+      // Run enough frames (> 500 ms telemetry interval) to observe degraded telemetry
+      for (let i = 0; i < 16; i++) {
+        r.frame(33.33);
+        r.device.completeAll();
+        await flush();
+      }
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('degraded');
+
+      // Advance past the 5 s cooldown and feed healthy frames (with midpoint rAF once recovered)
+      const interpWhileDegraded = p.interpolates.length;
+      r.state.clock += 5_500;
+      for (let i = 0; i < 20; i++) {
+        r.frame(33.33);
+        r.device.completeAll();
+        await flush();
+        r.fireRaf(r.state.clock + 16.67);
+        r.device.completeAll();
+        await flush();
+      }
+      expect(p.interpolates.length).toBeGreaterThan(interpWhileDegraded);
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('presents 24 fps 3:2 pulldown midpoints cleanly on a 60 Hz display without degrading', async () => {
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      const p = r.pipes[0]!;
+      r.device.completeAll();
+      await flush();
+
+      // Prime 60 Hz display (16.67 ms rAF)
+      let ts = r.state.clock;
+      for (let i = 0; i < 6; i++) {
+        ts += 16.67;
+        r.fireRaf(ts);
+      }
+      r.state.clock = ts;
+
+      // Feed 24 fps 3:2 pulldown (33.33 ms / 50.00 ms alternating) with 60 Hz midpoint rAF at +16.67 ms
+      const intervals = [33.33, 50.0, 33.33, 50.0, 33.33, 50.0, 33.33, 50.0, 33.33, 50.0, 33.33, 50.0];
+      for (const dt of intervals) {
+        r.frame(dt);
+        r.device.completeAll();
+        await flush();
+        // Fire midpoint rAF at +16.67 ms (nearest 60 Hz vsync to +20.83 ms midpoint)
+        r.fireRaf(r.state.clock + 16.67);
+        r.device.completeAll();
+        await flush();
+      }
+      expect(p.presentInterps.length).toBeGreaterThanOrEqual(8);
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('allocates 6 ring slots for VFG sessions so concurrent real + interp + midpoint submissions do not drop', async () => {
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      r.device.completeAll();
+      await flush();
+
+      let ts = r.state.clock;
+      for (let i = 0; i < 6; i++) {
+        ts += 8.33;
+        r.fireRaf(ts);
+      }
+      r.state.clock = ts;
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+
+      // Queue 2 back-to-back VFG frames (4 submissions: A1+B1+A2+B2) before completing work:
+      // 3-slot ring would drop B2 and degrade; 6-slot VFG ring absorbs all 4 cleanly.
+      r.frame(33.33);
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      // Advance past the 500 ms telemetry rate limit so the active snapshot is reported
+      r.state.clock += 550;
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      expect(r.calls.telemetry.at(-1)?.droppedFrames).toBe(0);
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
+    } finally {
+      r.session.destroy();
+    }
+  });
 });

@@ -583,4 +583,52 @@ describe('TrueHDR WGSL compilation & Dawn/Metal GPU numerical parity', () => {
       ring.destroy();
     }
   }, 60000);
+
+  it('destroy() during async TrueHdrPipeline.initialize() leaks zero buffers and rejected shader compiles retry cleanly', async () => {
+    const { manifest, bytes } = readTrueHdrFiles();
+    const bundle = await createTrueHdrBundle(manifest, bytes, true);
+    let compileCalls = 0;
+    let shouldFail = true;
+    const resolvers: Array<() => void> = [];
+    const createdBuffers: Array<{ label?: string; destroyed: boolean }> = [];
+    const fakeDevice = {
+      createShaderModule: () => ({}),
+      createComputePipelineAsync: () => {
+        compileCalls++;
+        if (shouldFail) return Promise.reject(new Error('transient truehdr compile failure'));
+        return new Promise((resolve) => {
+          resolvers.push(() => resolve({ getBindGroupLayout: () => ({}) }));
+        });
+      },
+      createBuffer: ({ label, size }: { label?: string; size: number }) => {
+        const b = {
+          label,
+          size,
+          destroyed: false,
+          destroy() {
+            this.destroyed = true;
+          },
+        };
+        createdBuffers.push(b);
+        return b;
+      },
+      createBindGroup: () => ({}),
+      queue: { writeBuffer: () => undefined },
+    } as unknown as GPUDevice;
+
+    const p1 = new TrueHdrPipeline({ weights: bundle });
+    await expect(p1.initialize(fakeDevice, 128, 128)).rejects.toThrow('transient truehdr compile failure');
+    const callsAfterFail = compileCalls;
+
+    shouldFail = false;
+    const p2 = new TrueHdrPipeline({ weights: bundle });
+    const initPromise = p2.initialize(fakeDevice, 128, 128);
+    expect(compileCalls).toBeGreaterThan(callsAfterFail);
+    const buffersBeforeDestroy = createdBuffers.length;
+    p2.destroy();
+    for (const r of resolvers) r();
+    await initPromise;
+    expect(createdBuffers.length).toBe(buffersBeforeDestroy);
+    expect(p2.memoryBytes()).toBe(0);
+  });
 });

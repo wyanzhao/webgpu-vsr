@@ -226,6 +226,75 @@ describe('VFG geometry and weight bundle', () => {
     expect(small.flowH).toBe(90);
     expect(small.flowPadW).toBe(160);
     expect(small.flowPadH).toBe(92);
+
+    // Portrait videos wider than 540 px downscale symmetrically to 540 px on the shorter side
+    for (const [w, h] of [
+      [540, 960],
+      [720, 1280],
+      [1080, 1920],
+      [2160, 3840],
+    ]) {
+      const p = computeVfgGeometry(w, h);
+      expect(p.netW).toBe(540);
+      expect(p.netH).toBe(960);
+      expect(p.padW).toBe(544);
+      expect(p.padH).toBe(960);
+      expect(p.flowW).toBe(135);
+      expect(p.flowH).toBe(240);
+    }
+    const nearSquare = computeVfgGeometry(1079, 1080);
+    expect(nearSquare.netW).toBe(540);
+    expect(nearSquare.netH).toBe(544);
+  });
+
+  it('destroy() during async VfgPipeline.initialize() leaks zero buffers and rejected shader compiles retry cleanly', async () => {
+    const bundle = await loadNodeVfgBundle();
+    const resolvers: Array<() => void> = [];
+    let compileCalls = 0;
+    let shouldFail = true;
+    const createdBuffers: Array<{ destroyed: boolean }> = [];
+    const fakeDevice = {
+      createShaderModule: () => ({}),
+      createComputePipelineAsync: () => {
+        compileCalls++;
+        if (shouldFail) return Promise.reject(new Error('transient compile failure'));
+        return new Promise((resolve) => {
+          resolvers.push(() => resolve({ getBindGroupLayout: () => ({}) }));
+        });
+      },
+      createSampler: () => ({}),
+      createBuffer: ({ size }: { size: number }) => {
+        const b = {
+          size,
+          destroyed: false,
+          destroy() {
+            this.destroyed = true;
+          },
+        };
+        createdBuffers.push(b);
+        return b;
+      },
+      createBindGroup: () => ({}),
+      queue: { writeBuffer: () => undefined },
+    } as unknown as GPUDevice;
+
+    // 1. Transient compile failure is evicted from cache (not stuck forever)
+    const p1 = new VfgPipeline();
+    await expect(p1.initialize(fakeDevice, 128, 128, bundle)).rejects.toThrow('transient compile failure');
+    const callsAfterFail = compileCalls;
+    expect(callsAfterFail).toBeGreaterThan(0);
+
+    // 2. Retry compiles again; destroying mid-initialize allocates zero workspace buffers and never throws
+    shouldFail = false;
+    const p2 = new VfgPipeline();
+    const initPromise = p2.initialize(fakeDevice, 128, 128, bundle);
+    expect(compileCalls).toBeGreaterThan(callsAfterFail);
+    const buffersBeforeDestroy = createdBuffers.length; // only shared weight buffer
+    p2.destroy();
+    for (const r of resolvers) r();
+    await initPromise;
+    expect(createdBuffers.length).toBe(buffersBeforeDestroy);
+    expect(p2.memoryBytes()).toBe(0);
   });
 
   it('loads and validates all 130 FP16 tensors in vfg-small.bin/.json', async () => {

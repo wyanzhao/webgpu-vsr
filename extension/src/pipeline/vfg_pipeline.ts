@@ -202,7 +202,11 @@ function getCompiledPipelines(device: GPUDevice): Promise<CompiledVfgPipelines> 
     };
   };
 
-  cached = compile();
+  const created = compile();
+  created.catch(() => {
+    if (devicePipelineCache.get(device) === created) devicePipelineCache.delete(device);
+  });
+  cached = created;
   devicePipelineCache.set(device, cached);
   const lost = (device as { lost?: Promise<unknown> }).lost;
   if (lost && typeof lost.then === 'function') {
@@ -216,6 +220,7 @@ function getCompiledPipelines(device: GPUDevice): Promise<CompiledVfgPipelines> 
 
 export class VfgPipeline {
   private device: GPUDevice | null = null;
+  private initGen = 0;
   private pipelines: CompiledVfgPipelines | null = null;
   private cachedWeights: CachedVfgWeights | null = null;
   private sampler: GPUSampler | null = null;
@@ -283,6 +288,7 @@ export class VfgPipeline {
     }
 
     this.destroy();
+    const gen = ++this.initGen;
     this.device = device;
     this.geom = geom;
 
@@ -290,6 +296,7 @@ export class VfgPipeline {
       getCompiledPipelines(device),
       Promise.resolve(getCachedVfgWeightBuffer(device, weights)),
     ]);
+    if (gen !== this.initGen) return;
     this.pipelines = pipelines;
     this.cachedWeights = cachedWeights;
 
@@ -512,6 +519,7 @@ export class VfgPipeline {
   }
 
   destroy(): void {
+    this.initGen++;
     this.buf1xA?.destroy();
     this.buf1xB?.destroy();
     this.buf2xA?.destroy();
@@ -548,6 +556,9 @@ export class VfgPipeline {
     this.allocPadPixels = 0;
     this.ownedBytes = 0;
     this.geom = null;
+    this.device = null;
+    this.pipelines = null;
+    this.cachedWeights = null;
     this.invalidateDynamicUniforms();
     // NOTE: cachedWeights.buffer is owned by deviceVfgWeightCache — never destroy it here.
   }

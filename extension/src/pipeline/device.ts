@@ -39,8 +39,14 @@ export interface DeviceManagerOptions {
   clearTimer?: (timer: ReturnType<typeof setTimeout>) => void;
 }
 
-/** Limits raised to the adapter's capability (the shaders use up to 17.8 KB of workgroup memory). */
-const RAISED_LIMITS = ['maxComputeWorkgroupStorageSize', 'maxStorageBuffersPerShaderStage', 'maxComputeInvocationsPerWorkgroup'] as const;
+/** Limits raised to the adapter's capability (workgroup memory + >128 MiB storage bindings for high-res VSR/VFG). */
+const RAISED_LIMITS = [
+  'maxComputeWorkgroupStorageSize',
+  'maxStorageBuffersPerShaderStage',
+  'maxComputeInvocationsPerWorkgroup',
+  'maxStorageBufferBindingSize',
+  'maxBufferSize',
+] as const;
 
 /** Fallback numeric mask for GPUTextureUsage.STORAGE_BINDING | RENDER_ATTACHMENT in minimal fake test envs. */
 const STORAGE_RENDER_USAGE_FALLBACK = 0x08 | 0x10;
@@ -60,17 +66,22 @@ function canvasTextureUsage(extraUsage: number): number {
  */
 export async function probeHdrCanvasSupport(device: GPUDevice): Promise<boolean> {
   let canvasContext: GPUCanvasContext | null = null;
-  try {
-    if (typeof OffscreenCanvas !== 'undefined') {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    try {
       canvasContext = new OffscreenCanvas(1, 1).getContext('webgpu') as GPUCanvasContext | null;
-    } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    } catch {
+      canvasContext = null;
+    }
+  }
+  if (!canvasContext && typeof document !== 'undefined' && typeof document.createElement === 'function') {
+    try {
       const canvas = document.createElement('canvas');
       canvas.width = 1;
       canvas.height = 1;
       canvasContext = canvas.getContext('webgpu') as GPUCanvasContext | null;
+    } catch {
+      return false;
     }
-  } catch {
-    return false;
   }
   if (!canvasContext || typeof canvasContext.configure !== 'function') return false;
   const hasScopes = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
@@ -112,7 +123,10 @@ export async function createGpuContext(gpu: GPU): Promise<GpuContext> {
   if (!adapter.features.has('shader-f16')) throw new WebGpuUnavailableError('RTX VSR requires the shader-f16 feature');
   const requiredFeatures: GPUFeatureName[] = ['shader-f16', ...OPTIONAL_FEATURES.filter((feature) => adapter.features.has(feature))];
   const requiredLimits: Record<string, number> = {};
-  for (const name of RAISED_LIMITS) requiredLimits[name] = adapter.limits[name];
+  for (const name of RAISED_LIMITS) {
+    const val = adapter.limits[name];
+    if (typeof val === 'number') requiredLimits[name] = val;
+  }
   const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
   const canProbeCanvas = typeof OffscreenCanvas !== 'undefined' || (typeof document !== 'undefined' && typeof document.createElement === 'function');
   const supportsHdrCanvas = canProbeCanvas ? await probeHdrCanvasSupport(device) : false;

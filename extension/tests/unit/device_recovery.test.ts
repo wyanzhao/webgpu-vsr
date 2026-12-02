@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { GpuDeviceManager, RECOVERY_STABILITY_WINDOW_MS } from '../../src/pipeline/device';
+import { GpuDeviceManager, RECOVERY_STABILITY_WINDOW_MS, createGpuContext, probeHdrCanvasSupport } from '../../src/pipeline/device';
 
 class FakeDevice {
   readonly features = new Set<string>();
@@ -161,5 +161,59 @@ describe('GpuDeviceManager recovery state machine', () => {
     expect(sleep).toHaveBeenCalledExactlyOnceWith(1000);
     manager.release();
     manager.release();
+  });
+
+  it('createGpuContext raises maxStorageBufferBindingSize and maxBufferSize from adapter limits', async () => {
+    const requestDevice = vi.fn(async () => new FakeDevice());
+    const gpu = {
+      requestAdapter: async () => ({
+        features: new Set(['shader-f16']),
+        limits: {
+          maxComputeWorkgroupStorageSize: 32768,
+          maxStorageBuffersPerShaderStage: 16,
+          maxComputeInvocationsPerWorkgroup: 1024,
+          maxStorageBufferBindingSize: 1073741824,
+          maxBufferSize: 2147483648,
+        },
+        requestDevice,
+      }),
+    } as unknown as GPU;
+    await createGpuContext(gpu);
+    expect(requestDevice).toHaveBeenCalledWith(
+      expect.objectContaining({
+        requiredLimits: expect.objectContaining({
+          maxStorageBufferBindingSize: 1073741824,
+          maxBufferSize: 2147483648,
+        }),
+      }),
+    );
+  });
+
+  it('probeHdrCanvasSupport falls back to HTMLCanvasElement when OffscreenCanvas lacks webgpu context', async () => {
+    const configure = vi.fn();
+    const unconfigure = vi.fn();
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        getContext() {
+          return null;
+        }
+      },
+    );
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        width: 0,
+        height: 0,
+        getContext: (kind: string) => (kind === 'webgpu' ? { configure, unconfigure } : null),
+      }),
+    });
+    try {
+      const ok = await probeHdrCanvasSupport(new FakeDevice() as unknown as GPUDevice);
+      expect(ok).toBe(true);
+      expect(configure).toHaveBeenCalledWith(expect.objectContaining({ format: 'rgba16float', colorSpace: 'display-p3' }));
+      expect(unconfigure).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -241,7 +241,7 @@ describe('VideoSRSession without a GPU', () => {
     const { context, calls } = fakeContext(video);
     const session = factory.create(context);
     session.attach();
-    expect(video.count()).toBe(8); // encrypted, waitingforkey, seeked, loadeddata, pause, seeking, ended, ratechange
+    expect(video.count()).toBe(9); // encrypted, waitingforkey, webkitneedkey, seeked, loadeddata, pause, seeking, ended, ratechange
     expect([state.lost, state.restored]).toEqual([1, 1]);
     await flush();
     expect(factory.isGpuAvailable()).toBe(false);

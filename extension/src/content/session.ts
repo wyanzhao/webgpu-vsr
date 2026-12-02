@@ -35,7 +35,7 @@ import {
   type ComposedPresentOptions,
 } from '../pipeline/composed_pipeline';
 import { GpuDeviceManager, WebGpuUnavailableError, configureCanvas, gpuDeviceManager } from '../pipeline/device';
-import { FrameRing, type FrameSlot } from '../pipeline/ring';
+import { FrameRing, RING_SLOTS, type FrameSlot } from '../pipeline/ring';
 import { RollingWindow, TimingTracker } from '../pipeline/timing';
 import type { TrueHdrParams } from '../pipeline/truehdr_pipeline';
 import type { CanvasMode, FrameTiming, GpuContext, ModelId, QualityTier, SRComputePipeline } from '../pipeline/types';
@@ -464,7 +464,7 @@ interface ActivePipeline extends PipelineSpec {
 
 type StopReason = 'tainted' | 'drm' | 'failed' | 'gpu-unavailable' | 'hdr' | 'unsupported-layout';
 
-const DRM_EVENTS = ['encrypted', 'waitingforkey'] as const;
+const DRM_EVENTS = ['encrypted', 'waitingforkey', 'webkitneedkey'] as const;
 const VFG_FLUSH_EVENTS = ['seeking', 'ended', 'ratechange'] as const;
 const HAVE_CURRENT_DATA = 2;
 
@@ -472,6 +472,8 @@ const STAGE_VFG = 0;
 const STAGE_VSR = 1;
 const STAGE_TRUEHDR = 2;
 const RING_STAGE_COUNT = 3;
+/** VFG submits 2-3 command buffers per source frame (A real + B interp + C midpoint), so double the ring depth. */
+const VFG_RING_SLOTS = 6;
 
 const MIDPOINT_EARLY_TOLERANCE_MS = 2.0;
 const MIDPOINT_LATE_RATIO = 0.35;
@@ -542,7 +544,9 @@ export class VideoSRSession implements VideoSessionHandle {
   private overlay: CanvasOverlay | null = null;
   private canvasContext: GPUCanvasContext | null = null;
   private canvasMode: CanvasMode = 'sdr';
+  private hdrCanvasRejected = false;
   private ring: FrameRing | null = null;
+  private retiredRings: FrameRing[] = [];
   private pipeline: ActivePipeline | null = null;
   private pendingSpec: PipelineSpec | null = null;
   private configRevision = 0;
@@ -807,6 +811,7 @@ export class VideoSRSession implements VideoSessionHandle {
   private bindDevice(gpu: GpuContext): void {
     try {
       this.gpu = gpu;
+      this.hdrCanvasRejected = false;
       this.gpuGeneration++;
       const initial = this.desiredFeatures(this.video.videoWidth, this.video.videoHeight);
       if (!this.overlay) {
@@ -831,7 +836,9 @@ export class VideoSRSession implements VideoSessionHandle {
       const mode: CanvasMode = initial.trueHdr ? 'hdr' : 'sdr';
       const configured = configureCanvas(this.canvasContext, gpu, mode);
       this.canvasMode = configured.format === 'rgba16float' ? 'hdr' : 'sdr';
+      if (mode === 'hdr' && this.canvasMode !== 'hdr') this.hdrCanvasRejected = true;
       this.ring = new FrameRing(gpu.device, gpu.hasTimestamps, {
+        slots: this.settings.vfgEnabled ? VFG_RING_SLOTS : RING_SLOTS,
         stageCount: RING_STAGE_COUNT,
         shotCutReadback: true,
         now: () => this.services.now(),
@@ -868,12 +875,44 @@ export class VideoSRSession implements VideoSessionHandle {
 
   private desiredFeatures(srcW: number, srcH: number): ComposedFeatures {
     const needsUpscale = this.computeNeedsUpscale(srcW, srcH);
-    const supportsHdr = Boolean(this.gpu?.supportsHdrCanvas);
+    const supportsHdr = Boolean(this.gpu?.supportsHdrCanvas) && !this.hdrCanvasRejected;
     return {
       vsr: this.settings.vsrEnabled && needsUpscale,
       trueHdr: this.settings.trueHdrEnabled && this.displayHdr && supportsHdr,
       vfg: this.settings.vfgEnabled,
     };
+  }
+
+  private hasActiveDebanding(): boolean {
+    return Boolean(this.pipeline?.trueHdr && this.settings.trueHdrDebanding);
+  }
+
+  private syncRingCapacity(vfgActive: boolean): void {
+    if (!this.gpu || !this.ring) return;
+    const wantedSlots = vfgActive ? VFG_RING_SLOTS : RING_SLOTS;
+    if (this.ring.size === wantedSlots) return;
+    const oldRing = this.ring;
+    this.ring = new FrameRing(this.gpu.device, this.gpu.hasTimestamps, {
+      slots: wantedSlots,
+      stageCount: RING_STAGE_COUNT,
+      shotCutReadback: true,
+      now: () => this.services.now(),
+    });
+    if (oldRing.inFlight === 0) {
+      oldRing.destroy();
+    } else {
+      this.retiredRings.push(oldRing);
+    }
+  }
+
+  private sweepRetiredRings(): void {
+    if (this.retiredRings.length === 0) return;
+    const stillBusy: FrameRing[] = [];
+    for (const r of this.retiredRings) {
+      if (r.inFlight === 0) r.destroy();
+      else stillBusy.push(r);
+    }
+    this.retiredRings = stillBusy;
   }
 
   private ensureCanvasMode(mode: CanvasMode): boolean {
@@ -883,6 +922,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.overlay.prepareCanvasModeChange();
     const configured = configureCanvas(this.canvasContext, this.gpu, mode);
     this.canvasMode = configured.format === 'rgba16float' ? 'hdr' : 'sdr';
+    if (mode === 'hdr' && this.canvasMode !== 'hdr') this.hdrCanvasRejected = true;
     return true;
   }
 
@@ -1023,7 +1063,7 @@ export class VideoSRSession implements VideoSessionHandle {
   private renderFrame(frameNow?: number, cadUpdate?: CadenceUpdate): void {
     if (!this.canRender() || this.video.readyState < HAVE_CURRENT_DATA) return;
     if (this.services.isDocumentHidden()) return;
-    if (this.video.mediaKeys) {
+    if (this.video.mediaKeys || (this.video as HTMLVideoElement & { webkitKeys?: unknown }).webkitKeys != null) {
       this.onDrmEvent();
       return;
     }
@@ -1045,7 +1085,7 @@ export class VideoSRSession implements VideoSessionHandle {
     if (this.rafHandle !== null) {
       this.cancelMidpointRaf();
       if (!this.vfgInterpConsumed && this.vfgStatus === 'active' && !cadUpdate?.resetLookahead) {
-        this.degrader.record(now, { missedMidpoint: true }, this.settings.trueHdrDebanding);
+        this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
       }
     }
 
@@ -1053,7 +1093,7 @@ export class VideoSRSession implements VideoSessionHandle {
     if (!slot) {
       this.ringDrops++;
       if (this.pipeline?.vfg) {
-        this.degrader.record(now, { ringDrop: true }, this.settings.trueHdrDebanding);
+        this.degrader.record(now, { ringDrop: true }, this.hasActiveDebanding());
       }
       return;
     }
@@ -1224,7 +1264,14 @@ export class VideoSRSession implements VideoSessionHandle {
     const bypass: CadenceBypassReason = isStill
       ? 'unprimed'
       : this.cadence.evaluateBypass(this.video.playbackRate, this.displayRefresh.intervalMs);
+    const prevVfgStatus = this.vfgStatus;
     this.vfgStatus = vfgStatusFromBypass(bypass, this.degrader.level);
+    if (this.vfgStatus === 'degraded' && prevVfgStatus !== 'degraded') {
+      this.stageVfgWindow.clear();
+    }
+    if (cadUpdate?.medianDtMs !== null && cadUpdate?.medianDtMs !== undefined) {
+      this.vfgLastDtMs = cadUpdate.medianDtMs;
+    }
 
     const hardBypass =
       isStill ||
@@ -1332,8 +1379,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.vfgInterpConsumed = false;
     const slotB = ring.acquire();
     if (!slotB) {
-      this.ringDrops++;
-      this.degrader.record(now, { ringDrop: true }, this.settings.trueHdrDebanding);
+      this.degrader.record(now, { ringDrop: true }, this.hasActiveDebanding());
       this.vfgPrevSlot = currSlot;
       this.vfgNextSlot = prevSlot;
       this.vfgPhase = 'steady';
@@ -1401,19 +1447,26 @@ export class VideoSRSession implements VideoSessionHandle {
     if (!active || !active.vfg || this.vfgInterpConsumed || this.vfgStatus !== 'active') return;
 
     const now = Number.isFinite(rafTimestamp) ? rafTimestamp : this.services.now();
-    if (now < this.vfgTargetMidMs - MIDPOINT_EARLY_TOLERANCE_MS) {
+    // Pick the nearest vsync to vfgTargetMidMs (prevents 3:2 pulldown on 60 Hz from skipping
+    // the +16.7 ms vsync and colliding with the next real frame at +33.3 ms).
+    const displayDt = this.displayRefresh.intervalMs;
+    const earlyTolerance =
+      displayDt !== null && Number.isFinite(displayDt) && displayDt > 0
+        ? Math.max(MIDPOINT_EARLY_TOLERANCE_MS, 0.5 * displayDt)
+        : MIDPOINT_EARLY_TOLERANCE_MS;
+    if (now < this.vfgTargetMidMs - earlyTolerance) {
       this.armMidpointRaf();
       return;
     }
     if (now > this.vfgTargetMidMs + MIDPOINT_LATE_RATIO * this.vfgLastDtMs) {
-      this.degrader.record(now, { missedMidpoint: true }, this.settings.trueHdrDebanding);
+      this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
       return;
     }
     if (!this.vfgInterpReady) {
       if (now <= this.vfgTargetMidMs + MIDPOINT_WAIT_RATIO * this.vfgLastDtMs) {
         this.armMidpointRaf();
       } else {
-        this.degrader.record(now, { missedMidpoint: true }, this.settings.trueHdrDebanding);
+        this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
       }
       return;
     }
@@ -1424,7 +1477,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const slotC = ring.acquire();
     if (!slotC) {
       this.ringDrops++;
-      this.degrader.record(now, { ringDrop: true }, this.settings.trueHdrDebanding);
+      this.degrader.record(now, { ringDrop: true }, this.hasActiveDebanding());
       return;
     }
 
@@ -1543,13 +1596,16 @@ export class VideoSRSession implements VideoSessionHandle {
       timing.gpuTimeMs + (isInterpolated && this.stageVfgWindow.length > 0 ? this.stageVfgWindow.mean : 0);
     this.timing.recordSample(active.tier, totalMs, timing.timingSource);
 
-    // Adaptive degradation checks real queue latency (never raw DVFS-stretched GPU timestamps!)
-    if (active.vfg && this.vfgStatus === 'active' && this.vfgLastDtMs > 0) {
+    // Adaptive degradation checks real queue latency (never raw DVFS-stretched GPU timestamps!).
+    // Also record healthy real-frame outcomes while in Level 2 ('degraded') so cooldown recovery
+    // can step back down once overload clears.
+    if (active.vfg && (this.vfgStatus === 'active' || this.vfgStatus === 'degraded') && this.vfgLastDtMs > 0) {
       const halfBudget = this.vfgLastDtMs * 0.5;
       const queueOverBudget = timing.latencyMs > 0.92 * halfBudget;
-      this.degrader.record(this.services.now(), { queueOverBudget }, this.settings.trueHdrDebanding);
+      this.degrader.record(this.services.now(), { queueOverBudget }, this.hasActiveDebanding());
     }
 
+    this.sweepRetiredRings();
     this.reportTelemetry(false);
     this.retryStill();
   }
@@ -1654,6 +1710,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.pendingSpec = null;
     const previous = this.pipeline;
     this.pipeline = { ...spec, impl, validated: false, firstToken: null, latestCompleted: null };
+    this.syncRingCapacity(spec.vfg);
     this.pipelineInits++;
     // In-flight frames retain the previous pipeline's GPU resources until they complete.
     previous?.impl.destroy();
@@ -1798,6 +1855,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.pipeline = null;
     this.ring?.destroy();
     this.ring = null;
+    for (const r of this.retiredRings.splice(0)) r.destroy();
     try {
       this.canvasContext?.unconfigure();
     } catch {

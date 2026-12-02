@@ -253,8 +253,12 @@ function getOrCompilePipeline(device: GPUDevice, spec: TrueHdrShaderSpec): Promi
   if (!p) {
     const code = buildTrueHdrShader(spec);
     const module = device.createShaderModule({ label: key, code });
-    p = device.createComputePipelineAsync({ label: key, layout: 'auto', compute: { module, entryPoint: 'main' } });
-    perDevice.set(key, p);
+    const created = device.createComputePipelineAsync({ label: key, layout: 'auto', compute: { module, entryPoint: 'main' } });
+    created.catch(() => {
+      if (perDevice!.get(key) === created) perDevice!.delete(key);
+    });
+    perDevice.set(key, created);
+    p = created;
   }
   return p;
 }
@@ -268,6 +272,7 @@ export class TrueHdrPipeline {
   private readonly netSizeOverride?: { netW: number; netH: number };
 
   private device: GPUDevice | null = null;
+  private initGen = 0;
   private params: Required<TrueHdrParams>;
   private gpuWeights: TrueHdrGpuBuffers | null = null;
   private pipelines: CompiledPipelines | null = null;
@@ -326,6 +331,7 @@ export class TrueHdrPipeline {
       throw new Error(`invalid dimensions ${inWidth}x${inHeight} -> ${outWidth}x${outHeight}`);
     }
 
+    const gen = ++this.initGen;
     const deviceChanged = this.device !== device;
     if (deviceChanged) {
       this.releaseInstanceBuffers();
@@ -344,6 +350,7 @@ export class TrueHdrPipeline {
         getOrCompilePipeline(device, { kind: 'drtm', source: this.source, output: this.output, deband: true }),
         getOrCompilePipeline(device, { kind: 'drtm', source: this.source, output: this.output, deband: false }),
       ]);
+      if (gen !== this.initGen) return;
       this.pipelines = { preprocess, conv0Pool, conv1, conv2, conv3Post, drtmDeband, drtmNoDeband };
     }
 
@@ -708,6 +715,7 @@ export class TrueHdrPipeline {
 
   /** Releases per-instance GPU allocations while keeping device-cached weights/LUTs alive. */
   destroy(): void {
+    this.initGen++;
     this.releaseInstanceBuffers();
     this.gpuWeights = null;
     this.pipelines = null;

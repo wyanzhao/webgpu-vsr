@@ -107,6 +107,7 @@ export class VsrPipeline implements SRComputePipeline {
   private readonly source: SourceKind;
   private readonly output: OutputKind;
   private device: GPUDevice | null = null;
+  private initGen = 0;
   private bundle: WeightBundle | null = null;
   private weightLoader: (() => Promise<WeightBundle>) | null;
   private weightBuffer: GPUBuffer | null = null;
@@ -177,13 +178,16 @@ export class VsrPipeline implements SRComputePipeline {
     views?: VsrPersistentViews,
   ): Promise<void> {
     if (!device.features.has('shader-f16')) throw new Error('RTX VSR requires the shader-f16 feature');
+    const gen = ++this.initGen;
     if (this.device !== device) {
       this.releaseGpu();
       this.device = device;
     }
     if (!this.bundle) {
-      this.bundle = await this.weightLoader!();
-      if (this.bundle.model !== this.model) throw new Error(`weights are for '${this.bundle.model}', pipeline is '${this.model}'`);
+      const loaded = await this.weightLoader!();
+      if (gen !== this.initGen) return;
+      if (loaded.model !== this.model) throw new Error(`weights are for '${loaded.model}', pipeline is '${this.model}'`);
+      this.bundle = loaded;
     }
     const packedWeights = this.options.packedWeights !== false;
     if (!this.weightBuffer) {
@@ -238,6 +242,7 @@ export class VsrPipeline implements SRComputePipeline {
         Promise.all(steps.map((s) => getComputePipeline(device, s.spec))),
         baselineSpec && getComputePipeline(device, baselineSpec),
       ]);
+      if (gen !== this.initGen) return;
       this.baselineHead = baseline && baselineSpec ? { ...head, spec: baselineSpec, groups: baselineGroups, slot: headSlot, pipeline: baseline } : null;
       const params = this.buffers.get('params')!;
       this.steps = steps.map((s, i) => {
@@ -374,6 +379,7 @@ export class VsrPipeline implements SRComputePipeline {
   }
 
   destroy(): void {
+    this.initGen++;
     this.releaseGpu();
     this.device = null;
   }
