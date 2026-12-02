@@ -293,4 +293,15 @@ describe('tab state and badge', () => {
     expect(badgeFor(defaultSettings(), tab([ineligibleReport()])).text).toBe('');
     expect(badgeFor(defaultSettings(), null).text).toBe('');
   });
+
+  it('OFF when all enhancement stages (VSR, TrueHDR, VFG) are disabled', () => {
+    const allOff = { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: false };
+    expect(badgeFor(allOff, tab([ineligibleReport()]))).toEqual({ text: 'OFF', color: BADGE_COLORS.off });
+    expect(badgeFor(allOff, null)).toEqual({ text: 'OFF', color: BADGE_COLORS.off });
+  });
+
+  it('accepts UPDATE_SETTINGS siteOverrides with trailing-dot canonical hostnames', () => {
+    expect(isExtensionMessage({ type: 'UPDATE_SETTINGS', patch: { siteOverrides: { 'example.com.': false } } })).toBe(true);
+    expect(isExtensionMessage({ type: 'UPDATE_SETTINGS', patch: { siteOverrides: { 'Example.COM': true } } })).toBe(true);
+  });
 });

@@ -28,6 +28,7 @@ import {
   TRUEHDR_MIDDLE_GRAY_MIN,
   TRUEHDR_SATURATION_MAX,
   TRUEHDR_SATURATION_MIN,
+  normalizeHostname,
   sanitizeSettingsPatch,
   type SettingsPatch,
   type UserSettings,
@@ -367,7 +368,18 @@ export function isExtensionMessage(v: unknown): v is ExtensionMessage {
 function normalizePatchForCompare(patch: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const key of SETTINGS_PATCH_KEYS) {
-    if (key in patch) out[key] = patch[key];
+    if (!(key in patch)) continue;
+    if (key === 'siteOverrides' && isRecord(patch[key])) {
+      const normalized: Record<string, unknown> = {};
+      for (const [rawHost, value] of Object.entries(patch[key] as Record<string, unknown>)) {
+        const host = normalizeHostname(rawHost);
+        if (host === null) normalized[rawHost] = value;
+        else normalized[host] = value;
+      }
+      out[key] = normalized;
+    } else {
+      out[key] = patch[key];
+    }
   }
   if (Object.keys(patch).some((k) => !(k in out))) out.__unknown = true;
   return out;
@@ -452,8 +464,11 @@ export const BADGE_COLORS = Object.freeze({ off: '#8E8E93', on: '#30D158', error
  * - empty otherwise (no video, or only ineligible / not-yet-started videos).
  */
 export function badgeFor(settings: UserSettings, state: TabState | null): BadgeSpec {
-  if (!settings.enabled) return { text: 'OFF', color: BADGE_COLORS.off };
-  if (state?.host && settings.siteOverrides[state.host.toLowerCase()] === false) return { text: 'OFF', color: BADGE_COLORS.off };
+  if (!settings.enabled || (!settings.vsrEnabled && !settings.trueHdrEnabled && !settings.vfgEnabled)) {
+    return { text: 'OFF', color: BADGE_COLORS.off };
+  }
+  const host = state?.host ? normalizeHostname(state.host) : null;
+  if (host && settings.siteOverrides[host] === false) return { text: 'OFF', color: BADGE_COLORS.off };
   const videos = state ? state.frames.flatMap((f) => f.videos) : [];
   if (videos.some((v) => v.state === 'active')) return { text: 'ON', color: BADGE_COLORS.on };
   if (videos.some((v) => v.state === 'error')) return { text: 'ERR', color: BADGE_COLORS.error };

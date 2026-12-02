@@ -71,8 +71,9 @@ async function applyBadge(tabId: number, settings: UserSettings, state: TabState
 /** Recomputes the default badge and every open tab's badge from storage. */
 async function refreshAllBadges(settings?: UserSettings): Promise<void> {
   const effective = settings ?? (await loadSettings());
-  await chrome.action.setBadgeText({ text: effective.enabled ? '' : 'OFF' });
-  await chrome.action.setBadgeBackgroundColor({ color: badgeFor(effective, null).color });
+  const globalBadge = badgeFor(effective, null);
+  await chrome.action.setBadgeText({ text: globalBadge.text });
+  await chrome.action.setBadgeBackgroundColor({ color: globalBadge.color });
   const [tabs, all] = await Promise.all([chrome.tabs.query({}), allSessionEntries()]);
   const byTab = new Map<number, unknown[]>();
   for (const [key, value] of Object.entries(all)) {
@@ -86,7 +87,11 @@ async function refreshAllBadges(settings?: UserSettings): Promise<void> {
   await Promise.all(
     tabs
       .filter((t): t is chrome.tabs.Tab & { id: number } => typeof t.id === 'number' && t.id >= 0)
-      .map((t) => applyBadge(t.id, effective, tabStateFromFrames(t.id, byTab.get(t.id) ?? []))),
+      .map((t) => {
+        const state = tabStateFromFrames(t.id, byTab.get(t.id) ?? []);
+        const effectiveState = state.host ? state : { ...state, host: httpHostname(t.url) };
+        return applyBadge(t.id, effective, effectiveState);
+      }),
   );
 }
 
@@ -199,11 +204,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   void clearTab(tabId).catch((err: unknown) => console.error(`${LOG_PREFIX} tab cleanup failed`, err));
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  // A new document is loading in the tab: drop every frame report of the previous document.
-  // The new document's content scripts report afresh once they start.
-  if (changeInfo.status !== 'loading' || changeInfo.url === undefined) return;
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  // A new document is loading in the tab (including same-URL reloads where changeInfo.url is omitted):
+  // drop every frame report of the previous document and preserve any per-site OFF badge.
+  if (changeInfo.status !== 'loading') return;
+  const nextHost = httpHostname(changeInfo.url ?? tab.url);
   void clearTab(tabId)
-    .then(async () => applyBadge(tabId, await loadSettings(), null))
+    .then(async () => applyBadge(tabId, await loadSettings(), nextHost ? { tabId, host: nextHost, frames: [] } : null))
     .catch((err: unknown) => console.error(`${LOG_PREFIX} navigation cleanup failed`, err));
 });

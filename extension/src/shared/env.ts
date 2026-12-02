@@ -42,12 +42,14 @@ export function hasWebGpuApi(nav: { gpu?: unknown } | undefined = globalThis.nav
   return typeof nav === 'object' && nav !== null && typeof nav.gpu === 'object' && nav.gpu !== null;
 }
 
-/** Hostname of an http(s) URL, or null for other schemes and malformed URLs. */
+/** Hostname of an http(s) URL (normalized without trailing dot), or null for other schemes and malformed URLs. */
 export function httpHostname(url: string | undefined | null): string | null {
   if (!url) return null;
   try {
     const u = new URL(url);
-    return u.protocol === 'http:' || u.protocol === 'https:' ? u.hostname : null;
+    if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+    const host = u.hostname.endsWith('.') ? u.hostname.slice(0, -1) : u.hostname;
+    return host.length > 0 ? host : null;
   } catch {
     return null;
   }
