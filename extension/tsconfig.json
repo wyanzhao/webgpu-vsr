@@ -19,5 +19,5 @@
     "noEmit": true
   },
   "include": ["src/**/*", "tests/**/*", "*.config.ts"],
-  "exclude": ["node_modules", "dist", "dist-harness"]
+  "exclude": ["node_modules", "dist", "dist-safari", "dist-harness"]
 }

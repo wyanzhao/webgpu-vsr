@@ -8,3 +8,6 @@ __pycache__/
 .DS_Store
 dist-harness/
 .agents/
+dist-safari/
+safari/build/
+xcuserdata/

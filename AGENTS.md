@@ -4,10 +4,11 @@ Guidance for coding agents and contributors working in this repository.
 
 ## Project
 
-WebGPU VSR is a Chrome Manifest V3 extension for Apple Silicon Macs. It upscales web video in
+WebGPU VSR is a Manifest V3 extension for Chrome and Safari on Apple Silicon Macs. It upscales web video in
 real time by running a reconstruction of the RTX Video Super Resolution low and medium networks
 as WebGPU compute shaders, and draws the result on a canvas placed under the page's own
-`<video>`. `native-benchmark/` is a separate Swift/Metal tool that validates and benchmarks the
+`<video>`. The Safari build is the same source with a derived manifest (`npm run build:safari`),
+wrapped in the container app in `safari/`. `native-benchmark/` is a separate Swift/Metal tool that validates and benchmarks the
 same networks (plus high and ultra) natively. The project is for personal use; see `README.md`.
 
 ## Repository layout
@@ -25,6 +26,7 @@ same networks (plus high and ultra) natively. The project is for personal use; s
 | `extension/tests/e2e/` | Playwright tests in Chromium with WebGPU (overlay, playback stability, parity, benchmark) |
 | `extension/tests/reference/`, `extension/tests/harness/` | CPU reference network and the GPU test harness |
 | `extension/scripts/` | `real_site_check.mjs`: loads the build into installed Chrome and prints per-video reports from real sites |
+| `safari/` | Xcode project of the Safari container app (references `extension/dist-safari`), `build.sh` |
 | `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile |
 | `tools/` | Weight conversion/verification and fixture generation (need the research dataset); `make_quality_set.sh` for `vsr-bench --quality` |
 | `docs/` | `IMPLEMENTATION_NOTES.md` (binding contracts), `BENCHMARKS.md`, `NATIVE_BENCHMARK.md`, `VALIDATION.md` |
@@ -41,7 +43,16 @@ npm run lint                # eslint src tests
 npm run test:unit           # vitest; Dawn-backed GPU tests need a real GPU
 npm run test:e2e            # builds the harness, then Playwright (Chromium with WebGPU)
 npx playwright install chromium   # once, before the first e2e run
+npm run build:safari        # Safari resources into extension/dist-safari
+npm run test:e2e:safari     # GPU parity + Safari build smoke test on Playwright WebKit (needs `npx playwright install webkit`)
 PW_CHANNEL=chrome npx playwright test tests/e2e/gpu_bench.spec.ts   # benchmark the installed Chrome
+```
+
+Safari app (from the repository root; signs with the login keychain's Apple Development certificate):
+
+```sh
+zsh safari/build.sh             # build safari/build/WebGPU VSR.app
+zsh safari/build.sh --install   # also copy to ~/Applications and launch it to register the extension
 ```
 
 Native benchmark (from `native-benchmark/`; needs Xcode's Metal toolchain):
@@ -65,6 +76,10 @@ RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research python3 tools/verify_weights.py
 - Changes to shaders, numerics or weights also need the GPU parity suite
   (`tests/e2e/gpu_parity.spec.ts`) and, for shared kernels, `make validate` in
   `native-benchmark/`.
+- The Safari build shares every source file: changes to the content script, pipelines,
+  shaders, extension APIs or the manifest also need `npm run test:e2e:safari`. Use only
+  extension APIs Safari supports; Safari-only manifest changes go in `safariManifest()` in
+  `esbuild.config.mjs`. Do not commit a signing team ID to the Xcode project.
 - GPU unit tests and all Playwright tests need a real GPU and a desktop session. They cannot
   run inside a headless sandbox; do not try to launch the browser there.
 - Every bug fix comes with a test that fails without the fix.

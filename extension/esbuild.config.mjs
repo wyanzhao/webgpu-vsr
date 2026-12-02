@@ -1,13 +1,19 @@
 import * as esbuild from 'esbuild';
-import { cpSync, mkdirSync, rmSync, existsSync } from 'node:fs';
+import { cpSync, mkdirSync, readFileSync, rmSync, existsSync, writeFileSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const distDir = resolve(__dirname, 'dist');
-const harnessDir = resolve(__dirname, 'dist-harness');
 const isWatch = process.argv.includes('--watch');
 const withHarness = process.argv.includes('--harness');
+// --safari stages the Safari Web Extension resources (dist-safari/, referenced by the Xcode
+// project in ../safari); the Chrome build (dist/) is unchanged by it.
+const isSafari = process.argv.includes('--safari');
+const distDir = resolve(__dirname, isSafari ? 'dist-safari' : 'dist');
+const harnessDir = resolve(__dirname, 'dist-harness');
+
+/** Safari 26 is the first release with WebGPU enabled by default. */
+const SAFARI_MIN_VERSION = '26.0';
 
 rmSync(distDir, { recursive: true, force: true });
 mkdirSync(distDir, { recursive: true });
@@ -18,11 +24,12 @@ const buildOptions = {
   sourcemap: isWatch ? 'inline' : false,
   logLevel: 'info',
   loader: { '.wgsl': 'text', '.json': 'json' },
-  target: ['chrome128', 'es2022'],
+  target: isSafari ? ['safari26', 'es2022'] : ['chrome128', 'es2022'],
 };
 
 const entries = [
-  { ...buildOptions, entryPoints: [resolve(__dirname, 'src/background/index.ts')], outfile: resolve(distDir, 'background.js'), format: 'esm' },
+  // Safari loads the background as a classic service worker (no "type": "module" in its manifest).
+  { ...buildOptions, entryPoints: [resolve(__dirname, 'src/background/index.ts')], outfile: resolve(distDir, 'background.js'), format: isSafari ? 'iife' : 'esm' },
   { ...buildOptions, entryPoints: [resolve(__dirname, 'src/content/index.ts')], outfile: resolve(distDir, 'content.js'), format: 'iife' },
   { ...buildOptions, entryPoints: [resolve(__dirname, 'src/popup/popup.ts')], outfile: resolve(distDir, 'popup.js'), format: 'iife' },
 ];
@@ -44,7 +51,23 @@ for (const entry of entries) {
   }
 }
 
-cpSync(resolve(__dirname, 'manifest.json'), resolve(distDir, 'manifest.json'));
+/** The Chrome manifest adapted for Safari: no keys Safari ignores, a classic service worker. */
+function safariManifest(chromeManifest) {
+  const manifest = structuredClone(chromeManifest);
+  delete manifest.minimum_chrome_version;
+  // Safari does not support match_about_blank; false is the default anyway.
+  for (const script of manifest.content_scripts) delete script.match_about_blank;
+  manifest.background = { service_worker: manifest.background.service_worker };
+  manifest.browser_specific_settings = { safari: { strict_min_version: SAFARI_MIN_VERSION } };
+  return manifest;
+}
+
+if (isSafari) {
+  const manifest = JSON.parse(readFileSync(resolve(__dirname, 'manifest.json'), 'utf8'));
+  writeFileSync(resolve(distDir, 'manifest.json'), `${JSON.stringify(safariManifest(manifest), null, 2)}\n`);
+} else {
+  cpSync(resolve(__dirname, 'manifest.json'), resolve(distDir, 'manifest.json'));
+}
 cpSync(resolve(__dirname, 'src/popup/popup.html'), resolve(distDir, 'popup.html'));
 cpSync(resolve(__dirname, 'src/popup/popup.css'), resolve(distDir, 'popup.css'));
 for (const dir of ['icons', 'sites', 'weights']) {
@@ -53,4 +76,4 @@ for (const dir of ['icons', 'sites', 'weights']) {
   if (existsSync(src)) cpSync(src, resolve(distDir, dir), { recursive: true });
 }
 
-console.log('Build completed successfully. Assets staged to dist/');
+console.log(`Build completed successfully. Assets staged to ${isSafari ? 'dist-safari' : 'dist'}/`);

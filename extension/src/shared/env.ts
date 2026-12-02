@@ -1,7 +1,8 @@
 /**
  * Runtime environment helpers shared by the service worker, popup and content scripts.
  *
- * The extension targets Chrome MV3 only, so `chrome.*` promise APIs are used directly; these
+ * The extension targets MV3 in Chrome and Safari (which also exposes the promise-based `chrome.*`
+ * namespace), so `chrome.*` promise APIs are used directly; these
  * helpers exist to make the "am I running inside a live extension context?" question explicit
  * (an orphaned content script loses `chrome.runtime.id` after the extension is reloaded) and to
  * keep extension-context error handling in one place.

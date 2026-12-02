@@ -6,12 +6,14 @@
   "type": "module",
   "scripts": {
     "build": "node esbuild.config.mjs",
+    "build:safari": "node esbuild.config.mjs --safari",
     "watch": "node esbuild.config.mjs --watch",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src tests",
     "test:unit": "vitest run",
     "test:unit:watch": "vitest",
     "test:e2e": "npm run build:harness && playwright test",
+    "test:e2e:safari": "npm run build:safari && npm run build:harness && PW_BROWSER=webkit playwright test tests/e2e/gpu_parity.spec.ts tests/e2e/webkit_content.spec.ts",
     "weights:extract": "python3 ../tools/convert_weights.py",
     "weights:verify": "python3 ../tools/verify_weights.py",
     "build:harness": "node esbuild.config.mjs --harness"

@@ -1,10 +1,11 @@
-import { test as base, chromium, type BrowserContext, type Page, type Route } from '@playwright/test';
+import { test as base, chromium, webkit, type BrowserContext, type Page, type Route } from '@playwright/test';
 import { mkdtempSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { extname, join, resolve, normalize, sep } from 'node:path';
 
 export const EXTENSION_ROOT = resolve(import.meta.dirname, '..', '..');
 export const DIST_DIR = join(EXTENSION_ROOT, 'dist');
+export const SAFARI_DIST_DIR = join(EXTENSION_ROOT, 'dist-safari');
 export const HARNESS_DIR = join(EXTENSION_ROOT, 'dist-harness');
 export const FIXTURES_DIR = join(EXTENSION_ROOT, 'tests', 'fixtures');
 
@@ -33,6 +34,7 @@ const MIME: Record<string, string> = {
 /**
  * Serves files under `origin` (default TEST_ORIGIN) from fixed roots:
  *   /dist/...      -> extension/dist
+ *   /dist-safari/... -> extension/dist-safari
  *   /harness/...   -> extension/dist-harness
  *   /fixtures/...  -> extension/tests/fixtures
  *   /media/...     -> extension/tests/media (VP9 test clips generated with ffmpeg testsrc2)
@@ -42,6 +44,7 @@ const MIME: Record<string, string> = {
 export async function serveStatic(context: BrowserContext, extraHtml: Record<string, string> = {}, origin = TEST_ORIGIN): Promise<void> {
   const roots: Record<string, string> = {
     dist: DIST_DIR,
+    'dist-safari': SAFARI_DIST_DIR,
     harness: HARNESS_DIR,
     fixtures: FIXTURES_DIR,
     media: join(EXTENSION_ROOT, 'tests', 'media'),
@@ -128,12 +131,21 @@ export async function launchExtensionContext(userDataDir: string): Promise<Brows
 
 type GpuFixtures = { gpuContext: BrowserContext; gpuPage: Page };
 
-/** Plain Chromium page on TEST_ORIGIN with WebGPU enabled; used by GPU harness tests. */
+/**
+ * Engine for the GPU harness tests: Chromium by default, `PW_BROWSER=webkit` for Playwright's
+ * WebKit (the WebGPU implementation Safari ships; the Safari build has no Playwright driver).
+ */
+export const GPU_BROWSER: 'chromium' | 'webkit' = process.env.PW_BROWSER === 'webkit' ? 'webkit' : 'chromium';
+
+/** Plain page on TEST_ORIGIN with WebGPU enabled; used by GPU harness tests. */
 export const gpuTest = base.extend<GpuFixtures>({
   // eslint-disable-next-line no-empty-pattern
   gpuContext: async ({}, use) => {
     const dir = mkdtempSync(join(tmpdir(), 'webgpu-vsr-gpu-'));
-    const context = await chromium.launchPersistentContext(dir, { channel: process.env.PW_CHANNEL ?? 'chromium', headless: true, args: GPU_ARGS });
+    const context =
+      GPU_BROWSER === 'webkit'
+        ? await webkit.launchPersistentContext(dir, { headless: true })
+        : await chromium.launchPersistentContext(dir, { channel: process.env.PW_CHANNEL ?? 'chromium', headless: true, args: GPU_ARGS });
     await serveStatic(context);
     await use(context);
     await context.close();

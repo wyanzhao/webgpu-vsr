@@ -158,6 +158,32 @@ For base-class GPUs represented by the M6 12-core, the support guidance is low u
 in the [branded-Chrome benchmark](BENCHMARKS.md#m6-base-branded-chrome-benchmark).
 The controller steps down automatically when needed and does not automatically upgrade.
 
+## Safari build
+
+Checked on 2026-12-02 on the M5 Max, macOS 27.2, with Playwright WebKit 27.2 and the system
+WebKit of Safari 27.2. Commands are in the [project README](../README.md#development).
+
+- `npm run test:e2e:safari`: the 16 GPU parity tests pass on WebKit with the Chrome
+  tolerances unchanged (per-layer differing halves at most 0.24 %, SR head 37 / 184,320),
+  and [webkit_content.spec.ts](../extension/tests/e2e/webkit_content.spec.ts) passes: the
+  built `dist-safari` background and content scripts, joined by a `chrome.*` shim, upscale a
+  VP9 clip with low and medium, hide and restore the picture, and match the source frame.
+- `PW_BROWSER=webkit npx playwright test tests/e2e/gpu_bench.spec.ts -g "production path"`:
+  WebKit and Chromium measured back to back within the same range (low 960x540 -> 1920x1080
+  median 1.69 ms on WebKit, 1.56 ms on Chromium; medium 1920x1080 -> 3840x2160 25.5 ms and
+  31.8 ms). The machine was warmer than for the reference tables in [Benchmarks](BENCHMARKS.md).
+- One-off extension-context check: `dist-safari` loaded as a web extension into a minimal
+  `WKWebExtensionController` host app (the extension runtime Safari uses) with every
+  requested permission granted. The manifest loaded without errors; the content script
+  fetched the weights from the extension origin, also on a page with
+  `Content-Security-Policy: default-src 'self'`; the session hid the picture; the background
+  stored the tab's report in `storage.session` (`rtx-vsr-low`, 960x540 -> 1920x1080, 30 fps,
+  0 drops after 356 presented frames on the 30 fps clip).
+
+Not validated for Safari: the extension installed in Safari itself (website access prompts,
+toolbar badge and popup in Safari's chrome), real sites (YouTube, Bilibili) and Safari's own
+fullscreen. H.264 and VP9 `VideoFrame` import were probed on WebKit; AV1 and HEVC were not.
+
 ## Not validated and gate exclusions
 
 - Real DRM services. The gate leaves EME / DRM video alone; e2e coverage uses only a
@@ -200,6 +226,8 @@ and videos that do not need upscaling. Pure 2D translations on ancestors are all
   controls / captions, teardown and device-loss handling.
 - [playback_stability.spec.ts](../extension/tests/e2e/playback_stability.spec.ts): paced playback,
   main-thread stalls and 60 fps VideoFrame lifetime checks.
+- [webkit_content.spec.ts](../extension/tests/e2e/webkit_content.spec.ts): the Safari build's
+  session, overlay and off switch on WebKit (see *Safari build*).
 - [Native Benchmark](NATIVE_BENCHMARK.md): independent CPU reference checks for the native
   float-model path; it does not exercise browser decode or presentation.
 
