@@ -1,6 +1,6 @@
 # WebGPU VSR
 
-WebGPU VSR is a personal Chrome Manifest V3 extension for Apple Silicon Macs. It runs a
+WebGPU VSR is a personal Manifest V3 extension for Chrome and Safari on Apple Silicon Macs. It runs a
 reconstruction of NVIDIA RTX Video Super Resolution's low and medium networks in WebGPU
 compute shaders and draws the upscaled picture under the page's own video controls.
 This is an independent personal project, not affiliated with or endorsed by NVIDIA.
@@ -23,12 +23,13 @@ source; otherwise the page's own picture is left as is.
 
 ## Features
 
-- NVIDIA RTX VSR Low and Medium reconstructed networks.
+- NVIDIA RTX VSR Low and Medium networks across three model profiles: **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)**.
+- Roofline-optimized WebGPU compute shaders (K-inner packed outer-product FMA, 2-row compact-`f16` sliding register cache, deferred cooperative skip-projection staging, and opt-in **Fast FP16** with `4×2` wide-pixel tiling).
 - GPU processing driven by decoded video frames, without CPU pixel readbacks.
 - Picture-only hiding that preserves native controls, WebVTT captions and pointer input.
 - Player resize, theater mode and container fullscreen support, with a 4K (3840x2160) output ceiling.
 - Native playback fallback on failure or unsupported layouts.
-- Popup settings, a per-site switch and an optional performance HUD.
+- Popup settings (Quality, Model profile, Sharpness, Fast FP16, per-site switch) and an optional performance HUD.
 - A separate native Metal benchmark covering low, medium, high and ultra float models.
 
 ## Requirements
@@ -37,6 +38,9 @@ source; otherwise the page's own picture is left as is.
 - Chrome with WebGPU and `shader-f16`. Native playback continues when a compatible adapter is unavailable.
 - Tested browser generation: Chrome / Chromium 156. The manifest minimum is Chrome 135;
   versions other than 156 have not been validated.
+- Safari: 26 or newer (the first release with WebGPU on by default). The Safari build is
+  verified on the WebKit 27.2 engine (see [Validation](docs/VALIDATION.md#safari-build)); real-site
+  playback in Safari has not been validated.
 - For building: Node.js and npm. The documented build environment uses Node 26.
 
 ## Install
@@ -48,14 +52,14 @@ so every release ships a zip that you unpack and load.
 ### Option A: install from a GitHub release (recommended)
 
 1. Open the repository's **Releases** page and download `webgpu-vsr-<version>.zip` from the
-   latest release (for example `webgpu-vsr-1.3.0.zip`).
+   latest release (for example `webgpu-vsr-1.4.0.zip`).
 2. Unzip it into a folder that will stay where it is, for example
    `~/Applications/webgpu-vsr`. Chrome loads the extension from this folder every time it
    starts, so do not delete or move it afterwards.
 
    ```sh
    mkdir -p ~/Applications/webgpu-vsr
-   unzip -o ~/Downloads/webgpu-vsr-1.3.0.zip -d ~/Applications/webgpu-vsr
+   unzip -o ~/Downloads/webgpu-vsr-1.4.0.zip -d ~/Applications/webgpu-vsr
    ```
 
    The folder must contain `manifest.json` directly (not inside another subfolder).
@@ -82,6 +86,38 @@ Then follow steps 3-6 of option A, selecting `extension/dist` in this checkout. 
 rebuilding, click the reload icon on the extension's card in `chrome://extensions`. The
 committed bundles in `extension/public/weights/` are copied by the build; weight conversion
 is not needed for installation.
+
+### Option C: Safari (build from source)
+
+Safari loads web extensions only from a signed macOS app, so the Safari version is the same
+extension wrapped in a small container app (`safari/`). Building it needs Xcode, Node.js and
+an "Apple Development" signing certificate in the login keychain (Xcode > Settings >
+Accounts > Manage Certificates); no paid developer account or provisioning profile is needed.
+
+```sh
+git clone https://github.com/wyanzhao/webgpu-vsr.git
+cd webgpu-vsr/extension && npm ci && cd ..
+zsh safari/build.sh --install
+```
+
+`build.sh` runs `npm run build:safari` (output in `extension/dist-safari`), builds and signs
+`WebGPU VSR.app`, copies it to `~/Applications` and launches it once, which registers the
+extension with Safari. Then:
+
+1. In Safari, open **Settings > Extensions** and turn on **WebGPU VSR**. If it is not
+   listed, turn on **Develop > Developer Settings > Allow unsigned extensions** (enable the
+   Develop menu in Settings > Advanced) and look again.
+2. Give it access to websites: either in the extension's website settings in
+   **Settings > Extensions**, or per site from its toolbar button. Safari runs content scripts
+   only on sites you have allowed; on other sites the extension does nothing and the popup
+   shows no videos.
+3. Keep the toolbar button visible if you want the popup and badge at hand.
+
+Without a certificate, `ADHOC=1 zsh safari/build.sh --install` signs the app to run locally;
+Safari then needs **Allow unsigned extensions**, which resets when Safari quits.
+
+To update, pull, run `npm ci` and `zsh safari/build.sh --install` again. To uninstall,
+quit Safari and move `~/Applications/WebGPU VSR.app` to the Trash.
 
 ### Check that it works
 
@@ -133,8 +169,13 @@ Open a video page and click the extension icon:
 - **Quality** selects RTX VSR Low or Medium. Low is the default. The session always runs the
   selected tier without automatic quality downgrade or frame-budget throttling. The previous Basic
   setting migrates to Low.
+- **Model** selects the weight profile: **Streaming (VSR 1.3)** (default, tuned for compressed
+  YouTube/Bilibili streams), **High-Bitrate (VSR 1.3)** (tuned for clean/high-bitrate sources),
+  or **Standard (Classic)**.
 - **Sharpness** controls the learned residual. The default of 0.25 uses half the network's
   residual. Use 0.5 for its native strength or 0 to keep only the source baseline.
+- **Fast FP16** (off by default) switches convolution accumulation and SR head math to native
+  FP16 (`±1 LSB`, `≥61 dB PSNR-Y` vs exact F32) for ~25–30% lower GPU frame time.
 - **Performance HUD** shows the resolution, active model, GPU time, frame rate and drops.
   It stays hidden when processing is disabled globally, for the frame or top-level site,
   or by the built-in site rule. The popup also lists videos in the current tab and their processing state.
@@ -177,9 +218,9 @@ See the binding [implementation notes](docs/IMPLEMENTATION_NOTES.md) for exact c
 
 ## Performance
 
-See the [neural tier measurements at default sharpness](docs/BENCHMARKS.md#full-enhancement-at-default-sharpness).
+See the [roofline packed outer-product FMA benchmarks](docs/BENCHMARKS.md#roofline-packed-outer-product-fma-pass-and-vsr-13-models).
 
-Measured on 2026-11-01 with the production texture-to-canvas path, back-to-back frames,
+Measured on 2026-12-02 with the production texture-to-canvas path, back-to-back frames,
 GPU timestamps, 40 warm-up frames and 200 measured frames per case. These are compute-pass
 costs, not decode-to-display latency. Paced playback can show higher GPU times as the GPU
 clock drops. Full methods, memory accounting and parity results are in
@@ -187,22 +228,22 @@ clock drops. Full methods, memory accounting and parity results are in
 
 ### Apple M5 Max (40-core GPU)
 
-Cool machine; Playwright Chromium 156 headless, macOS 27.2.
+Playwright Chromium headless, macOS 27.2:
 
-| Model | Source → output | Median GPU ms | p95 GPU ms | Allocated MB |
+| Model | Source → output | Exact F32 median / p95 (ms) | Fast FP16 median / p95 (ms) | Allocated MB |
 |---|---|---:|---:|---:|
-| low | 960x540 → 1920x1080 | 2.150 | 2.180 | 19.301 |
-| medium | 960x540 → 1920x1080 | 4.848 | 4.943 | 37.860 |
-| low | 1280x720 → 1920x1080 | 3.411 | 3.439 | 48.805 |
-| medium | 1280x720 → 1920x1080 | 7.974 | 8.036 | 74.102 |
+| low | 960x540 → 1920x1080 (direct) | 1.349 / 1.379 | 0.991 / 1.014 | 19.300 |
+| medium | 960x540 → 1920x1080 (direct) | 3.323 / 3.356 | 2.378 / 2.411 | 37.859 |
+| low | 1280x720 → 1920x1080 (resample) | 2.248 / 2.269 | 1.638 / 1.662 | 48.730 |
+| medium | 1280x720 → 1920x1080 (resample) | 5.816 / 5.844 | 4.037 / 4.156 | 74.027 |
+| low | 1280x720 → 2560x1440 (direct) | 2.164 / 2.191 | 1.550 / 1.575 | 34.100 |
+| medium | 1280x720 → 2560x1440 (direct) | 5.735 / 5.777 | 4.225 / 4.356 | 66.933 |
+| low | 1920x1080 → 3840x2160 (direct) | 4.487 / 4.634 | 3.454 / 3.546 | 74.527 |
+| medium | 1920x1080 → 3840x2160 (direct) | 13.101 / 13.298 | 9.662 / 9.815 | 146.355 |
 
-Allocated MB counts pipeline buffers and the frame ring (MB = 10^6 bytes).
-Under the 4K ceiling (2026-11-02, same machine): low 1920x1080 → 3840x2160 measures
-6.692 ms, medium 17.233 ms, and a 720p source presented directly at 2560x1440 costs the same
-as the 1080p resample path (low 3.337 ms, medium 7.861 ms); see
-[WebGPU benchmarks](docs/BENCHMARKS.md#gpu-time-per-frame).
-The medium 720p measurement is 7.97 ms; 6.5 ms is not a release requirement;
-see the [latency study](docs/BENCHMARKS.md#latency-study-medium-1280x720--1920x1080-2026-11-01).
+Allocated MB counts pipeline buffers and the frame ring (MB = 10^6 bytes). All three model
+profiles (`streaming`, `highbitrate`, `standard`) share identical Low/Medium topologies and
+identical GPU timings.
 
 ### Apple M6 base (12-core GPU)
 
@@ -290,6 +331,13 @@ npm run test:e2e
 ```
 
 `test:e2e` builds the harness with `npm run build:harness` before running Playwright.
+
+The Safari build has no Playwright driver. `npm run test:e2e:safari` (after
+`npx playwright install webkit`) builds `dist-safari` and runs, on Playwright's WebKit, the
+GPU parity suite and `webkit_content.spec.ts`, which loads the built background and content
+scripts into a page through a minimal `chrome.*` shim and checks the session, overlay and off
+switch on WebKit's WebGPU, layout and media stack. Packaging, permissions and the isolated
+world still need a manual check in Safari.
 GPU tests need a real GPU with WebGPU; a successful software-only run is not GPU validation.
 To select the benchmark alone after building the harness:
 
@@ -334,6 +382,7 @@ See [Native benchmark](docs/NATIVE_BENCHMARK.md) for its inputs and measured res
 | Path | Contents |
 |---|---|
 | `extension/` | MV3 extension, popup, content controller, WGSL pipelines and tests |
+| `safari/` | Xcode project of the Safari container app (resources from `extension/dist-safari`) and `build.sh` |
 | `native-benchmark/` | Standalone Swift / Metal validation and benchmark tool |
 | `tools/` | Weight conversion and verification scripts |
 | `docs/images/` | Playback screenshots |
@@ -345,14 +394,17 @@ See [Native benchmark](docs/NATIVE_BENCHMARK.md) for its inputs and measured res
 
 ## Weights and legal notice
 
-The committed weight bundles contain byte-identical NVIDIA RTX Video SDK 1.1 parameters.
-They remain NVIDIA's property, are excluded from this project's license, and are included
-for the copyright holder's personal use only. Do not redistribute the weights.
+The committed weight bundles contain byte-identical NVIDIA RTX Video SDK 1.1 (`low`, `medium`)
+and Maxine VideoFX SDK 1.3 (`streaming-low`, `streaming-medium`, `highbitrate-low`,
+`highbitrate-medium`) parameters. They remain NVIDIA's property, are excluded from this
+project's license, and are included for the copyright holder's personal use only. Do not
+redistribute the weights.
 
 To regenerate and verify them from the repository root:
 
 ```sh
 python3 tools/convert_weights.py && python3 tools/verify_weights.py
+python3 tools/extract_videofx_weights.py --lib /path/to/libnvidia-ngx-vsr.so.1.8.3
 ```
 
 These scripts read the RTX VSR research dataset from the directory in the
