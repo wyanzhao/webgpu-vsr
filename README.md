@@ -53,17 +53,17 @@ WebGPU VSR is not in the Chrome Web Store. Chrome installs it as an **unpacked e
 (Developer mode). Google Chrome does not accept `.crx` files from outside the Web Store,
 so every release ships a zip that you unpack and load.
 
-### Option A: install from a GitHub release (recommended)
+### Option A: Chrome — install from a GitHub release (recommended)
 
 1. Open the repository's **Releases** page and download `webgpu-vsr-<version>.zip` from the
-   latest release (for example `webgpu-vsr-1.5.0.zip`).
+   latest release (for example `webgpu-vsr-1.5.1.zip`).
 2. Unzip it into a folder that will stay where it is, for example
    `~/Applications/webgpu-vsr`. Chrome loads the extension from this folder every time it
    starts, so do not delete or move it afterwards.
 
    ```sh
    mkdir -p ~/Applications/webgpu-vsr
-   unzip -o ~/Downloads/webgpu-vsr-1.5.0.zip -d ~/Applications/webgpu-vsr
+   unzip -o ~/Downloads/webgpu-vsr-1.5.1.zip -d ~/Applications/webgpu-vsr
    ```
 
    The folder must contain `manifest.json` directly (not inside another subfolder).
@@ -75,7 +75,7 @@ so every release ships a zip that you unpack and load.
 6. Chrome shows **WebGPU VSR - Video Super Resolution** in the list. Click the puzzle icon in
    the toolbar and pin the extension so its popup and badge are visible.
 
-### Option B: build from source
+### Option B: Chrome — build from source
 
 Requires Node.js and npm (developed with Node 26).
 
@@ -91,12 +91,32 @@ rebuilding, click the reload icon on the extension's card in `chrome://extension
 committed bundles in `extension/public/weights/` are copied by the build; weight conversion
 is not needed for installation.
 
-### Option C: Safari (build from source)
+### Option C: Safari — install from DMG or build from source
 
 Safari loads web extensions only from a signed macOS app, so the Safari version is the same
-extension wrapped in a small container app (`safari/`). Building it needs Xcode, Node.js and
-an "Apple Development" signing certificate in the login keychain (Xcode > Settings >
-Accounts > Manage Certificates); no paid developer account or provisioning profile is needed.
+extension wrapped in a small container app (`safari/`).
+
+**From a GitHub release (`.dmg`):**
+
+1. Download `WebGPU-VSR-<version>-macOS-Safari.dmg` (for example `WebGPU-VSR-1.5.1-macOS-Safari.dmg`)
+   from the **Releases** page, open it, and drag **WebGPU VSR.app** into **Applications**.
+2. Because the app is personally signed (not notarized through the Mac App Store), clear the
+   download quarantine attribute and launch it once to register the extension with Safari:
+
+   ```sh
+   xattr -dr com.apple.quarantine "/Applications/WebGPU VSR.app"
+   open "/Applications/WebGPU VSR.app"
+   ```
+
+3. In Safari, enable **Develop > Developer Settings > Allow unsigned extensions** (turn on the
+   Develop menu in **Safari > Settings > Advanced**), then open **Safari > Settings > Extensions**,
+   turn on **WebGPU VSR**, and grant website access.
+
+**Build from source:**
+
+Building locally needs Xcode, Node.js and an "Apple Development" signing certificate in the
+login keychain (Xcode > Settings > Accounts > Manage Certificates); no paid developer account
+or provisioning profile is needed.
 
 ```sh
 git clone https://github.com/wyanzhao/webgpu-vsr.git
@@ -106,7 +126,7 @@ zsh safari/build.sh --install
 
 `build.sh` runs `npm run build:safari` (output in `extension/dist-safari`), builds and signs
 `WebGPU VSR.app`, copies it to `~/Applications` and launches it once, which registers the
-extension with Safari. Then:
+extension with Safari (pass `--dmg` to also package `safari/build/WebGPU-VSR-<version>-macOS-Safari.dmg`). Then:
 
 1. In Safari, open **Settings > Extensions** and turn on **WebGPU VSR**. If it is not
    listed, turn on **Develop > Developer Settings > Allow unsigned extensions** (enable the

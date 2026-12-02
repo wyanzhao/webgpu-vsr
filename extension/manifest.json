@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "WebGPU VSR - Video Super Resolution",
   "short_name": "WebGPU VSR",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Real-time RTX Video Suite on Apple Silicon: Video Super Resolution, Auto HDR (TrueHDR), and 2x Frame Generation in WebGPU.",
   "minimum_chrome_version": "135",
   "icons": {

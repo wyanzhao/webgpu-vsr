@@ -4,6 +4,7 @@
 #
 #   zsh safari/build.sh            # build only
 #   zsh safari/build.sh --install  # also copy the app to ~/Applications and launch it once
+#   zsh safari/build.sh --dmg      # also package safari/build/WebGPU-VSR-<version>-macOS-Safari.dmg
 #
 # Signing: the app is signed with an "Apple Development" certificate from the login keychain
 # (manual signing, no provisioning profile needed for a sandboxed macOS app). Set
@@ -48,7 +49,34 @@ ditto "$APP" "$ROOT/safari/build/$APP_NAME"
 codesign --verify --deep --strict "$ROOT/safari/build/$APP_NAME"
 print "Built safari/build/$APP_NAME"
 
-if [[ "${1:-}" == --install ]]; then
+do_install=0
+do_dmg=0
+for arg in "$@"; do
+  case "$arg" in
+    --install) do_install=1 ;;
+    --dmg) do_dmg=1 ;;
+    *)
+      print -u2 "Unknown option: $arg (expected --install or --dmg)"
+      exit 2
+      ;;
+  esac
+done
+
+if (( do_dmg )); then
+  DMG_NAME="WebGPU-VSR-${version}-macOS-Safari.dmg"
+  DMG_PATH="$ROOT/safari/build/$DMG_NAME"
+  DMG_STAGE="$ROOT/safari/build/dmg-stage"
+  rm -rf "$DMG_STAGE" "$DMG_PATH"
+  mkdir -p "$DMG_STAGE"
+  ditto "$ROOT/safari/build/$APP_NAME" "$DMG_STAGE/$APP_NAME"
+  ln -s /Applications "$DMG_STAGE/Applications"
+  hdiutil create -volname "WebGPU VSR $version" -srcfolder "$DMG_STAGE" -ov -format UDZO -imagekey zlib-level=9 "$DMG_PATH" >/dev/null
+  hdiutil verify "$DMG_PATH" >/dev/null
+  rm -rf "$DMG_STAGE"
+  print "Packaged $DMG_PATH"
+fi
+
+if (( do_install )); then
   mkdir -p "$HOME/Applications"
   rm -rf "$HOME/Applications/$APP_NAME"
   ditto "$APP" "$HOME/Applications/$APP_NAME"
