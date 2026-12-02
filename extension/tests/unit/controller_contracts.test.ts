@@ -323,4 +323,82 @@ describe('controller dynamic-range and Safari webkit fullscreen contracts', () =
     }
     expect(video.listenerCount()).toBe(0);
   });
+
+  it('reports ineligible instead of stuck error when disabled/hidden, and retries on per-site re-enable or fastFp16 toggle', () => {
+    vi.useFakeTimers();
+    const fx = new FakeEnv();
+    const parent = new FakeNode();
+    parent.connectedRoot = true;
+    const video = Object.assign(new FakeNode(), { readyState: 2, mediaKeys: null, currentSrc: 'https://example.com/v.mp4' });
+    parent.appendChild(video);
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    video.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    const doc = Object.assign(fx.doc, {
+      documentElement: parent,
+      querySelectorAll: (selector: string) => (selector === 'video' ? [video] : [parent, video]),
+    });
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('window', {
+      document: doc,
+      location: { origin: 'https://example.com', href: 'https://example.com/watch' },
+      devicePixelRatio: 1,
+      getComputedStyle: fx.env().getComputedStyle,
+      addEventListener: () => undefined,
+      removeEventListener: () => undefined,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    });
+    vi.stubGlobal('chrome', { runtime: { id: 'test-extension', sendMessage: async () => undefined } });
+
+    const contexts: VideoSessionContext[] = [];
+    const create = vi.fn((ctx: VideoSessionContext): VideoSessionHandle => {
+      contexts.push(ctx);
+      return {
+        attach: vi.fn(),
+        reattach: vi.fn(),
+        detach: vi.fn(),
+        refreshGeometry: vi.fn(),
+        isLayoutSupported: () => true,
+        updateSettings: vi.fn(),
+        sourceChanged: vi.fn(),
+        destroy: vi.fn(),
+      };
+    });
+    const controller = new ContentController({
+      settings: defaultSettings(),
+      siteRule: defaultSiteRule(),
+      hostname: 'example.com',
+      isTopFrame: true,
+      getUrl: () => 'https://example.com/watch',
+      send: async () => undefined,
+      sessionFactory: { isGpuAvailable: () => true, create },
+    });
+    try {
+      controller.start();
+      expect(create).toHaveBeenCalledTimes(1);
+      contexts[0]!.reportError('gpu init failed');
+      expect(controller.reports()[0]).toMatchObject({ state: 'error', error: 'gpu init failed' });
+
+      // Disabling the site reports ineligible (not stuck red error)
+      controller.applySettings({ ...defaultSettings(), siteOverrides: { 'example.com': false } });
+      expect(controller.reports()[0]).toMatchObject({ state: 'ineligible', reason: 'site-disabled' });
+
+      // Re-enabling the site clears the error and retries session creation
+      controller.applySettings({ ...defaultSettings(), siteOverrides: { 'example.com': true } });
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(controller.reports()[0]).toMatchObject({ state: 'eligible', error: null });
+
+      // Failing again and toggling fastFp16 also retries
+      contexts[1]!.reportError('fp16 validation error');
+      expect(controller.reports()[0]).toMatchObject({ state: 'error' });
+      controller.applySettings({ ...defaultSettings(), siteOverrides: { 'example.com': true }, fastFp16: true });
+      expect(create).toHaveBeenCalledTimes(3);
+      expect(controller.reports()[0]).toMatchObject({ state: 'eligible', error: null });
+    } finally {
+      controller.stop();
+    }
+  });
 });

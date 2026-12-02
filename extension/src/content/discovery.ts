@@ -97,7 +97,14 @@ export function isVideoElement(node: unknown): node is HTMLVideoElement {
 }
 
 function sourceOf(video: HTMLVideoElement): string {
-  return video.currentSrc || video.getAttribute('src') || '';
+  // Prefer the `src` attribute when present: on `video.src = next`, MutationObserver fires
+  // before the async media-load task updates `currentSrc`, so checking `currentSrc` first
+  // would read the stale URL and miss the change until the 2 s poll.
+  return video.getAttribute('src') || video.currentSrc || '';
+}
+
+function isShadowRootNode(node: Node | null | undefined): node is ShadowRoot {
+  return typeof node === 'object' && node !== null && 'host' in node;
 }
 
 type Listener<E extends DiscoveryEvent> = (payload: DiscoveryEventMap[E]) => void;
@@ -225,6 +232,12 @@ export class VideoDiscovery {
     this.emit('scan', { deep });
   }
 
+  /** Immediately checks a tracked video for `src` / `currentSrc` / `srcObject` changes. */
+  checkVideoSource(video: HTMLVideoElement): void {
+    const entry = this.entries.get(video);
+    if (entry && entry.state === 'ATTACHED') this.checkSource(entry);
+  }
+
   private emit<E extends DiscoveryEvent>(event: E, payload: DiscoveryEventMap[E]): void {
     for (const listener of [...this.listeners[event]]) {
       try {
@@ -236,7 +249,8 @@ export class VideoDiscovery {
   }
 
   private isTrackable(video: HTMLVideoElement): boolean {
-    return video.isConnected && video.parentElement !== null && !isExcludedByRule(video, this.rule);
+    const hasContainer = video.parentElement !== null || isShadowRootNode(video.parentNode);
+    return video.isConnected && hasContainer && !isExcludedByRule(video, this.rule);
   }
 
   private collectVideos(): HTMLVideoElement[] {
@@ -270,6 +284,7 @@ export class VideoDiscovery {
   private onMutations(records: readonly MutationRecord[]): void {
     if (!this.running) return;
     let rescan = false;
+    let deepRescan = false;
     let removals = false;
     for (const record of records) {
       if (record.type === 'attributes') {
@@ -281,14 +296,18 @@ export class VideoDiscovery {
       if (record.removedNodes.length > 0) removals = true;
       for (const node of Array.from(record.addedNodes)) {
         if (!isElement(node)) continue;
-        if (node.localName === 'video' || node.getElementsByTagName('video').length > 0 || node.shadowRoot) {
+        if (node.shadowRoot) {
           rescan = true;
+          deepRescan = true;
           break;
+        }
+        if (node.localName === 'video' || node.getElementsByTagName('video').length > 0) {
+          rescan = true;
         }
       }
     }
     if (rescan) {
-      this.scan(false);
+      this.scan(deepRescan);
     } else if (removals) {
       for (const entry of [...this.entries.values()]) {
         if (entry.state === 'ATTACHED' && !this.isTrackable(entry.video)) this.detach(entry);

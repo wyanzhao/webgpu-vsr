@@ -559,11 +559,24 @@ export function browserOverlayEnvironment(): OverlayEnvironment {
   };
 }
 
-/** Resolves the fullscreen element through open shadow roots. */
+/** Resolves the fullscreen element through open shadow roots (standard and Safari-prefixed). */
 export function deepFullscreenElement(doc: Document): Element | null {
-  let element = doc.fullscreenElement;
-  while (element?.shadowRoot?.fullscreenElement) element = element.shadowRoot.fullscreenElement;
+  const fsOf = (root: Document | ShadowRoot): Element | null =>
+    root.fullscreenElement ?? (root as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ?? null;
+  let element = fsOf(doc);
+  while (element?.shadowRoot) {
+    const inner = fsOf(element.shadowRoot);
+    if (!inner) break;
+    element = inner;
+  }
   return element;
+}
+
+function videoParentContainer(node: Node): HTMLElement | ShadowRoot | null {
+  if (node.parentElement) return node.parentElement;
+  const pn = node.parentNode;
+  if (pn && 'host' in pn) return pn as ShadowRoot;
+  return null;
 }
 
 function composedContains(container: Element, element: Element): boolean {
@@ -673,7 +686,7 @@ export class CanvasOverlay {
   private readonly picture: VideoPictureGuard;
   private readonly onLayout?: (layout: OverlayLayout) => void;
   private readonly debounceMs: number;
-  private parent: HTMLElement | null = null;
+  private parent: HTMLElement | ShadowRoot | null = null;
   private videoPositionPatched: { previous: string; priority: string } | null = null;
   private videoHadStyleAttribute: boolean | null = null;
   private videoStacking: Array<{ index: number; above: Element | null } | null> | null = null;
@@ -689,6 +702,7 @@ export class CanvasOverlay {
   private hasPresented = false;
   private remountNeedsRedraw = false;
   private unsupportedLayout = false;
+  private visibilityFailure = false;
   private insertionLayoutFailure = false;
   private destroyed = false;
   private fullscreenTransition = false;
@@ -748,6 +762,7 @@ export class CanvasOverlay {
     video.addEventListener('webkitendfullscreen', this.onWebkitEndFullscreen);
     this.env.addWindowListener('resize', this.onViewport);
     this.env.document.addEventListener('fullscreenchange', this.onFullscreenChange);
+    this.env.document.addEventListener('webkitfullscreenchange', this.onFullscreenChange);
 
     this.mount();
     this.sync();
@@ -801,7 +816,9 @@ export class CanvasOverlay {
   }
 
   get containerElement(): HTMLElement | null {
-    return this.parent;
+    const p = this.parent;
+    if (!p) return null;
+    return 'host' in p ? (p.host as HTMLElement) : p;
   }
 
   /** The canvas sits right before the video in the parent the overlay is anchored to. */
@@ -810,8 +827,8 @@ export class CanvasOverlay {
     return (
       parent !== null &&
       this.video.assignedSlot == null &&
-      this.video.parentElement === parent &&
-      this.canvas.parentElement === parent &&
+      videoParentContainer(this.video) === parent &&
+      videoParentContainer(this.canvas) === parent &&
       this.canvas.nextSibling === this.video &&
       this.video.isConnected
     );
@@ -871,13 +888,14 @@ export class CanvasOverlay {
   /** Recomputes geometry, applies CSS and (possibly debounced) backing-store size. */
   sync(): OverlayLayout | null {
     if (this.destroyed || this.insertionLayoutFailure) return null;
-    if (!this.video.isConnected || !this.video.parentElement) {
+    const container = videoParentContainer(this.video);
+    if (!this.video.isConnected || !container) {
       this.restoreVideo();
       this.disconnectIntersections();
       this.unpatchVideo();
       return this.currentLayout;
     }
-    if (this.video.parentElement !== this.parent || this.canvas.nextSibling !== this.video) this.mount();
+    if (container !== this.parent || this.canvas.nextSibling !== this.video) this.mount();
     if (this.insertionLayoutFailure) return null;
     if (!this.isMounted) this.disconnectIntersections();
     this.picture.reassert();
@@ -894,35 +912,41 @@ export class CanvasOverlay {
       this.restoreVideo();
     }
 
-    const vStyle = this.picture.readSiteStyle(() => {
-      const style = this.env.getComputedStyle(this.video);
-      // Copy values while the override is suspended: computed styles can be live.
-      return {
-        objectFit: style.objectFit,
-        objectPosition: style.objectPosition,
-        zIndex: style.zIndex,
-        opacity: style.opacity,
-        filter: style.filter || 'none',
-        effectsSupported: videoEffectsSupported(style, this.video.parentElement ? this.env.getComputedStyle(this.video.parentElement).display : ''),
-        borderTopLeftRadius: style.borderTopLeftRadius,
-        borderTopRightRadius: style.borderTopRightRadius,
-        borderBottomRightRadius: style.borderBottomRightRadius,
-        borderBottomLeftRadius: style.borderBottomLeftRadius,
-        borderTopWidth: style.borderTopWidth,
-        borderRightWidth: style.borderRightWidth,
-        borderBottomWidth: style.borderBottomWidth,
-        borderLeftWidth: style.borderLeftWidth,
-        paddingTop: style.paddingTop,
-        paddingRight: style.paddingRight,
-        paddingBottom: style.paddingBottom,
-        paddingLeft: style.paddingLeft,
-      };
-    });
+    // Read the video's true site styles with both our picture override and our owned position
+    // patch suspended so stylesheet position changes (e.g. `position: fixed` or `absolute`)
+    // are seen accurately and never hijacked.
+    const vStyle = this.withPositionPatchSuspended(() =>
+      this.picture.readSiteStyle(() => {
+        const style = this.env.getComputedStyle(this.video);
+        // Copy values while overrides are suspended: computed styles can be live.
+        return {
+          position: style.position,
+          objectFit: style.objectFit,
+          objectPosition: style.objectPosition,
+          zIndex: style.zIndex,
+          opacity: style.opacity,
+          filter: style.filter || 'none',
+          effectsSupported: videoEffectsSupported(style, this.video.parentElement ? this.env.getComputedStyle(this.video.parentElement).display : ''),
+          borderTopLeftRadius: style.borderTopLeftRadius,
+          borderTopRightRadius: style.borderTopRightRadius,
+          borderBottomRightRadius: style.borderBottomRightRadius,
+          borderBottomLeftRadius: style.borderBottomLeftRadius,
+          borderTopWidth: style.borderTopWidth,
+          borderRightWidth: style.borderRightWidth,
+          borderBottomWidth: style.borderBottomWidth,
+          borderLeftWidth: style.borderLeftWidth,
+          paddingTop: style.paddingTop,
+          paddingRight: style.paddingRight,
+          paddingBottom: style.paddingBottom,
+          paddingLeft: style.paddingLeft,
+        };
+      }),
+    );
     const fit = parseObjectFit(vStyle.objectFit);
     const position = parseObjectPosition(vStyle.objectPosition);
     const positionSupported = this.ensureVideoPosition();
     if (this.insertionLayoutFailure) return null;
-    this.unsupportedLayout = this.video.assignedSlot != null || !vStyle.effectsSupported || !fit || !position ||
+    this.unsupportedLayout = this.visibilityFailure || this.video.assignedSlot != null || !vStyle.effectsSupported || !fit || !position ||
       !positionSupported;
     if (this.unsupportedLayout) {
       this.restoreVideo();
@@ -959,7 +983,8 @@ export class CanvasOverlay {
     });
     if (!geometry) {
       this.restoreVideo();
-      return this.currentLayout;
+      this.currentLayout = null;
+      return null;
     }
     const placement = computeCanvasPlacement(input, geometry);
     const target = { width: geometry.backingWidth, height: geometry.backingHeight };
@@ -1039,9 +1064,11 @@ export class CanvasOverlay {
       filter: vStyle.filter,
       objectFit: 'fill',
     };
+    const canvasVisibilityFailed = this.framePresented && fullscreen !== 'video' && canvasStyle.visibility !== 'visible';
     if (Object.entries(expectedStyles).some(([name, value]) => canvasStyle[name as keyof typeof expectedStyles] !== value) ||
       (canvasStyle.zoom !== undefined && canvasStyle.zoom !== '' && canvasStyle.zoom !== '1') ||
-      (this.framePresented && fullscreen !== 'video' && canvasStyle.visibility !== 'visible')) {
+      canvasVisibilityFailed) {
+      if (canvasVisibilityFailed) this.visibilityFailure = true;
       this.unsupportedLayout = true;
       this.restoreVideo();
       this.currentLayout = null;
@@ -1073,10 +1100,12 @@ export class CanvasOverlay {
     const wasPending = this.intersectionsPending;
     const intersectionsSupported = this.intersectionsSupported(vr, canvasRect);
     if (intersectionsSupported === null) this.restoreVideo();
-    if (intersectionsSupported === false ||
-      (this.framePresented && fullscreen !== 'video' && typeof this.canvas.checkVisibility === 'function' &&
-        typeof this.video.checkVisibility === 'function' && !this.canvas.checkVisibility(visibilityOptions) &&
-        this.video.checkVisibility(visibilityOptions))) {
+    const checkVisFailed =
+      this.framePresented && fullscreen !== 'video' && typeof this.canvas.checkVisibility === 'function' &&
+      typeof this.video.checkVisibility === 'function' && !this.canvas.checkVisibility(visibilityOptions) &&
+      this.video.checkVisibility(visibilityOptions);
+    if (intersectionsSupported === false || checkVisFailed) {
+      if (checkVisFailed) this.visibilityFailure = true;
       this.unsupportedLayout = true;
       this.restoreVideo();
       this.currentLayout = null;
@@ -1121,13 +1150,14 @@ export class CanvasOverlay {
     this.video.removeEventListener('webkitendfullscreen', this.onWebkitEndFullscreen);
     this.env.removeWindowListener('resize', this.onViewport);
     this.env.document.removeEventListener('fullscreenchange', this.onFullscreenChange);
+    this.env.document.removeEventListener('webkitfullscreenchange', this.onFullscreenChange);
     this.unpatchVideo();
     this.canvas.remove();
     this.parent = null;
   }
 
   private mount(): void {
-    const parent = this.video.parentElement;
+    const parent = videoParentContainer(this.video);
     if (!parent || this.insertionLayoutFailure) return;
     if (!this.isMounted) this.disconnectIntersections();
     if (parent !== this.parent) {
@@ -1136,12 +1166,12 @@ export class CanvasOverlay {
       this.observer?.disconnect();
       this.observer = this.env.createResizeObserver(this.onViewport);
       this.observer.observe(this.video);
-      this.observer.observe(parent);
+      this.observer.observe('host' in parent ? parent.host : parent);
       this.childObserver?.disconnect();
       this.childObserver = this.env.createMutationObserver(this.onChildList);
       this.childObserver.observe(parent, { childList: true });
     }
-    if (this.canvas.parentElement !== parent || this.canvas.nextSibling !== this.video) {
+    if (videoParentContainer(this.canvas) !== parent || this.canvas.nextSibling !== this.video) {
       if (this.hasPresented) {
         this.restoreVideo();
         this.remountNeedsRedraw = true;
@@ -1206,17 +1236,30 @@ export class CanvasOverlay {
     this.intersectionsPending = false;
     if (!video || !canvas) return true;
     const visible = this.visibleCanvasRect;
-    const expectedLeft = Math.max(video.intersectionRect.left, videoRect.left + visible.left);
-    const expectedTop = Math.max(video.intersectionRect.top, videoRect.top + visible.top);
-    const expectedRight = Math.min(video.intersectionRect.right, videoRect.left + visible.left + visible.width);
-    const expectedBottom = Math.min(video.intersectionRect.bottom, videoRect.top + visible.top + visible.height);
+    const visLeft = videoRect.left + visible.left;
+    const visTop = videoRect.top + visible.top;
+    const visRight = visLeft + visible.width;
+    const visBottom = visTop + visible.height;
+    const expectedLeft = Math.max(video.intersectionRect.left, visLeft);
+    const expectedTop = Math.max(video.intersectionRect.top, visTop);
+    const expectedRight = Math.min(video.intersectionRect.right, visRight);
+    const expectedBottom = Math.min(video.intersectionRect.bottom, visBottom);
     const expectedArea = Math.max(0, expectedRight - expectedLeft) * Math.max(0, expectedBottom - expectedTop);
     const actual = canvas.intersectionRect;
-    const hasArea = actual.width > 0 && actual.height > 0;
-    const shortfall = expectedArea >= 1 && (!hasArea || actual.left > expectedLeft + 1 ||
-      actual.top > expectedTop + 1 || actual.right < expectedRight - 1 || actual.bottom < expectedBottom - 1);
-    const excess = hasArea && (actual.left < expectedLeft - 1 || actual.top < expectedTop - 1 ||
-      actual.right > expectedRight + 1 || actual.bottom > expectedBottom + 1);
+    // W3C IntersectionObserverEntry.intersectionRect does not apply CSS clip-path on the target.
+    // Intersect actual with our own clip-path bounds when the canvas overhangs the video box
+    // (object-fit: cover / overflowing none / shifted object-position).
+    const hasClip = canvasRect.left < visLeft - 0.5 || canvasRect.top < visTop - 0.5 ||
+      canvasRect.left + canvasRect.width > visRight + 0.5 || canvasRect.top + canvasRect.height > visBottom + 0.5;
+    const clippedLeft = hasClip ? Math.max(actual.left, visLeft) : actual.left;
+    const clippedTop = hasClip ? Math.max(actual.top, visTop) : actual.top;
+    const clippedRight = hasClip ? Math.min(actual.right, visRight) : actual.right;
+    const clippedBottom = hasClip ? Math.min(actual.bottom, visBottom) : actual.bottom;
+    const hasArea = clippedRight > clippedLeft && clippedBottom > clippedTop;
+    const shortfall = expectedArea >= 1 && (!hasArea || clippedLeft > expectedLeft + 1 ||
+      clippedTop > expectedTop + 1 || clippedRight < expectedRight - 1 || clippedBottom < expectedBottom - 1);
+    const excess = hasArea && (clippedLeft < expectedLeft - 1 || clippedTop < expectedTop - 1 ||
+      clippedRight > expectedRight + 1 || clippedBottom > expectedBottom + 1);
     const supported = !shortfall && !excess;
     this.intersectionsPending = !supported;
     return supported;
@@ -1248,25 +1291,50 @@ export class CanvasOverlay {
     });
   }
 
-  /** Reads offset semantics with our owned position patch synchronously suspended. */
-  private videoPositionOffsetsSupported(): boolean {
+  /** Runs `fn` with our owned `position: relative !important` patch synchronously suspended. */
+  private withPositionPatchSuspended<T>(fn: () => T): T {
     const style = this.video.style;
     const saved = this.videoPositionPatched;
-    const owned = saved && style.getPropertyValue('position') === 'relative' &&
+    const owned = saved !== null && style.getPropertyValue('position') === 'relative' &&
       style.getPropertyPriority('position') === 'important';
+    if (saved && !owned) {
+      // The page overwrote inline position; relinquish our stale patch record.
+      this.videoPositionPatched = null;
+      this.videoStacking = null;
+    }
     if (owned) {
       this.withVideoTransitionsSuppressed(() => {
         if (saved.previous === '') style.removeProperty('position');
         else style.setProperty('position', saved.previous, saved.priority);
       });
     }
+    let keepPatch = owned;
     try {
-      const computed = this.env.getComputedStyle(this.video);
-      return [computed.top, computed.right, computed.bottom, computed.left, computed.zIndex]
-        .every((value) => !value || value === 'auto');
+      if (owned && this.env.getComputedStyle(this.video).position !== 'static') {
+        // The page's stylesheet now positions the video (e.g. absolute/fixed/sticky); release our patch.
+        keepPatch = false;
+        this.videoPositionPatched = null;
+        this.videoStacking = null;
+        if (this.videoHadStyleAttribute === false && style.length === 0 && !this.picture.hidden) {
+          this.video.removeAttribute('style');
+          this.videoHadStyleAttribute = null;
+        }
+      }
+      return fn();
     } finally {
-      if (owned) this.withVideoTransitionsSuppressed(() => style.setProperty('position', 'relative', 'important'));
+      if (keepPatch) this.withVideoTransitionsSuppressed(() => style.setProperty('position', 'relative', 'important'));
     }
+  }
+
+  /** Reads offset semantics with our owned position patch synchronously suspended. */
+  private videoPositionOffsetsSupported(): boolean {
+    return this.withPositionPatchSuspended(() => {
+      if (!this.videoPositionPatched) return true;
+      const computed = this.env.getComputedStyle(this.video);
+      return computed.position === 'static' &&
+        [computed.top, computed.right, computed.bottom, computed.left, computed.zIndex]
+          .every((value) => !value || value === 'auto');
+    });
   }
 
   /** Re-validates the minimal video patch, adopting page position rewrites for restore. */

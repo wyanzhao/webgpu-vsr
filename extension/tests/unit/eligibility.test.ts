@@ -137,12 +137,13 @@ describe('point 3: DOM geometry / visibility', () => {
     expect(evaluateEligibility(withGeometry({ transform: 'matrix(1, 0, 0, 1, 20, 0)' })).reason).toBe('unsupported-layout');
   });
 
-  it.each([{ renderedWidth: 1280.51 }, { renderedHeight: 720.51 }])('rejects ancestor scaling on either axis: %o', (geometry) => {
+  it.each([{ renderedWidth: 1281.01 }, { renderedHeight: 721.01 }])('rejects ancestor scaling on either axis: %o', (geometry) => {
     expect(evaluateEligibility(withGeometry(geometry)).reason).toBe('unsupported-layout');
   });
 
-  it('accepts untransformed layout sizes within half a CSS pixel', () => {
-    expect(evaluateEligibility(withGeometry({ renderedWidth: 1280.5, renderedHeight: 719.5 })).eligible).toBe(true);
+  it('accepts untransformed layout sizes within one CSS pixel (edge pixel-snapping)', () => {
+    expect(evaluateEligibility(withGeometry({ renderedWidth: 1280.6, renderedHeight: 719.4 })).eligible).toBe(true);
+    expect(evaluateEligibility(withGeometry({ renderedWidth: 1281.0, renderedHeight: 719.0 })).eligible).toBe(true);
     expect(evaluateEligibility(passing()).eligible).toBe(true);
   });
 
@@ -725,5 +726,67 @@ describe('8 feature combinations (VSR x TrueHDR x VFG), native HDR safety and SD
       },
     });
     expect(evaluateEligibility(withOverrideFalse).reason).toBe('sdr-display');
+  });
+
+  it('detects open-ShadowRoot PiP, Safari webkitPresentationMode PiP, Safari webkitKeys/webkitneedkey, and allows static parent z-index', () => {
+    const fx = new FakeEnv();
+    const host = new FakeNode();
+    host.connectedRoot = true;
+    const shadowRoot = { host, pictureInPictureElement: null as Element | null };
+    const parent = new FakeNode();
+    parent.connectedRoot = true;
+    // Static flex/grid parent with z-index should no longer be rejected since overlay never patches parent position
+    parent.style.setProperty('position', 'static');
+    parent.style.setProperty('z-index', '2');
+    const video = new FakeNode();
+    parent.appendChild(video);
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    video.rect = { left: 0, top: 0, width: 1280, height: 720 };
+
+    const evalWith = (latches = new EligibilityLatches(), docOverride: Record<string, unknown> = {}) =>
+      evaluateEligibility(
+        collectEligibilityInput(video as unknown as HTMLVideoElement, {
+          settings: defaultSettings(),
+          hostname: 'example.com',
+          topHostname: 'example.com',
+          siteRuleEnabled: true,
+          latches,
+          probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
+          gpuAvailable: () => true,
+          win: {
+            document: Object.assign({}, fx.doc, docOverride) as unknown as Document,
+            getComputedStyle: fx.env().getComputedStyle,
+            devicePixelRatio: 1,
+            location: { origin: 'https://example.com' } as Location,
+          },
+        }),
+      );
+
+    // Static parent with z-index is eligible
+    expect(evalWith().eligible).toBe(true);
+
+    // ShadowRoot retargeted pictureInPictureElement
+    (host as unknown as { shadowRoot: typeof shadowRoot }).shadowRoot = shadowRoot;
+    shadowRoot.pictureInPictureElement = video as unknown as Element;
+    expect(evalWith(new EligibilityLatches(), { pictureInPictureElement: host }).reason).toBe('picture-in-picture');
+    shadowRoot.pictureInPictureElement = null;
+
+    // Safari webkitPresentationMode PiP
+    (video as unknown as { webkitPresentationMode?: string }).webkitPresentationMode = 'picture-in-picture';
+    expect(evalWith().reason).toBe('picture-in-picture');
+    (video as unknown as { webkitPresentationMode?: string }).webkitPresentationMode = 'inline';
+
+    // Safari legacy FairPlay webkitKeys
+    (video as unknown as { webkitKeys?: object | null }).webkitKeys = {};
+    expect(evalWith().reason).toBe('drm');
+    (video as unknown as { webkitKeys?: object | null }).webkitKeys = null;
+
+    // Safari webkitneedkey event latches DRM
+    const latches = new EligibilityLatches();
+    const unwatch = latches.watchDrmEvents(video as unknown as EventTarget);
+    video.dispatch('webkitneedkey');
+    expect(evalWith(latches).reason).toBe('drm');
+    unwatch();
   });
 });

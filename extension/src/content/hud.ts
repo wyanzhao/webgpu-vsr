@@ -171,7 +171,7 @@ export class VideoHud {
   private insertionLayoutFailure = false;
   private readonly video: HTMLVideoElement;
 
-  constructor(container: HTMLElement, options: HudOptions) {
+  constructor(container: HTMLElement | ShadowRoot, options: HudOptions) {
     const doc = options.document ?? document;
     this.video = options.video;
     this.env = { document: doc, getComputedStyle: options.getComputedStyle ?? ((element) => window.getComputedStyle(element)) };
@@ -241,8 +241,9 @@ export class VideoHud {
   }
 
   /** Moves the HUD into another container (video re-parented). */
-  moveTo(container: HTMLElement): void {
-    if (this.destroyed || this.insertionLayoutFailure || this.element.parentElement === container) return;
+  moveTo(container: HTMLElement | ShadowRoot): void {
+    const currentParent = this.element.parentNode;
+    if (this.destroyed || this.insertionLayoutFailure || currentParent === container) return;
     const before = captureLayoutSnapshot(this.video, this.env);
     container.appendChild(this.element);
     if (compareLayoutSnapshots(before, captureLayoutSnapshot(this.video, this.env))) {
@@ -307,26 +308,20 @@ export class VideoHud {
     if (this.destroyed) return;
     const s = this.panel.style;
     const anchor = this.anchor;
-    const container = this.element.offsetParent;
     const rect = anchor && anchor.isConnected ? anchor.getBoundingClientRect() : null;
     if (!rect || rect.width <= 0 || rect.height <= 0 || this.renderCount === 0) {
       s.setProperty('visibility', 'hidden', 'important');
       return;
     }
-    let box: Rect = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
-    if (container) {
-      const cr = container.getBoundingClientRect();
-      box = boxInContainer(
-        box,
-        { left: cr.left, top: cr.top, width: cr.width, height: cr.height },
-        { left: container.clientLeft, top: container.clientTop },
-        { left: container.scrollLeft, top: container.scrollTop },
-      );
-    } else {
-      // No containing block (position: fixed ancestor-less root): rect is already in page space.
-      const view = this.element.ownerDocument.defaultView;
-      box = { ...box, left: box.left + (view?.scrollX ?? 0), top: box.top + (view?.scrollY ?? 0) };
-    }
+    // :host is anchored at (0, 0) of its true CSS containing block, so its viewport rect gives
+    // the exact origin even when offsetParent differs (static <body> margin or transformed static ancestor).
+    const origin = this.element.getBoundingClientRect();
+    const box: Rect = {
+      left: rect.left - origin.left,
+      top: rect.top - origin.top,
+      width: rect.width,
+      height: rect.height,
+    };
     const width = this.panel.offsetWidth || 0;
     const pos = hudPosition(box, width);
     s.setProperty('left', `${pos.left}px`, 'important');

@@ -267,8 +267,8 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
     g.transform !== 'none' || g.scale !== 'none' || g.rotate !== 'none' || g.translate !== 'none' ||
     g.currentCSSZoom !== 1 ||
     g.ancestors.some((a) => !isTranslation(a.transform) || a.scale !== 'none' || a.rotate !== 'none' || a.zoom !== 1 || a.currentCSSZoom !== 1) ||
-    Math.abs(g.renderedWidth - g.offsetWidth) > 0.5 ||
-    Math.abs(g.renderedHeight - g.offsetHeight) > 0.5
+    Math.abs(g.renderedWidth - g.offsetWidth) > 1.0 ||
+    Math.abs(g.renderedHeight - g.offsetHeight) > 1.0
   ) {
     return fail('unsupported-layout');
   }
@@ -363,7 +363,7 @@ export class EligibilityLatches {
     this.hdr.delete(video);
   }
 
-  /** Latches DRM on `encrypted` / `waitingforkey`; returns a function that removes the listeners. */
+  /** Latches DRM on `encrypted` / `waitingforkey` / Safari `webkitneedkey`; returns a function that removes the listeners. */
   watchDrmEvents(
     video: Pick<EventTarget, 'addEventListener' | 'removeEventListener'>,
     onLatched?: () => void,
@@ -374,9 +374,11 @@ export class EligibilityLatches {
     };
     video.addEventListener('encrypted', listener);
     video.addEventListener('waitingforkey', listener);
+    video.addEventListener('webkitneedkey', listener);
     return () => {
       video.removeEventListener('encrypted', listener);
       video.removeEventListener('waitingforkey', listener);
+      video.removeEventListener('webkitneedkey', listener);
     };
   }
 }
@@ -424,6 +426,27 @@ export function detectHdrDisplay(
 
 export function isWebkitVideoFullscreen(video: HTMLVideoElement): boolean {
   return (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen === true;
+}
+
+export function isWebkitVideoPiP(video: HTMLVideoElement): boolean {
+  return (video as HTMLVideoElement & { webkitPresentationMode?: string }).webkitPresentationMode === 'picture-in-picture';
+}
+
+export function hasWebkitMediaKeys(video: HTMLVideoElement): boolean {
+  return (video as HTMLVideoElement & { webkitKeys?: unknown }).webkitKeys != null;
+}
+
+/** Resolves the Picture-in-Picture element through open shadow roots. */
+export function deepPictureInPictureElement(doc: Document): Element | null {
+  const pipOf = (root: Document | ShadowRoot): Element | null =>
+    (root as Document & { pictureInPictureElement?: Element | null }).pictureInPictureElement ?? null;
+  let element = pipOf(doc);
+  while (element?.shadowRoot) {
+    const inner = pipOf(element.shadowRoot);
+    if (!inner) break;
+    element = inner;
+  }
+  return element;
 }
 
 export interface LiveInputDeps {
@@ -498,15 +521,19 @@ export function collectEligibilityInput(video: HTMLVideoElement, deps: LiveInput
   ) : null;
 
   return {
-    drm: { mediaKeys: video.mediaKeys != null, encryptedEventLatched: deps.latches.isDrmLatched(video) },
+    drm: {
+      mediaKeys: video.mediaKeys != null || hasWebkitMediaKeys(video),
+      encryptedEventLatched: deps.latches.isDrmLatched(video),
+    },
     presentation: {
-      pictureInPicture: (doc as Document & { pictureInPictureElement?: Element | null }).pictureInPictureElement === video,
+      pictureInPicture: deepPictureInPictureElement(doc) === video || isWebkitVideoPiP(video),
       videoIsFullscreenElement: deepFullscreenElement(doc) === video || isWebkitVideoFullscreen(video),
     },
     geometry: {
       connected,
-      layoutSupported: (deps.layoutSupported ?? true) && video.assignedSlot == null && videoEffectsSupported(style, video.parentElement ? win.getComputedStyle(video.parentElement).display : '') &&
-        positionPatchSupported(style) && (!video.parentElement || positionPatchSupported(win.getComputedStyle(video.parentElement))),
+      layoutSupported: (deps.layoutSupported ?? true) && video.assignedSlot == null &&
+        videoEffectsSupported(style, video.parentElement ? win.getComputedStyle(video.parentElement).display : '') &&
+        positionPatchSupported(style),
       display: style.display,
       visibility: style.visibility,
       opacity: Number(style.opacity),

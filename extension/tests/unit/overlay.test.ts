@@ -1544,4 +1544,123 @@ describe('CanvasOverlay', () => {
     o.destroy();
     expect(video.listenerCount()).toBe(0);
   });
+
+  it('accepts object-fit: cover cropped canvas intersectionRect overhanging the video box while still catching ancestor clipping mismatch', () => {
+    // 16:9 video in a square 400x400 box with object-fit: cover -> canvas is 711.11x400 clipped by clip-path
+    video.videoWidth = 1280;
+    video.videoHeight = 720;
+    video.rect = { left: 100, top: 50, width: 400, height: 400 };
+    video.style.setProperty('object-fit', 'cover');
+    const o = make();
+    o.markFramePresented();
+    const canvas = canvasOf(o);
+    const vr = video.getBoundingClientRect();
+    const cr = canvas.getBoundingClientRect();
+    expect(cr.width).toBeGreaterThan(vr.width + 100);
+
+    // W3C IntersectionObserver does NOT apply CSS clip-path: canvas.intersectionRect equals full unclipped cr.
+    fx.fireIntersections([
+      { target: video, boundingClientRect: vr, intersectionRect: vr },
+      { target: canvas, boundingClientRect: cr, intersectionRect: cr },
+    ]);
+    o.sync();
+    expect(o.layoutSupported).toBe(true);
+    expect(o.videoHidden).toBe(true);
+
+    // If an ancestor clips the video inside [100..500] at left=200 while NOT clipping the canvas, still reject!
+    fx.fireIntersections([
+      { target: video, boundingClientRect: vr, intersectionRect: { left: 200, top: 50, width: 300, height: 400 } },
+      { target: canvas, boundingClientRect: cr, intersectionRect: cr },
+    ]);
+    o.sync();
+    expect(o.layoutSupported).toBe(false);
+    expect(o.videoHidden).toBe(false);
+    o.destroy();
+  });
+
+  it('preserves visibility failure across subsequent sync() calls until teardown', () => {
+    const o = make();
+    canvasOf(o).checkVisibility = () => false;
+    video.checkVisibility = () => true;
+    o.markFramePresented();
+    o.sync();
+    expect(o.layoutSupported).toBe(false);
+    expect(o.videoHidden).toBe(false);
+
+    // A resize/event-driven sync() before debounced evaluation must NOT clear layoutSupported back to true.
+    o.sync();
+    expect(o.layoutSupported).toBe(false);
+    o.destroy();
+  });
+
+  it('handles dynamic inline position: absolute rewrite and stylesheet position: fixed on previously static video', () => {
+    video.style.setProperty('position', 'static');
+    const o = make();
+    expect(o.layoutSupported).toBe(true);
+    expect(video.style.getPropertyValue('position')).toBe('relative');
+
+    // Page rewrites inline position to absolute with top/left offsets: must stay supported (not falsely rejected).
+    video.style.setProperty('position', 'absolute');
+    video.style.setProperty('top', '0px');
+    video.style.setProperty('left', '0px');
+    o.sync();
+    expect(o.layoutSupported).toBe(true);
+    expect(video.style.getPropertyValue('position')).toBe('absolute');
+    o.destroy();
+
+    // Separate static video that later receives stylesheet `position: fixed`: must release patch and reject!
+    const video2 = new FakeNode();
+    parent.appendChild(video2);
+    video2.videoWidth = 640;
+    video2.videoHeight = 360;
+    video2.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    video2.style.setProperty('object-position', '50% 50%');
+    let sheetFixed = false;
+    const baseEnv = fx.env();
+    const o2 = new CanvasOverlay(video2 as unknown as HTMLVideoElement, {
+      env: {
+        ...baseEnv,
+        getComputedStyle: (el) => {
+          const s = baseEnv.getComputedStyle(el);
+          if (el === (video2 as unknown as Element) && sheetFixed && !video2.style.getPropertyValue('position')) {
+            return { ...s, position: 'fixed' } as CSSStyleDeclaration;
+          }
+          return s;
+        },
+      },
+    });
+    expect(o2.layoutSupported).toBe(true);
+    sheetFixed = true;
+    o2.sync();
+    expect(o2.layoutSupported).toBe(false);
+    expect(video2.style.getPropertyValue('position')).toBe('');
+    o2.destroy();
+  });
+
+  it('clears currentLayout to null when content box collapses to zero', () => {
+    const o = make();
+    expect(o.layout).not.toBeNull();
+    video.rect = { left: 0, top: 0, width: 0, height: 0 };
+    expect(o.sync()).toBeNull();
+    expect(o.layout).toBeNull();
+    // markFramePresented must NOT hide the native video or reveal the unstyled canvas when layout is null
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(false);
+    expect(canvasOf(o).style.getPropertyValue('visibility')).toBe('hidden');
+    o.destroy();
+  });
+
+  it('detects Safari webkitFullscreenElement and webkitfullscreenchange transitions', () => {
+    const o = make();
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(true);
+    (fx.doc as unknown as { webkitFullscreenElement?: Element | null }).webkitFullscreenElement = video as unknown as Element;
+    fx.doc.dispatch('webkitfullscreenchange');
+    expect(o.layout?.fullscreen).toBe('video');
+    expect(o.videoHidden).toBe(false);
+    (fx.doc as unknown as { webkitFullscreenElement?: Element | null }).webkitFullscreenElement = null;
+    fx.doc.dispatch('webkitfullscreenchange');
+    expect(o.layout?.fullscreen).toBe('none');
+    o.destroy();
+  });
 });

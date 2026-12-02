@@ -145,20 +145,33 @@ const MEDIA_EVENTS = [
   'leavepictureinpicture',
   'webkitbeginfullscreen',
   'webkitendfullscreen',
+  'webkitpresentationmodechanged',
 ] as const;
 
 const URGENT_REPORT_DELAY_MS = 50;
 const TELEMETRY_REPORT_INTERVAL_MS = 1000;
 const EVALUATION_DEBOUNCE_MS = 30;
 
+function videoContainer(video: HTMLVideoElement): HTMLElement | ShadowRoot | null {
+  if (video.parentElement) return video.parentElement;
+  const pn = video.parentNode;
+  if (pn && 'host' in pn) return pn as ShadowRoot;
+  return null;
+}
+
 function insertionContext(video: HTMLVideoElement) {
-  return { src: video.src, currentSrc: video.currentSrc, parent: video.parentElement };
+  return { src: video.src, currentSrc: video.currentSrc, srcObject: video.srcObject, parent: videoContainer(video) };
 }
 
 type InsertionContext = ReturnType<typeof insertionContext>;
 
 function insertionContextChanged(previous: InsertionContext | undefined, video: HTMLVideoElement): boolean {
-  return previous !== undefined && (previous.src !== video.src || previous.currentSrc !== video.currentSrc || previous.parent !== video.parentElement);
+  return previous !== undefined && (
+    previous.src !== video.src ||
+    previous.currentSrc !== video.currentSrc ||
+    previous.srcObject !== video.srcObject ||
+    previous.parent !== videoContainer(video)
+  );
 }
 
 export class ContentController {
@@ -238,6 +251,7 @@ export class ContentController {
 
   start(): void {
     document.addEventListener('fullscreenchange', this.onViewportChange);
+    document.addEventListener('webkitfullscreenchange', this.onViewportChange);
     window.addEventListener('resize', this.onViewportChange, { passive: true });
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       try {
@@ -259,6 +273,7 @@ export class ContentController {
     if (this.stopped) return;
     this.stopped = true;
     document.removeEventListener('fullscreenchange', this.onViewportChange);
+    document.removeEventListener('webkitfullscreenchange', this.onViewportChange);
     window.removeEventListener('resize', this.onViewportChange);
     if (this.hdrMediaQuery) {
       if (typeof this.hdrMediaQuery.removeEventListener === 'function') {
@@ -293,16 +308,19 @@ export class ContentController {
     if (settingsEqual(next, this.settings)) return;
     const previous = this.settings;
     this.settings = next;
-    // Choosing another quality/feature/model (or re-enabling) is the user's cue to retry failed
-    // videos; cosmetic changes (HUD, sharpness, HDR tuning) are not.
+    const previousDisabled = settingsBlockReason(previous, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
+    const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
+    // Choosing another quality/feature/model/precision (or re-enabling globally or per-site) is
+    // the user's cue to retry failed videos; cosmetic changes (HUD, sharpness, HDR tuning) are not.
     const retry =
       next.qualityLevel !== previous.qualityLevel ||
       next.modelProfile !== previous.modelProfile ||
+      next.fastFp16 !== previous.fastFp16 ||
       next.vsrEnabled !== previous.vsrEnabled ||
       next.trueHdrEnabled !== previous.trueHdrEnabled ||
       next.vfgEnabled !== previous.vfgEnabled ||
-      (next.enabled && !previous.enabled);
-    const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
+      (next.enabled && !previous.enabled) ||
+      (previousDisabled && !disabled);
     for (const entry of this.entries.values()) {
       if (retry) {
         entry.error = null;
@@ -356,7 +374,12 @@ export class ContentController {
       hud: null,
       cleanup: [],
     };
-    const onMedia = (): void => this.scheduleEvaluation(video);
+    const onMedia = (ev?: Event): void => {
+      if (ev?.type === 'emptied' || ev?.type === 'loadedmetadata') {
+        this.discovery.checkVideoSource(video);
+      }
+      this.scheduleEvaluation(video);
+    };
     for (const type of MEDIA_EVENTS) video.addEventListener(type, onMedia);
     entry.cleanup.push(() => {
       for (const type of MEDIA_EVENTS) video.removeEventListener(type, onMedia);
@@ -554,7 +577,7 @@ export class ContentController {
 
   private reportFor(entry: VideoEntry): VideoReport {
     const r = entry.result as EligibilityResult;
-    const state = entry.error !== null ? 'error' : !r.eligible ? 'ineligible' : entry.active ? 'active' : 'eligible';
+    const state = !r.eligible ? 'ineligible' : entry.error !== null ? 'error' : entry.active ? 'active' : 'eligible';
     const ineligible = state === 'ineligible';
     const dim = (n: number): number => (Number.isFinite(n) && n > 0 ? Math.min(65536, Math.round(n)) : 0);
     return {
@@ -584,17 +607,18 @@ export class ContentController {
     const r = entry.result;
     // Only for videos that are actually on screen (passed the presentation and geometry points).
     const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
+    const container = videoContainer(entry.video);
     const show = !disabled && this.settings.hudEnabled && !this.unsupportedHudInsertions.has(entry.video) &&
-      r !== null && (r.point === null || r.point >= 4) && entry.video.parentElement !== null;
+      r !== null && (r.point === null || r.point >= 4) && container !== null;
     if (!show) {
       this.dropHud(entry);
       return;
     }
     if (!entry.hud) {
-      entry.hud = new VideoHud(entry.video.parentElement as HTMLElement, { video: entry.video });
+      entry.hud = new VideoHud(container, { video: entry.video });
     } else {
       // Re-anchoring also repositions; it restores the anchor of a HUD whose video was detached.
-      entry.hud.moveTo(entry.video.parentElement as HTMLElement);
+      entry.hud.moveTo(container);
     }
     if (entry.hud.hasInsertionLayoutFailure) {
       const video = entry.video;

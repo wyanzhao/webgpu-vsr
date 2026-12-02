@@ -390,4 +390,41 @@ describe('VideoDiscovery', () => {
     expect(h.discovery.attachedVideos()).toHaveLength(2);
     expect(errors).toHaveLength(2);
   });
+
+  it('emits sourcechange immediately on src attribute mutation even while currentSrc is still stale', () => {
+    a.attrs.src = 'https://example.com/a.mp4';
+    a.currentSrc = 'https://example.com/a.mp4';
+    h.discovery.start();
+
+    // Page sets video.src = next; MutationObserver runs before currentSrc updates.
+    a.attrs.src = 'https://example.com/b.mp4';
+    h.observer().callback([srcAttr(a)]);
+    expect(h.events.filter(([e]) => e === 'sourcechange')).toEqual([['sourcechange', 'v1']]);
+
+    // When currentSrc catches up later, no duplicate sourcechange is emitted.
+    a.currentSrc = 'https://example.com/b.mp4';
+    h.clock.advance(POLL_INTERVAL_MS);
+    expect(h.events.filter(([e]) => e === 'sourcechange')).toEqual([['sourcechange', 'v1']]);
+    h.discovery.stop();
+  });
+
+  it('tracks direct ShadowRoot video children (parentElement === null) and deep-scans added shadow hosts immediately', () => {
+    h.discovery.start();
+    const shadow = new FakeRoot();
+    const directChild = Object.assign(new FakeVideo(), { parentElement: null, parentNode: shadow });
+    shadow.videos.push(directChild);
+    const hostEl = {
+      nodeType: 1,
+      localName: 'my-player',
+      shadowRoot: shadow,
+      getElementsByTagName: () => [],
+    };
+    h.root.others.push({ shadowRoot: shadow });
+
+    // Adding the shadow host triggers an immediate deep scan without waiting for the 2 s poll.
+    h.observer().callback([addition(hostEl)]);
+    expect(h.discovery.stateOf(asVideo(directChild))).toBe('ATTACHED');
+    expect(h.observer().observed).toContain(shadow);
+    h.discovery.stop();
+  });
 });

@@ -40,7 +40,8 @@ export interface LayoutDifference {
 
 export function captureLayoutSnapshot(video: HTMLVideoElement, env: LayoutSnapshotEnvironment): LayoutSnapshot {
   const elements = new Set<Element>([video]);
-  for (const sibling of Array.from(video.parentElement?.children ?? [])) elements.add(sibling);
+  const siblingParent = video.parentElement ?? (video.parentNode && 'children' in video.parentNode ? (video.parentNode as ParentNode) : null);
+  for (const sibling of Array.from(siblingParent?.children ?? [])) elements.add(sibling);
   for (let ancestor: Element | null = video; ancestor;) {
     if (ancestor === env.document.documentElement) break;
     ancestor = ancestor.assignedSlot ?? ancestor.parentElement ??

@@ -323,9 +323,11 @@ describe('VideoHud', () => {
     expect(after.map((n, i) => n - (before[i] as number))).toEqual([0, 0, 0, 0, 0, 1]);
   });
 
-  it('positions itself at the anchor top-right in the container coordinate space', () => {
+  it('positions itself at the anchor top-right in the containing-block coordinate space', () => {
     const { hud, container, panel } = makeHud();
     const el = container.children[0] as FakeEl;
+    // :host is position: absolute; left: 0; top: 0 -> its viewport rect is the containing block origin.
+    el.rect = { left: 100, top: 60, width: 0, height: 0 };
     container.rect = { left: 100, top: 60, width: 1000, height: 700 };
     el.offsetParent = container;
     panel.offsetWidth = 220;
@@ -334,10 +336,19 @@ describe('VideoHud', () => {
     hud.setAnchor(video as unknown as Element);
     expect(panel.style.getPropertyValue('visibility')).toBe('hidden'); // nothing rendered yet
     hud.update(report());
-    // box in container: (20, 20) 800x450 -> left = 20 + 800 - 220 - 8 = 592, top = 28
+    // box relative to :host origin: (20, 20) 800x450 -> left = 20 + 800 - 220 - 8 = 592, top = 28
     expect(panel.style.getPropertyValue('left')).toBe('592px');
     expect(panel.style.getPropertyValue('top')).toBe('28px');
     expect(panel.style.getPropertyValue('visibility')).toBe('visible');
+
+    // Even when offsetParent differs from the true CSS containing block (e.g. static <body> with
+    // margin or transformed static ancestor), :host origin still positions the HUD accurately.
+    const body = new FakeEl();
+    body.rect = { left: 200, top: 40, width: 1000, height: 800 };
+    el.offsetParent = body;
+    hud.reposition();
+    expect(panel.style.getPropertyValue('left')).toBe('592px');
+    expect(panel.style.getPropertyValue('top')).toBe('28px');
 
     video.isConnected = false;
     hud.reposition();

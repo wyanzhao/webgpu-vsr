@@ -583,4 +583,42 @@ test.describe('GPU session overlay', () => {
     expect(await objectPosition()).toBe('');
     expect(errors).toEqual([]);
   });
+
+  test('object-fit: cover in unclipped parent stays active and HUD aligns inside marginalized static body / translateZ(0) ancestor', async ({ context }) => {
+    const worker = await serviceWorker(context);
+    const html = `<!doctype html>
+      <style>
+        body { margin: 24px 0 0 80px; background: #111; }
+        #wrap { transform: translateZ(0); margin-left: 40px; padding-top: 20px; overflow: visible; }
+        video { display: block; width: 640px; height: 640px; object-fit: cover; }
+      </style>
+      <div id="wrap">
+        <video id="v" src="/media/clip_540p30.webm" autoplay muted loop playsinline></video>
+      </div>`;
+    const url = await servePage(context, 'cover-and-hud-origin', html);
+    await patchSettings(worker, { hudEnabled: true });
+    const { page, errors } = await openPage(context, url);
+    const tabId = await tabIdFor(worker, url);
+
+    // Wait for sustained active presentation past IntersectionObserver delivery (> 15 frames)
+    const tel = await waitForTelemetry(worker, tabId, (t) => t.presentedFrames >= 15);
+    expect(tel.inputWidth).toBe(960);
+    expect(tel.inputHeight).toBe(540);
+    await expect.poll(() => pictureHidden(page)).toBe(true);
+
+    // HUD panel right/top edges must align to the video box (within 1.5 px), NOT shifted by body margin or translateZ(0) ancestor.
+    const boxes = await page.evaluate(() => {
+      const video = document.getElementById('v')!.getBoundingClientRect();
+      const hudHost = document.querySelector('.webgpu-vsr-hud') as HTMLElement | null;
+      const panel = hudHost?.shadowRoot?.querySelector('.panel')?.getBoundingClientRect() ?? null;
+      return {
+        video: { left: video.left, top: video.top, right: video.right, bottom: video.bottom },
+        panel: panel ? { left: panel.left, top: panel.top, right: panel.right, bottom: panel.bottom } : null,
+      };
+    });
+    expect(boxes.panel).not.toBeNull();
+    expect(Math.abs(boxes.panel!.right - (boxes.video.right - 8))).toBeLessThanOrEqual(1.5);
+    expect(Math.abs(boxes.panel!.top - (boxes.video.top + 8))).toBeLessThanOrEqual(1.5);
+    expect(errors).toEqual([]);
+  });
 });
