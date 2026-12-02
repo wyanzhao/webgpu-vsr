@@ -368,6 +368,8 @@ export interface BenchArgs {
   compareCubicProducts?: boolean;
   compareZeroGain?: boolean;
   compareKernels?: boolean;
+  comparePacked?: boolean;
+  fastFp16?: boolean;
   sharpness?: number;
 }
 
@@ -386,15 +388,16 @@ async function bench(args: BenchArgs) {
   const gctx = canvas.getContext('webgpu')!;
   configureCanvas(gctx, ctx);
   const pipes: VsrPipeline[] = [];
-  const compare = args.compareTilings || args.compareCubicProducts || args.compareZeroGain || args.compareKernels;
+  const compare = args.compareTilings || args.compareCubicProducts || args.compareZeroGain || args.compareKernels || args.comparePacked;
   for (const optimized of compare ? [false, true] : [undefined]) {
     const compactConvolutions = args.compareTilings ? optimized : undefined;
     const cubicProducts = args.compareCubicProducts ? optimized : undefined;
     const bypassZeroGain = args.compareZeroGain ? optimized : undefined;
     const optimizedKernels = args.compareKernels ? optimized : undefined;
+    const packedWeights = args.comparePacked ? optimized : undefined;
     const pipe = new VsrPipeline({
       model: args.pipeline, storageFormat: ctx.storageFormat, weights: await realBundle(args.pipeline),
-      compactConvolutions, bypassZeroGain, cubicProducts, optimizedKernels,
+      compactConvolutions, bypassZeroGain, cubicProducts, optimizedKernels, packedWeights, fastFp16: args.fastFp16,
     });
     await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
     if (args.compareZeroGain) pipe.setSharpness(0);
@@ -462,7 +465,81 @@ async function bench(args: BenchArgs) {
   return result;
 }
 
-const api = { info, runNetwork, runHeadFixture, runConv, runResample, runProduction, deviceRecovery, bench };
+export interface ProfileArgs {
+  pipeline: ModelId;
+  width: number;
+  height: number;
+  outWidth: number;
+  outHeight: number;
+  frames?: number;
+  warmup?: number;
+  packedWeights?: boolean;
+  fastFp16?: boolean;
+  compactConvolutions?: boolean;
+  optimizedKernels?: boolean;
+}
+
+/** Per-dispatch GPU timing breakdown using one compute pass + timestamp pair per step. */
+async function profile(args: ProfileArgs) {
+  const ctx = await gpuContext();
+  const { device } = ctx;
+  const canvas = document.createElement('canvas');
+  canvas.width = args.outWidth;
+  canvas.height = args.outHeight;
+  document.body.appendChild(canvas);
+  const gctx = canvas.getContext('webgpu')!;
+  configureCanvas(gctx, ctx);
+  const pipe = new VsrPipeline({
+    model: args.pipeline,
+    storageFormat: ctx.storageFormat,
+    weights: await realBundle(args.pipeline),
+    packedWeights: args.packedWeights,
+    fastFp16: args.fastFp16,
+    compactConvolutions: args.compactConvolutions,
+    optimizedKernels: args.optimizedKernels,
+  });
+  await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
+  const labels = pipe.stepLabels;
+  const nSteps = labels.length;
+  const qs = device.createQuerySet({ type: 'timestamp', count: 2 * nSteps });
+  const resolveBuf = device.createBuffer({ size: 2 * nSteps * 8, usage: GPUBufferUsage.QUERY_RESOLVE | GPUBufferUsage.COPY_SRC });
+  const readBuf = device.createBuffer({ size: 2 * nSteps * 8, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const rgba = new Uint8Array(4 * args.width * args.height);
+  for (let i = 0; i < rgba.length; i++) rgba[i] = (i * 2654435761) >>> 24;
+  const warmup = args.warmup ?? 10;
+  const frames = args.frames ?? 30;
+  const perStep: number[][] = labels.map(() => []);
+  for (let f = 0; f < warmup + frames; f++) {
+    const frame = makeFrame(rgba, args.width, args.height);
+    try {
+      const ext = device.importExternalTexture({ source: frame });
+      const view = gctx.getCurrentTexture().createView();
+      const enc = device.createCommandEncoder();
+      pipe.encodeProfiledFrame(enc, { kind: 'texture', texture: ext }, { kind: 'canvas', view }, qs);
+      enc.resolveQuerySet(qs, 0, 2 * nSteps, resolveBuf, 0);
+      enc.copyBufferToBuffer(resolveBuf, 0, readBuf, 0, 2 * nSteps * 8);
+      device.queue.submit([enc.finish()]);
+      await readBuf.mapAsync(GPUMapMode.READ);
+      const ts = new BigUint64Array(readBuf.getMappedRange());
+      if (f >= warmup) {
+        for (let s = 0; s < nSteps; s++) {
+          perStep[s].push(Number(ts[2 * s + 1] - ts[2 * s]) / 1e6);
+        }
+      }
+      readBuf.unmap();
+    } finally {
+      frame.close();
+    }
+  }
+  qs.destroy();
+  resolveBuf.destroy();
+  readBuf.destroy();
+  pipe.destroy();
+  canvas.remove();
+  return { labels, perStep };
+}
+
+const api = { info, runNetwork, runHeadFixture, runConv, runResample, runProduction, deviceRecovery, bench, profile };
 export type HarnessApi = typeof api;
 (globalThis as unknown as { mvsr: HarnessApi }).mvsr = api;
 document.title = 'webgpu-vsr harness ready';

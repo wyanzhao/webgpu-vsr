@@ -335,6 +335,29 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     }
   });
 
+  test('(e3) VSR 1.3 streaming and high-bitrate models match the reference within FP16 tolerance', async ({ gpuPage }) => {
+    test.setTimeout(600000);
+    const v13Models: ModelId[] = ['streaming-low', 'streaming-medium', 'highbitrate-low', 'highbitrate-medium'];
+    const [w, h] = [100, 60];
+    const rgba = makeRgba8(w, h, 31337);
+    const I = halfImage(rgba, w, h);
+    const data = toBase64(bytesFromHalves(I.data));
+    for (const model of v13Models) {
+      const bundle = await loadBundle(model);
+      const weights = refWeights(bundle);
+      const r = await call(gpuPage, 'runNetwork', { model, width: w, height: h, source: 'half4', data });
+      const gpu = halvesFromBytes(fromBase64(r.output));
+      const ref = runNetwork(model, weights, I);
+      const s = diffStats(gpu, ref.output);
+      console.log(
+        `[net-v13] ${model} ${w}x${h}: max ${s.maxAbs.toExponential(3)} mean ${s.meanAbs.toExponential(3)} p99.9 ${s.p999.toExponential(3)} exact ${(100 * s.exactFraction).toFixed(2)}%`,
+      );
+      expect(s.maxAbs).toBeLessThanOrEqual(TOL.maxAbs);
+      expect(s.p999).toBeLessThanOrEqual(TOL.p999);
+      expect(s.meanAbs).toBeLessThanOrEqual(TOL.meanAbs);
+    }
+  });
+
   test('(e2) residual gain (sharpness != 0.5) and the VSR resample stage', async ({ gpuPage }) => {
     test.setTimeout(300000);
     const model: ModelId = 'low';
@@ -407,38 +430,43 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
   });
 
   test('optional Fast FP16 mode stays within +/-1 LSB and >= 60 dB PSNR-Y of exact output', async ({ gpuPage }) => {
-    const width = 128;
-    const height = 96;
-    const rgba = toBase64(makeRgba8(width, height, 619));
-    for (const pipeline of ['low', 'medium'] as const) {
-      for (const [outWidth, outHeight, sharpness] of [[256, 192, 0.25], [200, 150, 0.5]]) {
-        const args = { pipeline, width, height, outWidth, outHeight, sharpness, rgba };
-        const exact = await call(gpuPage, 'runProduction', args);
-        const fast = await call(gpuPage, 'runProduction', { ...args, fastFp16: true });
-        const a = fromBase64(exact.canvas);
-        const b = fromBase64(fast.canvas);
-        expect(b.length).toBe(a.length);
-        let maxDiff = 0;
-        let badAlpha = 0;
-        let mseY = 0;
-        const pixels = outWidth * outHeight;
-        for (let p = 0; p < pixels; p++) {
-          const i = p * 4;
-          for (let c = 0; c < 3; c++) {
-            const d = Math.abs(a[i + c] - b[i + c]);
-            if (d > maxDiff) maxDiff = d;
-          }
-          if (b[i + 3] !== 255) badAlpha++;
-          const y0 = 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2];
-          const y1 = 0.2126 * b[i] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2];
-          mseY += (y0 - y1) * (y0 - y1);
+    // Include 384x256 (L0 = 192x128 = 24,576 >= PACKED_SIMD_MIN_PIXELS) to cover widePx 16x8 tiling.
+    const cases: [ModelId, number, number, number, number, number][] = [
+      ['low', 128, 96, 256, 192, 0.25],
+      ['low', 128, 96, 200, 150, 0.5],
+      ['medium', 128, 96, 256, 192, 0.25],
+      ['medium', 128, 96, 200, 150, 0.5],
+      ['streaming-low', 384, 256, 768, 512, 0.25],
+      ['streaming-medium', 384, 256, 768, 512, 0.25],
+    ];
+    for (const [pipeline, width, height, outWidth, outHeight, sharpness] of cases) {
+      const rgba = toBase64(makeRgba8(width, height, 619 + width));
+      const args = { pipeline, width, height, outWidth, outHeight, sharpness, rgba };
+      const exact = await call(gpuPage, 'runProduction', args);
+      const fast = await call(gpuPage, 'runProduction', { ...args, fastFp16: true });
+      const a = fromBase64(exact.canvas);
+      const b = fromBase64(fast.canvas);
+      expect(b.length).toBe(a.length);
+      let maxDiff = 0;
+      let badAlpha = 0;
+      let mseY = 0;
+      const pixels = outWidth * outHeight;
+      for (let p = 0; p < pixels; p++) {
+        const i = p * 4;
+        for (let c = 0; c < 3; c++) {
+          const d = Math.abs(a[i + c] - b[i + c]);
+          if (d > maxDiff) maxDiff = d;
         }
-        const psnrY = mseY === 0 ? Infinity : 10 * Math.log10((255 * 255) / (mseY / pixels));
-        console.log(`[fast-fp16] ${pipeline} ${width}x${height}->${outWidth}x${outHeight} s=${sharpness}: PSNR-Y=${psnrY.toFixed(2)} dB, maxByteDiff=${maxDiff}`);
-        expect(badAlpha).toBe(0);
-        expect(maxDiff, `${pipeline} ${outWidth}x${outHeight} s=${sharpness}`).toBeLessThanOrEqual(1);
-        expect(psnrY, `${pipeline} ${outWidth}x${outHeight} s=${sharpness}`).toBeGreaterThanOrEqual(60);
+        if (b[i + 3] !== 255) badAlpha++;
+        const y0 = 0.2126 * a[i] + 0.7152 * a[i + 1] + 0.0722 * a[i + 2];
+        const y1 = 0.2126 * b[i] + 0.7152 * b[i + 1] + 0.0722 * b[i + 2];
+        mseY += (y0 - y1) * (y0 - y1);
       }
+      const psnrY = mseY === 0 ? Infinity : 10 * Math.log10((255 * 255) / (mseY / pixels));
+      console.log(`[fast-fp16] ${pipeline} ${width}x${height}->${outWidth}x${outHeight} s=${sharpness}: PSNR-Y=${psnrY.toFixed(2)} dB, maxByteDiff=${maxDiff}`);
+      expect(badAlpha).toBe(0);
+      expect(maxDiff, `${pipeline} ${outWidth}x${outHeight} s=${sharpness}`).toBeLessThanOrEqual(1);
+      expect(psnrY, `${pipeline} ${outWidth}x${outHeight} s=${sharpness}`).toBeGreaterThanOrEqual(60);
     }
   });
 

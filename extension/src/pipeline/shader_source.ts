@@ -11,7 +11,7 @@ import convWgsl from '../shaders/conv.wgsl';
 import headWgsl from '../shaders/sr_head.wgsl';
 import resampleWgsl from '../shaders/resample.wgsl';
 import { resampleScale } from './geometry';
-import { BASELINE_COEFFICIENTS, type ModelId, type OutputKind, type SourceKind } from './types';
+import { BASELINE_COEFFICIENTS, modelSizeOf, type ModelId, type OutputKind, type SourceKind } from './types';
 
 export { BASELINE_COEFFICIENTS };
 
@@ -132,6 +132,10 @@ export interface ConvSpec {
   upsampleCse?: boolean;
   /** Optional native FP16 accumulation and activation math (fast, visually identical mode). */
   fastFp16?: boolean;
+  /** Weights packed as [K/4, C/4, R*S, 4_c, 4_k] for outer-product FMA kernels. */
+  packedWeights?: boolean;
+  /** 4x2 pixels per thread (requires packedWeights && kb === 4 && tx % 4 === 0). */
+  widePx?: boolean;
   /** The fourth lane of each folded source pixel is zero. */
   foldedRgb?: 'input' | 'projection';
   /** RB part B: 1x1 projection input channels and channel offset inside DST. */
@@ -151,6 +155,8 @@ export interface HeadSpec {
   optimized?: boolean;
   /** Optional native FP16 accumulation and baseline math (fast, visually identical mode). */
   fastFp16?: boolean;
+  /** Weights packed as [K/4, C/4, R*S, 4_c, 4_k] for outer-product FMA kernels. */
+  packedWeights?: boolean;
   source: SourceKind;
   output: OutputKind;
   storageFormat: GPUTextureFormat;
@@ -178,15 +184,17 @@ function storageTextureDecl(binding: number, format: GPUTextureFormat): string {
 /** Output pixels from which a conv may use 16 channels per thread. */
 export const WIDE_BLOCK_MIN_PIXELS = 32768;
 
+/** Output pixels from which a packed conv switches from 8x4 to 16x8 (32-lane simdgroup uniform weights). */
+export const PACKED_SIMD_MIN_PIXELS = 16384;
+
 /**
  * Tiling for a conv layer with K output channels. Each workgroup covers all K channels,
  * and each thread owns a 2x2 pixel block x KB channels.
  *
- * Compact tiling (default across all resolutions) uses 4 channels per thread on an 8x4
- * tile so every layer fits in a single <16 KB shared-memory chunk (zero inner-loop
- * barriers) and pairs with the register-lean direct-tile 3x3 loop (or exact 25-dot
- * UPSAMPLE_CSE on up-convolutions). Passing `compactModel = undefined` selects the
- * historical wide-block tiling used by A/B benchmarks.
+ * With packed K-inner weights (`packedWeights = true`), large spatial levels use a 16x8
+ * tile (NB = 32 = one Apple Silicon simdgroup) with KB = 8 so weight loads are uniform
+ * across every lane in a simdgroup and shared-memory loads are reused across 8 output
+ * channels (NT = 64/128/256 <= 256). Small spatial levels keep 8x4 to saturate wide GPUs.
  */
 export function convTiling(
   k: number,
@@ -194,11 +202,26 @@ export function convTiling(
   outPixels = 0,
   compactModel?: ModelId,
   fastFp16 = false,
-): { kb: number; tx: number; ty: number } {
+  packedWeights = false,
+  upsample = false,
+): { kb: number; tx: number; ty: number; widePx?: boolean } {
   if (compactModel !== undefined) {
+    if (packedWeights) {
+      if (outPixels >= PACKED_SIMD_MIN_PIXELS) {
+        if (fastFp16 && !upsample) {
+          // Fast FP16 standard 3x3: 4x2 pixels x 4 channels (KB=4) gives 2x weight reuse
+          // and 3.0 tile reads/pixel while holding 8 vec4<f16> accumulators in 16 32-bit regs.
+          return { kb: 4, tx: 16, ty: 8, widePx: true };
+        }
+        // Exact F32 and upsample CSE: 2x2 x KB=4 keeps live accumulators to 4 vec4s (full
+        // occupancy), with 16x8 (NB=32 = Apple simdgroup) for K<=32 and 16x4 (NT=256) for K=64.
+        return k <= 32 ? { kb: 4, tx: 16, ty: 8 } : { kb: 4, tx: 16, ty: 4 };
+      }
+      return { kb: 4, tx: 8, ty: 4 };
+    }
     if (fastFp16) {
       // Native FP16 halves accumulator registers, letting KB=8 run at full occupancy.
-      return compactModel === 'low' ? { kb: 8, tx: 8, ty: 8 } : { kb: 8, tx: 8, ty: 4 };
+      return modelSizeOf(compactModel) === 'low' ? { kb: 8, tx: 8, ty: 8 } : { kb: 8, tx: 8, ty: 4 };
     }
     return { kb: 4, tx: 8, ty: 4 };
   }
@@ -228,6 +251,16 @@ export function convChunk(cin: number, tileW: number, tileH: number, budgetBytes
   return best;
 }
 
+/** Largest projection channel chunk (multiple of 4 dividing projCin) that fits inside tile[]. */
+function convProjChunk(projCin: number, tileW: number, tileH: number, tileSlots: number): number {
+  const tilePixels = tileW * tileH;
+  let best = 4;
+  for (let c = 4; c <= projCin; c += 4) {
+    if (projCin % c === 0 && (c / 4) * tilePixels <= tileSlots) best = c;
+  }
+  return best;
+}
+
 export function buildShader(spec: ShaderSpec): string {
   switch (spec.kind) {
     case 'fold':
@@ -251,9 +284,19 @@ export function buildShader(spec: ShaderSpec): string {
         OUT_STRIDE4: vec4Units('outStride', spec.outStride),
         OUT_OFF4: vec4Units('outOffset', spec.outOffset),
       };
+      const packed = !!spec.packedWeights;
+      const widePx = packed && !!spec.widePx;
+      if (widePx && (kb !== 4 || spec.tx % 4 !== 0)) throw new Error(`widePx requires KB=4 and TX multiple of 4, got KB=${kb} TX=${spec.tx}`);
+      let multiXChunk = false;
       if (spec.proj) {
         consts.CINX4 = vec4Units('proj.cin', spec.proj.cin);
         consts.X_OFF4 = vec4Units('proj.offset', spec.proj.offset);
+        if (packed) {
+          const tileSlots = (spec.tx + 2) * (spec.ty + 2) * (spec.cch / 4);
+          const xch = convProjChunk(spec.proj.cin, spec.tx, spec.ty, tileSlots);
+          consts.XCH4 = vec4Units('xch', xch);
+          multiXChunk = xch < spec.proj.cin;
+        }
       }
       if (spec.pool) {
         consts.POOL_STRIDE4 = vec4Units('pool.stride', spec.pool.stride);
@@ -261,11 +304,14 @@ export function buildShader(spec: ShaderSpec): string {
       }
       const fastFp16 = !!spec.fastFp16;
       return assemble(convWgsl, consts, {
+        PACKED_WEIGHTS: packed,
+        WIDE_PX: widePx,
         UPSAMPLE: spec.upsample,
         UPSAMPLE_CSE: spec.upsample && !!spec.upsampleCse && kb <= 8,
         DIRECT_TILE: !spec.upsample && (kb <= 4 || (fastFp16 && kb <= 8)),
         FAST_FP16: fastFp16,
         MULTI_CHUNK: spec.cch < spec.cin,
+        MULTI_XCHUNK: multiXChunk,
         PROJ: !!spec.proj,
         POOL: !!spec.pool,
         FOLD_INPUT: spec.foldedRgb === 'input',
@@ -293,13 +339,18 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
       const htx = spec.htx ?? 8;
       const hty = spec.hty ?? 8;
       const consts = { K04: vec4Units('k0', spec.k0), FEAT_STRIDE4: vec4Units('featStride', spec.featStride), HTX: htx, HTY: hty };
-      const dxHalf = !!spec.optimized && !(spec.baselineOnly ?? false);
+      const baselineOnly = spec.baselineOnly ?? false;
+      const dxHalf = !!spec.optimized && !baselineOnly;
+      const packed = !!spec.packedWeights && !baselineOnly;
+      const fastFp16 = !!spec.fastFp16 && dxHalf;
       return assemble(headWgsl, consts, {
-        BASELINE_ONLY: spec.baselineOnly ?? false,
+        BASELINE_ONLY: baselineOnly,
         OPTIMIZED: spec.optimized ?? false,
         MORE_THREADS: dxHalf,
         DX_HALF: dxHalf,
-        FAST_FP16: !!spec.fastFp16 && dxHalf,
+        PACKED_WEIGHTS: packed,
+        FAST_FP16: fastFp16,
+        DIRECT_RGB: fastFp16 && spec.source !== 'half4',
       }, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
     }
     case 'resample': {

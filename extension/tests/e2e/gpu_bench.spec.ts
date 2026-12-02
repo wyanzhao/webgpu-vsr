@@ -3,13 +3,14 @@
  * 3 frames in flight through the FrameRing), timed with WebGPU timestamp queries.
  * Chromium is launched with WebGPU developer features so timestamps are not quantised to
  * 100 us. Results are printed as `[bench]` lines and recorded in docs/BENCHMARKS.md.
+ * PW_BROWSER=webkit runs it on Playwright's WebKit (Safari's WebGPU implementation).
  */
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { chromium, test as base, type BrowserContext, type Page } from '@playwright/test';
-import { GPU_ARGS, TEST_ORIGIN, expect, serveStatic } from './fixtures';
+import { chromium, test as base, webkit, type BrowserContext, type Page } from '@playwright/test';
+import { GPU_ARGS, GPU_BROWSER, TEST_ORIGIN, expect, serveStatic } from './fixtures';
 import { call, openHarness } from '../harness/client';
 import type { BenchArgs } from '../harness/harness';
 import type { ModelId } from '../../src/pipeline/types';
@@ -18,11 +19,14 @@ const test = base.extend<{ benchContext: BrowserContext; benchPage: Page }>({
   // eslint-disable-next-line no-empty-pattern
   benchContext: async ({}, use) => {
     const dir = mkdtempSync(join(tmpdir(), 'vsr-bench-'));
-    const context = await chromium.launchPersistentContext(dir, {
-      channel: process.env.PW_CHANNEL ?? 'chromium',
-      headless: true,
-      args: [...GPU_ARGS, '--enable-webgpu-developer-features'],
-    });
+    const context =
+      GPU_BROWSER === 'webkit'
+        ? await webkit.launchPersistentContext(dir, { headless: true })
+        : await chromium.launchPersistentContext(dir, {
+            channel: process.env.PW_CHANNEL ?? 'chromium',
+            headless: true,
+            args: [...GPU_ARGS, '--enable-webgpu-developer-features'],
+          });
     await serveStatic(context);
     await use(context);
     await context.close();
@@ -109,6 +113,21 @@ test.describe('GPU benchmarks (timestamp queries)', () => {
     }
     // performance target: low 540p -> 1080p well inside the 6.5 ms design budget
     expect(results['low 960x540->1920x1080 (direct)'].median).toBeLessThan(6.5);
+  });
+
+  test('production path GPU time per frame (Fast FP16)', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const c of CASES) {
+      const r = await measureGpu(benchPage, { pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh, frames: 200, warmup: 40, fastFp16: true });
+      const s = stats(r.times);
+      const completion = stats(r.completionTimes);
+      console.log(
+        `[bench-fp16] ${c.name}: median ${s.median.toFixed(3)} ms, p95 ${s.p95.toFixed(3)} ms, min ${s.min.toFixed(3)}, max ${s.max.toFixed(3)} ` +
+          `(n=${s.n}, memory ${(r.memoryBytes / 1e6).toFixed(3)} MB, wall ${(r.wallMs / r.frames).toFixed(2)} ms/frame, ` +
+          `submit-to-callback ${completion.median.toFixed(2)} ms median / ${completion.p95.toFixed(2)} ms p95)`,
+      );
+      for (const t of r.times) expect(t).toBeGreaterThan(0);
+    }
   });
 
   test('VSR cubic products A/B', async ({ benchPage }) => {
@@ -210,6 +229,48 @@ test.describe('GPU benchmarks (timestamp queries)', () => {
           `paired median change ${deltas.median.toFixed(1)}%`,
         );
       }
+    }
+  });
+
+  test('Packed weights A/B (Exact F32 & Fast FP16)', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const fastFp16 of [false, true]) {
+      const mode = fastFp16 ? 'fast-fp16' : 'exact-f32';
+      for (const c of [CASES[0], CASES[1], CASES[6], CASES[7]]) {
+        const r = await measureGpu(benchPage, {
+          pipeline: c.pipeline, width: c.w, height: c.h, outWidth: c.ow, outHeight: c.oh,
+          frames: 120, warmup: 24, comparePacked: true, fastFp16,
+        });
+        const { a, b, deltas } = pairedStats(r.times);
+        console.log(
+          `[bench] ${mode} ${c.name}: unpacked ${a.median.toFixed(3)} ms -> packed ${b.median.toFixed(3)} ms ` +
+          `(p95 ${a.p95.toFixed(3)} -> ${b.p95.toFixed(3)}), paired ${deltas.median.toFixed(1)}%`,
+        );
+      }
+    }
+  });
+
+  test('Per-dispatch profile', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    for (const cfg of [
+      { label: 'low 1080p F32 unpacked', pipeline: 'low' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: false, fastFp16: false },
+      { label: 'low 1080p F32 packed', pipeline: 'low' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: true, fastFp16: false },
+      { label: 'low 1080p FP16 unpacked', pipeline: 'low' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: false, fastFp16: true },
+      { label: 'low 1080p FP16 packed', pipeline: 'low' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: true, fastFp16: true },
+      { label: 'medium 1080p F32 unpacked', pipeline: 'medium' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: false, fastFp16: false },
+      { label: 'medium 1080p F32 packed', pipeline: 'medium' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: true, fastFp16: false },
+      { label: 'medium 1080p FP16 unpacked', pipeline: 'medium' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: false, fastFp16: true },
+      { label: 'medium 1080p FP16 packed', pipeline: 'medium' as const, w: 1920, h: 1080, ow: 3840, oh: 2160, packedWeights: true, fastFp16: true },
+    ]) {
+      const r = await call(benchPage, 'profile', {
+        pipeline: cfg.pipeline, width: cfg.w, height: cfg.h, outWidth: cfg.ow, outHeight: cfg.oh,
+        packedWeights: cfg.packedWeights, fastFp16: cfg.fastFp16, frames: 20, warmup: 8,
+      });
+      const meds = r.perStep.map((arr) => stats(arr).median);
+      const total = meds.reduce((a, b) => a + b, 0);
+      console.log(`[profile] ${cfg.label}: total=${total.toFixed(3)} ms`);
+      const parts = r.labels.map((lbl, i) => `${lbl}=${meds[i].toFixed(3)}`);
+      console.log(`  ${parts.join(' ')}`);
     }
   });
 });

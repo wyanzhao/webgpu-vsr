@@ -77,6 +77,7 @@ describe('settings and telemetry guards', () => {
     expect(isUserSettings(defaultSettings())).toBe(true);
     expect(isUserSettings({ ...defaultSettings(), qualityLevel: 0 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), qualityLevel: 3 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), modelProfile: 'anime' })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), sharpness: 1.01 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), enabled: 1 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), siteOverrides: { 'a.com': 'yes' } })).toBe(false);
@@ -120,7 +121,7 @@ describe('isExtensionMessage', () => {
     { type: 'ACK' },
     { type: 'GET_SETTINGS_RESPONSE', settings: defaultSettings() },
     { type: 'SETTINGS_CHANGED', settings: defaultSettings() },
-    { type: 'UPDATE_SETTINGS', patch: { enabled: false, siteOverrides: { 'a.com': null } } },
+    { type: 'UPDATE_SETTINGS', patch: { enabled: false, modelProfile: 'highbitrate', siteOverrides: { 'a.com': null } } },
     { type: 'UPDATE_SETTINGS', patch: {} },
     { type: 'TELEMETRY_UPDATE', host: 'example.com', url: 'https://example.com/', videos: [activeReport(), ineligibleReport()] },
     { type: 'GET_TAB_STATE', tabId: 12 },
@@ -144,6 +145,7 @@ describe('isExtensionMessage', () => {
     ['patch not object', { type: 'UPDATE_SETTINGS', patch: 'enabled' }],
     ['patch unknown key', { type: 'UPDATE_SETTINGS', patch: { contentMode: 'anime' } }],
     ['patch out of range', { type: 'UPDATE_SETTINGS', patch: { sharpness: 4 } }],
+    ['patch bad modelProfile', { type: 'UPDATE_SETTINGS', patch: { modelProfile: 'ultra' } }],
     ['patch non-integer quality', { type: 'UPDATE_SETTINGS', patch: { qualityLevel: 1.5 } }],
     ['patch bad host', { type: 'UPDATE_SETTINGS', patch: { siteOverrides: { 'a b': true } } }],
     ['telemetry bad video', { type: 'TELEMETRY_UPDATE', host: 'a.com', url: 'https://a.com', videos: [{ id: 'v1' }] }],

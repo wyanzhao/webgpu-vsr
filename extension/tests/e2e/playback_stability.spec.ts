@@ -21,8 +21,8 @@ test.describe('playback stability', () => {
     test.setTimeout(120000);
     const worker = await serviceWorker(context);
     for (const [level, model] of [
-      [1, 'rtx-vsr-low'],
-      [2, 'rtx-vsr-medium'],
+      [1, 'rtx-vsr-streaming-low'],
+      [2, 'rtx-vsr-streaming-medium'],
     ] as const) {
       await patchSettings(worker, { qualityLevel: level });
       const url = await servePage(context, `paced-${level}`, playerPage([{ id: 'a', width: 1600, height: 900, clip: 'clip_720p60.webm', loop: true }]));
@@ -50,7 +50,7 @@ test.describe('playback stability', () => {
     const url = await servePage(context, 'stalls', playerPage([{ id: 'a', width: 1280, height: 720, clip: 'clip_540p30.webm', loop: true }]));
     const { page, errors } = await openPage(context, url);
     const tabId = await tabIdFor(worker, url);
-    await waitForTelemetry(worker, tabId, (t) => t.presentedFrames > 30 && t.activeModel === 'rtx-vsr-medium');
+    await waitForTelemetry(worker, tabId, (t) => t.presentedFrames > 30 && t.activeModel === 'rtx-vsr-streaming-medium');
     for (let i = 0; i < 4; i++) {
       // page jank: the main thread (shared with the content script) is blocked while frames are in flight
       await page.evaluate(() => {
@@ -62,7 +62,7 @@ test.describe('playback stability', () => {
       await page.waitForTimeout(1500);
     }
     const end = await waitForTelemetry(worker, tabId, (t) => t.presentedFrames > 60);
-    expect([end.activeModel, end.pipelineInits]).toEqual(['rtx-vsr-medium', 1]);
+    expect([end.activeModel, end.pipelineInits]).toEqual(['rtx-vsr-streaming-medium', 1]);
     expect(errors).toEqual([]);
   });
 
@@ -95,7 +95,7 @@ test.describe('playback stability', () => {
     // Service-worker telemetry is up to ~1 s old at either end.
     expect(end.presentedFrames - start.presentedFrames).toBeGreaterThan(50 * (seconds - 2));
     expect(end.fps).toBeGreaterThan(50);
-    expect([end.activeModel, end.pipelineInits]).toEqual(['rtx-vsr-low', 1]);
+    expect([end.activeModel, end.pipelineInits]).toEqual(['rtx-vsr-streaming-low', 1]);
     expect((await onlyVideo(worker, tabId))?.state).toBe('active');
     expect(errors).toEqual([]);
   });

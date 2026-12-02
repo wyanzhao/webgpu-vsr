@@ -131,7 +131,7 @@ test.describe('GPU session overlay', () => {
     const tabId = await tabIdFor(worker, url);
 
     const t = await waitForTelemetry(worker, tabId, (tel) => tel.presentedFrames > 0);
-    expect([t.activeModel, t.inputWidth, t.inputHeight]).toEqual(['rtx-vsr-low', 960, 540]);
+    expect([t.activeModel, t.inputWidth, t.inputHeight]).toEqual(['rtx-vsr-streaming-low', 960, 540]);
     // 960x540 contained in 1200x900 -> 1200x675 content; target 1200x675 < internal 1920x1080 -> resample.
     expect([t.outputWidth, t.outputHeight]).toEqual([1200, 675]);
 
@@ -332,8 +332,8 @@ test.describe('GPU session overlay', () => {
     const hud = page.locator('#a .webgpu-vsr-hud');
     let lastInits = 0;
     for (const [level, model] of [
-      [2, 'rtx-vsr-medium'],
-      [1, 'rtx-vsr-low'],
+      [2, 'rtx-vsr-streaming-medium'],
+      [1, 'rtx-vsr-streaming-low'],
     ] as const) {
       await patchSettings(worker, { qualityLevel: level });
       const t = await waitForTelemetry(worker, tabId, (tel) => tel.activeModel === model && Number.isFinite(tel.gpuTimeMeanMs) && tel.gpuTimeMeanMs > 0 && Number.isFinite(tel.gpuTimeP95Ms) && tel.gpuTimeP95Ms > 0);
@@ -386,7 +386,7 @@ test.describe('GPU session overlay', () => {
 
     // Recovery (1 s backoff in gpuDeviceManager), then the same session and canvas present again.
     const after = await waitForTelemetry(worker, tabId, (tel) => tel.pipelineInits === before.pipelineInits + 1 && tel.presentedFrames > before.presentedFrames + 10);
-    expect(after.activeModel).toBe('rtx-vsr-low');
+    expect(after.activeModel).toBe('rtx-vsr-streaming-low');
     await expect.poll(() => pictureHidden(page)).toBe(true);
     expect(await page.evaluate(() => [document.querySelectorAll('canvas.webgpu-vsr-canvas').length, (document.querySelector('canvas.webgpu-vsr-canvas') as HTMLCanvasElement & { mark?: number }).mark])).toEqual([1, 1]);
     expect(errors).toEqual([]);

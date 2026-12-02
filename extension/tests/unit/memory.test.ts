@@ -7,7 +7,14 @@ import type { ModelId } from '../../src/pipeline/types';
 import { nodeBundle, nodeGpuContext } from '../harness/node_gpu';
 
 const MB = 1e6;
-const WEIGHT_BYTES: Record<ModelId, number> = { low: 884816, medium: 1687728 };
+const WEIGHT_BYTES: Record<ModelId, number> = {
+  low: 884816,
+  medium: 1687728,
+  'streaming-low': 884816,
+  'streaming-medium': 1687728,
+  'highbitrate-low': 884816,
+  'highbitrate-medium': 1687728,
+};
 
 describe('allocation plan', () => {
   it('lists every activation buffer of the aliasing plan', () => {

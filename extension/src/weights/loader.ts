@@ -155,10 +155,59 @@ export async function loadWeightBundle(model: ModelId, options: LoadOptions): Pr
   return createWeightBundle(model, manifest, bytes, options.verifyTensorDigests ?? true);
 }
 
+/**
+ * Repack every 4D KRSC `[K, R, S, C]` FP16 weight tensor in a bundle into K-inner
+ * `[K/4, C/4, R*S, 4_c, 4_k]` order (identical byte size and tensor offsets; biases
+ * and opaque payloads are copied verbatim). This lets shaders load 4 output-channel
+ * weights per `vec4<f16>` and accumulate with outer-product FMA across contiguous taps.
+ */
+export function packWeightBundleBytes(bundle: WeightBundle): ArrayBuffer {
+  const packed = bundle.bytes.slice(0);
+  const src16 = new Uint16Array(bundle.bytes);
+  const dst16 = new Uint16Array(packed);
+  for (const t of Object.values(bundle.manifest.tensors)) {
+    if (t.dtype !== 'float16' || !t.physical_shape || t.physical_shape.length !== 4) continue;
+    const [kDim, rDim, sDim, cDim] = t.physical_shape;
+    if (kDim % 4 !== 0 || cDim % 4 !== 0) {
+      throw new WeightValidationError(`cannot pack tensor with shape ${JSON.stringify(t.physical_shape)}`);
+    }
+    const base = t.offset / 2;
+    const rsDim = rDim * sDim;
+    const k4Dim = kDim / 4;
+    const c4Dim = cDim / 4;
+    for (let k4 = 0; k4 < k4Dim; k4++) {
+      const kBase = k4 * 4;
+      for (let c4 = 0; c4 < c4Dim; c4++) {
+        const cBase = c4 * 4;
+        for (let rs = 0; rs < rsDim; rs++) {
+          const dstGroup = base + (((k4 * c4Dim + c4) * rsDim + rs) * 16);
+          for (let dc = 0; dc < 4; dc++) {
+            const c = cBase + dc;
+            const dstOff = dstGroup + dc * 4;
+            dst16[dstOff] = src16[base + ((kBase * rsDim + rs) * cDim + c)];
+            dst16[dstOff + 1] = src16[base + (((kBase + 1) * rsDim + rs) * cDim + c)];
+            dst16[dstOff + 2] = src16[base + (((kBase + 2) * rsDim + rs) * cDim + c)];
+            dst16[dstOff + 3] = src16[base + (((kBase + 3) * rsDim + rs) * cDim + c)];
+          }
+        }
+      }
+    }
+  }
+  return packed;
+}
+
 /** Upload the whole bundle as a single STORAGE | COPY_DST buffer (`extraUsage` e.g. COPY_SRC for tests). */
 export function uploadWeightBundle(device: GPUDevice, bundle: WeightBundle, label = `weights-${bundle.model}`, extraUsage = 0): GPUBuffer {
   const buffer = device.createBuffer({ label, size: bundle.bytes.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extraUsage });
   device.queue.writeBuffer(buffer, 0, bundle.bytes);
+  return buffer;
+}
+
+/** Upload a K-inner packed copy of the weight bundle for outer-product FMA shaders. */
+export function uploadPackedWeightBundle(device: GPUDevice, bundle: WeightBundle, label = `weights-${bundle.model}-packed`, extraUsage = 0): GPUBuffer {
+  const packed = packWeightBundleBytes(bundle);
+  const buffer = device.createBuffer({ label, size: packed.byteLength, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | extraUsage });
+  device.queue.writeBuffer(buffer, 0, packed);
   return buffer;
 }
 

@@ -4,6 +4,7 @@ import {
   WeightValidationError,
   createWeightBundle,
   loadWeightBundle,
+  packWeightBundleBytes,
   sha256Hex,
   uploadWeightBundle,
   validateBundleStructure,
@@ -14,7 +15,7 @@ import { MODEL_CHANNELS, expectedTensors, tensorName, type WeightManifest } from
 import type { ModelId } from '../../src/pipeline/types';
 import { nodeGpuContext, readBack, readBundleFiles } from '../harness/node_gpu';
 
-const MODELS: ModelId[] = ['low', 'medium'];
+const MODELS: ModelId[] = ['low', 'medium', 'streaming-low', 'streaming-medium', 'highbitrate-low', 'highbitrate-medium'];
 
 function clone(model: ModelId): { manifest: WeightManifest; bytes: ArrayBuffer } {
   const { manifest, bytes } = readBundleFiles(model);
@@ -47,7 +48,7 @@ describe('shipped bundles', () => {
   for (const model of MODELS) {
     it(`${model}: validates, verifies SHA-256 and exposes typed views`, async () => {
       const { manifest, bytes } = readBundleFiles(model);
-      expect(bytes.byteLength).toBe(model === 'low' ? 884816 : 1687728);
+      expect(bytes.byteLength).toBe(model.endsWith('medium') ? 1687728 : 884816);
       const bundle = await createWeightBundle(model, manifest, bytes);
       expect(bundle.channels).toEqual(MODEL_CHANNELS[model]);
       // WebCrypto digest agrees with Node's independent implementation
@@ -156,5 +157,37 @@ describe('fetching and upload', () => {
     const back = await readBack(device, buf);
     expect(Buffer.from(back).equals(Buffer.from(new Uint8Array(bytes)))).toBe(true);
     buf.destroy();
+  });
+
+  it('packs 4D KRSC weights into [K/4, C/4, R*S, 4_c, 4_k] preserving offsets and biases', async () => {
+    const { manifest, bytes } = readBundleFiles('streaming-low');
+    const bundle = await createWeightBundle('streaming-low', manifest, bytes, false);
+    const packed = packWeightBundleBytes(bundle);
+    expect(packed.byteLength).toBe(bytes.byteLength);
+    const src16 = new Uint16Array(bytes);
+    const dst16 = new Uint16Array(packed);
+    for (const [layer, op] of [['rb0', '3x3_0'], ['sr', '1x1']] as const) {
+      const view = bundle.tensor(layer, 'weight', op);
+      const [kDim, rDim, sDim, cDim] = view.shape;
+      const rsDim = rDim * sDim;
+      const base = view.elementOffset;
+      for (let k = 0; k < kDim; k++) {
+        const k4 = k >> 2;
+        const dk = k & 3;
+        for (let rs = 0; rs < rsDim; rs++) {
+          for (let c = 0; c < cDim; c++) {
+            const c4 = c >> 2;
+            const dc = c & 3;
+            const orig = src16[base + (k * rsDim + rs) * cDim + c];
+            const got = dst16[base + (((k4 * (cDim / 4) + c4) * rsDim + rs) * 4 + dc) * 4 + dk];
+            expect(got).toBe(orig);
+          }
+        }
+      }
+    }
+    const bias = bundle.tensor('sr', 'bias', '1x1');
+    for (let i = 0; i < bias.shape[0]; i++) {
+      expect(dst16[bias.elementOffset + i]).toBe(src16[bias.elementOffset + i]);
+    }
   });
 });

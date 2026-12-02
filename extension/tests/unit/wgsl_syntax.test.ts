@@ -32,11 +32,12 @@ async function allSpecs(): Promise<Map<string, ShaderSpec>> {
       for (const source of SOURCES)
         for (const output of OUTPUTS)
           for (const fmt of FORMATS)
-            for (const fastFp16 of [false, true]) {
-              for (const step of buildVsrProgram(model, plan, (l, k, o) => vec4Offset(b.tensor(l, k, o)), source, output, fmt, true, false, true, fastFp16)) {
-                add(step.spec);
+            for (const fastFp16 of [false, true])
+              for (const packedWeights of [false, true]) {
+                for (const step of buildVsrProgram(model, plan, (l, k, o) => vec4Offset(b.tensor(l, k, o)), source, output, fmt, true, false, true, fastFp16, packedWeights)) {
+                  add(step.spec);
+                }
               }
-            }
     }
   }
   for (const output of OUTPUTS) for (const storageFormat of FORMATS) {

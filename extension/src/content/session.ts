@@ -26,7 +26,7 @@
 
 import { LOG_PREFIX, hasWebGpuApi } from '../shared/env';
 import type { SessionTelemetry } from '../shared/messages';
-import { QUALITY_PIPELINE_IDS, type QualityLevel, type UserSettings } from '../shared/settings';
+import { modelIdForSettings, type ModelProfile, type QualityLevel, type UserSettings } from '../shared/settings';
 import { GpuDeviceManager, WebGpuUnavailableError, configureCanvas, gpuDeviceManager } from '../pipeline/device';
 import { FrameRing, type FrameSlot } from '../pipeline/ring';
 import { TimingTracker } from '../pipeline/timing';
@@ -42,20 +42,18 @@ import type { VideoSessionContext, VideoSessionFactory, VideoSessionHandle } fro
 // Pure policy helpers
 // ---------------------------------------------------------------------------------------------
 
-/** settings.qualityLevel -> pipeline tier. */
+/** settings.qualityLevel -> standard pipeline tier. */
 export const QUALITY_TIERS: Readonly<Record<QualityLevel, QualityTier>> = Object.freeze({
   1: 'low',
   2: 'medium',
 });
 
-const TIER_LEVEL: Readonly<Record<QualityTier, QualityLevel>> = Object.freeze({ low: 1, medium: 2 });
-
-export function requestedTier(settings: Pick<UserSettings, 'qualityLevel'>): QualityTier {
-  return QUALITY_TIERS[settings.qualityLevel];
+export function requestedTier(settings: Pick<UserSettings, 'qualityLevel'> & { modelProfile?: ModelProfile }): QualityTier {
+  return modelIdForSettings(settings.qualityLevel, settings.modelProfile ?? 'standard');
 }
 
 export function pipelineIdForTier(tier: QualityTier, fastFp16 = false): string {
-  return `${QUALITY_PIPELINE_IDS[TIER_LEVEL[tier]]}${fastFp16 ? '-fp16' : ''}`;
+  return `rtx-vsr-${tier}${fastFp16 ? '-fp16' : ''}`;
 }
 
 export type FrameErrorKind = 'tainted' | 'unavailable' | 'fatal';
@@ -322,7 +320,11 @@ export class VideoSRSession implements VideoSessionHandle {
       this.pipeline?.impl.setSharpness(settings.sharpness);
       this.kick();
     }
-    if (settings.qualityLevel !== previous.qualityLevel || settings.fastFp16 !== previous.fastFp16) {
+    if (
+      settings.qualityLevel !== previous.qualityLevel ||
+      settings.modelProfile !== previous.modelProfile ||
+      settings.fastFp16 !== previous.fastFp16
+    ) {
       const tier = requestedTier(settings);
       this.timing.reset(tier);
       if (this.pendingSpec && (this.pendingSpec.tier !== tier || this.pendingSpec.fastFp16 !== settings.fastFp16)) {

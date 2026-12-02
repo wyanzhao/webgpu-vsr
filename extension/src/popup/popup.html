@@ -43,6 +43,17 @@
 
   <section class="group" aria-label="Picture">
     <div class="row">
+      <label class="row-label" for="model-profile">
+        <span class="row-title">Model</span>
+        <span id="model-profile-sub" class="row-sub">VSR 1.3 tuned for YouTube / Bilibili streams</span>
+      </label>
+      <select id="model-profile" class="select">
+        <option value="streaming">Streaming (VSR 1.3)</option>
+        <option value="highbitrate">High-Bitrate (VSR 1.3)</option>
+        <option value="standard">Standard (Classic)</option>
+      </select>
+    </div>
+    <div class="row">
       <label class="row-label" for="quality">
         <span class="row-title">Quality</span>
         <span id="quality-sub" class="row-sub">Folded U-Net, 2x internal</span>
@@ -55,7 +66,7 @@
     <div class="row">
       <label class="row-label" for="fast-fp16">
         <span class="row-title">Fast FP16</span>
-        <span class="row-sub">Native FP16 compute (~10–20% faster, visually identical)</span>
+        <span class="row-sub">Native FP16 compute (faster, visually identical)</span>
       </label>
       <input id="fast-fp16" class="switch" type="checkbox" role="switch" />
     </div>

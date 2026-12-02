@@ -41,6 +41,20 @@ export interface WeightManifest {
 export const MODEL_CHANNELS: Record<ModelId, readonly number[]> = {
   low: [16, 32, 32, 64, 64],
   medium: [32, 64, 64, 64, 64],
+  'streaming-low': [16, 32, 32, 64, 64],
+  'streaming-medium': [32, 64, 64, 64, 64],
+  'highbitrate-low': [16, 32, 32, 64, 64],
+  'highbitrate-medium': [32, 64, 64, 64, 64],
+};
+
+/** Internal NVIDIA Flatten_DLPP tensor-name prefix for each bundled model. */
+export const MODEL_TENSOR_PREFIX: Record<ModelId, string> = {
+  low: 'Flatten_DLPP_low_2x',
+  medium: 'Flatten_DLPP_medium_2x',
+  'streaming-low': 'Flatten_DLPP_broadcast_low_2x',
+  'streaming-medium': 'Flatten_DLPP_broadcast_medium_2x',
+  'highbitrate-low': 'Flatten_DLPP_lossless_low_2x',
+  'highbitrate-medium': 'Flatten_DLPP_lossless_medium_2x',
 };
 
 /** Channels of the folded input F (2x2 space-to-depth of half4). */
@@ -50,7 +64,7 @@ export const HEAD_HIDDEN = 64;
 export const HEAD_OUT = 48;
 
 export function tensorName(model: ModelId, layer: LayerName, kind: TensorKind, op: TensorOp): string {
-  return `Flatten_DLPP_${model}_2x_${layer}_${kind}_${op}`;
+  return `${MODEL_TENSOR_PREFIX[model]}_${layer}_${kind}_${op}`;
 }
 
 export interface ExpectedTensor {

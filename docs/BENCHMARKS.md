@@ -6,6 +6,47 @@ resolutions. Model operation counts and allocation accounting are identified sep
 Basic and Quality 0 measurements predate the removal of the filter pipeline.
 Commit `7de0d1c` contains the historical Basic A/B tests.
 
+## Roofline packed outer-product FMA pass and VSR 1.3 models
+
+All 4D KRSC weight tensors (`[K, R, S, C]`) are repacked on upload into K-inner
+`[K/4, C/4, R*S, 4_c, 4_k]` order (identical byte size and offsets). Convolutions switch
+from horizontal `dot()` reductions to interleaved `vec4` outer-product FMA with a 2-row
+compact-`f16` sliding register cache (16 vs 36 shared-memory loads per `c4`), deferred
+cooperative `1x1` skip-projection staging (`PROJ` reuses `tile[]` after the 3x3 pass),
+6 KB threadgroup-memory chunking for high Apple Silicon occupancy, and uniform-simdgroup
+tiling (`16x8` / `16x4` at `kb=4` for Exact F32 and upsample CSE; `4x2` wide-pixel `16x8`
+at `kb=4` for Fast FP16 standard 3x3). The SR head aliases `dtile` and `hrow` in
+workgroup memory, uses 8x4 feature tiles for both Low and Medium, and maps Phase 2 to
+1 feature pixel × 1 row phase × 4 `dx` columns (`vec4`) per thread across all 128 threads.
+
+Measured on Apple M5 Max (40-core GPU) with Playwright Chromium (`tests/e2e/gpu_bench.spec.ts`,
+200 frames after 40 warmup frames, 3 frames in flight, WebGPU timestamp queries):
+
+| Source → target | Model | Exact F32 median / p95 (ms) | Fast FP16 median / p95 (ms) | Paired packed vs unpacked (F32 / FP16) |
+|---|---|---:|---:|---:|
+| 960x540 → 1920x1080 (direct) | Low | 1.349 / 1.379 | 0.991 / 1.014 | -12.5% / -27.3% |
+| 960x540 → 1920x1080 (direct) | Medium | 3.323 / 3.356 | 2.378 / 2.411 | -13.8% / -21.4% |
+| 1280x720 → 1920x1080 (resample) | Low | 2.248 / 2.269 | 1.638 / 1.662 | — |
+| 1280x720 → 1920x1080 (resample) | Medium | 5.816 / 5.844 | 4.037 / 4.156 | — |
+| 1280x720 → 2560x1440 (direct) | Low | 2.164 / 2.191 | 1.550 / 1.575 | — |
+| 1280x720 → 2560x1440 (direct) | Medium | 5.735 / 5.777 | 4.225 / 4.356 | — |
+| 1920x1080 → 3840x2160 (direct) | Low | 4.487 / 4.634 | 3.454 / 3.546 | -12.5% / -21.2% |
+| 1920x1080 → 3840x2160 (direct) | Medium | 13.101 / 13.298 | 9.662 / 9.815 | -14.6% / -22.2% |
+
+All 17 GPU parity tests pass on both Chromium and Playwright WebKit (`npm run test:e2e:safari`),
+including the 147,456-value bit-exact SR head oracle, all 44 per-layer real-weight checks,
+all four VSR 1.3 folded bundles (`streaming-low`, `streaming-medium`, `highbitrate-low`,
+`highbitrate-medium`), and Fast FP16 within ±1 LSB and ≥61 dB PSNR-Y at both small (`128x96`)
+and large (`384x256`, exercising `widePx`) sizes.
+
+```sh
+cd extension
+npm run build:harness
+npx playwright test tests/e2e/gpu_parity.spec.ts
+npx playwright test tests/e2e/gpu_bench.spec.ts -g 'production path GPU time per frame|Packed weights A/B'
+npm run test:e2e:safari
+```
+
 ## Lossless kernel and tiling pass (direct-tile, upsample CSE, compact 8x4, DX-half head)
 
 Across all resolutions, compact convolution tiling uses 8x4 spatial tiles with 4 output

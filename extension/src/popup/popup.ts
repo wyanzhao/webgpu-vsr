@@ -12,11 +12,14 @@
 import { LOG_PREFIX, httpHostname } from '../shared/env';
 import { sendRequest, type TabState, type VideoReport } from '../shared/messages';
 import {
+  MODEL_PROFILE_LABELS,
   QUALITY_LABELS,
+  coerceModelProfile,
   coerceQualityLevel,
   loadSettings,
   siteOverrideFor,
   watchSettings,
+  type ModelProfile,
   type SettingsPatch,
   type UserSettings,
 } from '../shared/settings';
@@ -33,6 +36,8 @@ const ui = {
   site: $<HTMLInputElement>('site-enabled'),
   siteHost: $<HTMLSpanElement>('site-host'),
   hud: $<HTMLInputElement>('hud'),
+  modelProfile: $<HTMLSelectElement>('model-profile'),
+  modelProfileSub: $<HTMLSpanElement>('model-profile-sub'),
   quality: $<HTMLSelectElement>('quality'),
   qualitySub: $<HTMLSpanElement>('quality-sub'),
   fastFp16: $<HTMLInputElement>('fast-fp16'),
@@ -45,6 +50,12 @@ const ui = {
 const QUALITY_SUBTITLES: Record<UserSettings['qualityLevel'], string> = {
   1: 'Folded U-Net (16-64 ch), 2x internal',
   2: 'Folded U-Net (32-64 ch), 2x internal',
+};
+
+const MODEL_PROFILE_SUBTITLES: Record<ModelProfile, string> = {
+  streaming: 'VSR 1.3 tuned for YouTube / Bilibili streams',
+  highbitrate: 'VSR 1.3 detail-preserving for high-bitrate video',
+  standard: 'Classic RTX VSR balanced reconstruction',
 };
 
 let settings: UserSettings | null = null;
@@ -137,6 +148,9 @@ function render(): void {
     ui.site.disabled = h === null;
     ui.site.checked = h === null ? false : siteOverrideFor(settings, h) !== false;
     ui.siteHost.textContent = h ?? 'No website in this tab';
+    ui.modelProfile.value = settings.modelProfile;
+    ui.modelProfile.title = MODEL_PROFILE_LABELS[settings.modelProfile];
+    ui.modelProfileSub.textContent = MODEL_PROFILE_SUBTITLES[settings.modelProfile];
     ui.quality.value = String(settings.qualityLevel);
     ui.quality.title = QUALITY_LABELS[settings.qualityLevel];
     ui.qualitySub.textContent = QUALITY_SUBTITLES[settings.qualityLevel];
@@ -228,6 +242,10 @@ function bind(): void {
   ui.site.addEventListener('change', () => {
     const h = host();
     if (h) void update({ siteOverrides: { [h]: ui.site.checked } });
+  });
+  ui.modelProfile.addEventListener('change', () => {
+    const p = coerceModelProfile(ui.modelProfile.value);
+    if (p !== null) void update({ modelProfile: p });
   });
   ui.quality.addEventListener('change', () => {
     const q = coerceQualityLevel(Number(ui.quality.value));

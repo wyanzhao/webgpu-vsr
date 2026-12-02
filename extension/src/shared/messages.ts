@@ -156,6 +156,7 @@ export function isUserSettings(v: unknown): v is UserSettings {
   if (!isRecord(v)) return false;
   if (typeof v.enabled !== 'boolean' || typeof v.hudEnabled !== 'boolean' || typeof v.fastFp16 !== 'boolean') return false;
   if (v.qualityLevel !== 1 && v.qualityLevel !== 2) return false;
+  if (v.modelProfile !== 'streaming' && v.modelProfile !== 'highbitrate' && v.modelProfile !== 'standard') return false;
   if (typeof v.sharpness !== 'number' || !(v.sharpness >= 0 && v.sharpness <= 1)) return false;
   if (!isRecord(v.siteOverrides)) return false;
   return Object.values(v.siteOverrides).every((x) => typeof x === 'boolean');
@@ -267,7 +268,7 @@ export function isExtensionMessage(v: unknown): v is ExtensionMessage {
 /** Key order used by sanitizeSettingsPatch, so a valid patch compares equal to its clean form. */
 function normalizePatchForCompare(patch: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const key of ['enabled', 'qualityLevel', 'sharpness', 'hudEnabled', 'fastFp16', 'siteOverrides']) {
+  for (const key of ['enabled', 'qualityLevel', 'modelProfile', 'sharpness', 'hudEnabled', 'fastFp16', 'siteOverrides']) {
     if (key in patch) out[key] = patch[key];
   }
   if (Object.keys(patch).some((k) => !(k in out))) out.__unknown = true;

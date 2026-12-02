@@ -23,9 +23,9 @@ import {
   type ResampleSpec,
   type ShaderSpec,
 } from './shader_source';
-import type { FrameSource, FrameTarget, ModelId, OutputKind, SRComputePipeline, SourceKind } from './types';
+import { modelSizeOf, type FrameSource, type FrameTarget, type ModelId, type OutputKind, type SRComputePipeline, type SourceKind } from './types';
 import { FOLD_CHANNELS, MODEL_CHANNELS, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
-import { loadWeightBundle, uploadWeightBundle, vec4Offset } from '../weights/loader';
+import { loadWeightBundle, uploadPackedWeightBundle, uploadWeightBundle, vec4Offset } from '../weights/loader';
 import { cubicProductTable, cubicWeightTable } from './cubic_weights';
 import { isDirectOutput } from './geometry';
 
@@ -48,6 +48,8 @@ export interface VsrPipelineOptions {
   cubicProducts?: boolean;
   /** Optional fast native-FP16 mode (approx. 10-20% faster, visually identical; off by default). */
   fastFp16?: boolean;
+  /** Use false for an A/B comparison against the unpacked KRSC dot-product kernels. */
+  packedWeights?: boolean;
 }
 
 /** Base URL of the bundled weights: the extension origin when running inside Chrome. */
@@ -138,8 +140,10 @@ export class VsrPipeline implements SRComputePipeline {
       this.bundle = await this.weightLoader!();
       if (this.bundle.model !== this.model) throw new Error(`weights are for '${this.bundle.model}', pipeline is '${this.model}'`);
     }
+    const packedWeights = this.options.packedWeights !== false;
     if (!this.weightBuffer) {
-      this.weightBuffer = this.weightLedger.adopt(uploadWeightBundle(device, this.bundle), `weights-${this.model}`);
+      const upload = packedWeights ? uploadPackedWeightBundle : uploadWeightBundle;
+      this.weightBuffer = this.weightLedger.adopt(upload(device, this.bundle), `weights-${this.model}`);
     }
     const direct = isDirectOutput(inWidth, inHeight, outWidth, outHeight);
     const products = !direct && this.options.cubicProducts !== false
@@ -172,6 +176,7 @@ export class VsrPipeline implements SRComputePipeline {
       !!products,
       this.options.optimizedKernels,
       this.options.fastFp16,
+      packedWeights,
     );
     const headSlot = steps.length - (plan.direct ? 1 : 2);
     const head = steps[headSlot];
@@ -251,6 +256,30 @@ export class VsrPipeline implements SRComputePipeline {
       if (step.label === stopAfter) break;
     }
     pass.end();
+  }
+
+  /** Record each dispatch in its own compute pass with a timestamp pair (profiling only). */
+  encodeProfiledFrame(
+    encoder: GPUCommandEncoder,
+    source: FrameSource,
+    target: FrameTarget,
+    querySet: GPUQuerySet,
+  ): void {
+    const device = this.device;
+    if (!device || !this.plan || !this.steps.length) throw new Error('VsrPipeline.encodeProfiledFrame before initialize');
+    const frame = this.buffers.get('frame')!;
+    for (let i = 0; i < this.steps.length; i++) {
+      const step = this.steps[i];
+      const bindGroup = step.bindGroup ?? this.frameBindGroup(step, source, target, frame);
+      const pass = encoder.beginComputePass({
+        label: step.label,
+        timestampWrites: { querySet, beginningOfPassWriteIndex: 2 * i, endOfPassWriteIndex: 2 * i + 1 },
+      });
+      pass.setPipeline(step.pipeline);
+      pass.setBindGroup(0, bindGroup);
+      pass.dispatchWorkgroups(step.groups[0], step.groups[1]);
+      pass.end();
+    }
   }
 
   setSharpness(sharpness: number): void {
@@ -359,6 +388,7 @@ export function buildVsrProgram(
   cubicProducts = false,
   optimizedKernels = true,
   fastFp16 = false,
+  packedWeights = true,
 ): VsrStep[] {
   const K = MODEL_CHANNELS[model];
   const L = plan.levels;
@@ -378,15 +408,16 @@ export function buildVsrProgram(
     op3: TensorOp,
     buffers: BufferRef[],
   ) => {
-    const t = convTiling(spec.k, spec.proj?.cin ?? 0, L[outLevel].width * L[outLevel].height, compactModel, fastFp16);
+    const t = convTiling(spec.k, spec.proj?.cin ?? 0, L[outLevel].width * L[outLevel].height, compactModel, fastFp16, packedWeights, spec.upsample);
     const tileIn = spec.upsample ? { w: t.tx / 2, h: t.ty / 2 } : { w: t.tx, h: t.ty };
     const full: ConvSpec = {
       kind: 'conv',
       ...spec,
       upsampleCse: spec.upsample && t.kb <= 8 ? true : undefined,
       fastFp16: fastFp16 || undefined,
+      packedWeights: packedWeights || undefined,
       ...t,
-      cch: convChunk(spec.cin, tileIn.w, tileIn.h),
+      cch: convChunk(spec.cin, tileIn.w, tileIn.h, packedWeights ? 6144 : 16384),
     };
     const params: LayerParamsData = {
       inW: L[inLevel].width,
@@ -486,9 +517,21 @@ export function buildVsrProgram(
     );
   }
   const headOutput: OutputKind = plan.direct ? output : 'buffer';
-  const headHtx = optimizedKernels ? (model === 'low' ? 8 : 4) : 8;
+  const headHtx = optimizedKernels ? (packedWeights || modelSizeOf(model) === 'low' ? 8 : 4) : 8;
   const headHty = optimizedKernels ? 4 : 8;
-  const head: HeadSpec = { kind: 'head', k0: K[0], featStride: cs[0], htx: headHtx, hty: headHty, source, output: headOutput, storageFormat, optimized: optimizedKernels, fastFp16: fastFp16 || undefined };
+  const head: HeadSpec = {
+    kind: 'head',
+    k0: K[0],
+    featStride: cs[0],
+    htx: headHtx,
+    hty: headHty,
+    source,
+    output: headOutput,
+    storageFormat,
+    optimized: optimizedKernels,
+    fastFp16: fastFp16 || undefined,
+    packedWeights: packedWeights || undefined,
+  };
   steps.push({
     label: 'head',
     spec: head,

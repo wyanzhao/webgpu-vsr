@@ -38,11 +38,12 @@ async function storedSettings(worker: Worker): Promise<unknown> {
   return worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings);
 }
 
-const EXPECTED = { enabled: false, qualityLevel: 2, sharpness: 0.8, hudEnabled: true, fastFp16: true, siteOverrides: { localhost: false } };
+const EXPECTED = { enabled: false, qualityLevel: 2, modelProfile: 'highbitrate', sharpness: 0.8, hudEnabled: true, fastFp16: true, siteOverrides: { localhost: false } };
 
 async function expectPopupShows(page: Page): Promise<void> {
   await expect(page.locator('#enabled')).not.toBeChecked();
   await expect(page.locator('#quality')).toHaveValue('2');
+  await expect(page.locator('#model-profile')).toHaveValue('highbitrate');
   await expect(page.locator('#sharpness')).toHaveValue('0.8');
   await expect(page.locator('#sharpness-value')).toHaveText('0.80');
   await expect(page.locator('#hud')).toBeChecked();
@@ -69,6 +70,8 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     // Each control round-trips through the service worker into storage.
     await popup.locator('#quality').selectOption('2');
     await expect.poll(async () => ((await storedSettings(worker)) as { qualityLevel: number }).qualityLevel).toBe(2);
+    await popup.locator('#model-profile').selectOption('highbitrate');
+    await expect.poll(async () => ((await storedSettings(worker)) as { modelProfile: string }).modelProfile).toBe('highbitrate');
     await popup.locator('#sharpness').fill('0.8');
     await expect.poll(async () => ((await storedSettings(worker)) as { sharpness: number }).sharpness).toBe(0.8);
     await popup.locator('#hud').click();

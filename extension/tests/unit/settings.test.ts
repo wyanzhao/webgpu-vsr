@@ -5,11 +5,13 @@ import {
   SETTINGS_STORAGE_KEY,
   SerialQueue,
   applySettingsPatch,
+  coerceModelProfile,
   coerceQualityLevel,
   coerceSharpness,
   defaultSettings,
   initializeSettings,
   loadSettings,
+  modelIdForSettings,
   normalizeHostname,
   sanitizeSettings,
   sanitizeSettingsPatch,
@@ -43,6 +45,7 @@ describe('defaults', () => {
     expect({ ...DEFAULT_SETTINGS, siteOverrides: { ...DEFAULT_SETTINGS.siteOverrides } }).toEqual({
       enabled: true,
       qualityLevel: 1,
+      modelProfile: 'streaming',
       sharpness: 0.25,
       hudEnabled: false,
       fastFp16: false,
@@ -69,6 +72,20 @@ describe('field coercion', () => {
     expect(coerceQualityLevel('2')).toBeNull();
     expect(coerceQualityLevel(Number.NaN)).toBeNull();
     expect(coerceQualityLevel(Infinity)).toBeNull();
+  });
+
+  it('modelProfile: accepts known profiles and rejects unknown values', () => {
+    expect(coerceModelProfile('streaming')).toBe('streaming');
+    expect(coerceModelProfile('highbitrate')).toBe('highbitrate');
+    expect(coerceModelProfile('standard')).toBe('standard');
+    expect(coerceModelProfile('broadcast')).toBeNull();
+    expect(coerceModelProfile(1)).toBeNull();
+    expect(modelIdForSettings(1, 'streaming')).toBe('streaming-low');
+    expect(modelIdForSettings(2, 'streaming')).toBe('streaming-medium');
+    expect(modelIdForSettings(1, 'highbitrate')).toBe('highbitrate-low');
+    expect(modelIdForSettings(2, 'highbitrate')).toBe('highbitrate-medium');
+    expect(modelIdForSettings(1, 'standard')).toBe('low');
+    expect(modelIdForSettings(2, 'standard')).toBe('medium');
   });
 
   it('sharpness: clamps to [0,1], rejects non-finite', () => {
@@ -108,6 +125,7 @@ describe('sanitizeSettings', () => {
     expect(s).toEqual({
       enabled: false,
       qualityLevel: 1,
+      modelProfile: 'streaming',
       sharpness: 1,
       hudEnabled: false,
       fastFp16: false,

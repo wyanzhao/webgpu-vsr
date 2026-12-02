@@ -677,7 +677,7 @@ describe('VideoSRSession: validated first frame', () => {
       expect(r.frame()).toBe(true);
       await flush();
       expect(r.pipes).toHaveLength(2);
-      expect(r.pipes[1]!.tier).toBe('medium');
+      expect(r.pipes[1]!.tier).toBe('streaming-medium');
       r.settings.current = { ...r.settings.current, qualityLevel: 1 };
       r.session.updateSettings(r.settings.current);
       rejectMedium(new Error('obsolete medium build failed'));
@@ -689,7 +689,7 @@ describe('VideoSRSession: validated first frame', () => {
       r.device.completeAll();
       await flush();
       expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
-      expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-low');
+      expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-streaming-low');
     } finally {
       initialize?.mockRestore();
       r.session.destroy();
@@ -701,7 +701,7 @@ describe('VideoSRSession: validated first frame', () => {
     let initialize: ReturnType<typeof vi.spyOn> | undefined;
     try {
       await startSession(r);
-      expect(r.pipes[0]!.tier).toBe('low');
+      expect(r.pipes[0]!.tier).toBe('streaming-low');
       expect(r.frame()).toBe(true);
       expect(r.frame()).toBe(true);
       expect(r.device.submits).toBe(3);
@@ -717,7 +717,7 @@ describe('VideoSRSession: validated first frame', () => {
       await flush();
       expect(r.pipes).toHaveLength(2);
       expect(r.pipes[0]!.executed).toBe(4);
-      expect(r.pipes[1]!.tier).toBe('medium');
+      expect(r.pipes[1]!.tier).toBe('streaming-medium');
       expect(r.pipes[1]!.executed).toBe(0);
       expect(r.device.submits).toBe(4);
       releaseMedium();
@@ -1154,7 +1154,7 @@ describe('VideoSRSession: validated first frame', () => {
     expect(r.video.objectPositionWrites).toEqual([]);
     release({ message: 'Invalid BindGroup' });
     await flush();
-    expect(r.calls.errors).toEqual(['GPU error in rtx-vsr-low: Invalid BindGroup']);
+    expect(r.calls.errors).toEqual(['GPU error in rtx-vsr-streaming-low: Invalid BindGroup']);
     expect(r.video.objectPositionWrites).toEqual([]);
     expect(r.video.style.getPropertyValue('object-position')).toBe('40% 60%');
     expect(r.calls.active).toBe(0);
@@ -1173,7 +1173,7 @@ describe('VideoSRSession: validated first frame', () => {
     r.tick(16);
     expect(r.frame()).toBe(true);
     await flush();
-    expect(r.calls.errors).toEqual(['GPU error in rtx-vsr-low: Out of memory']);
+    expect(r.calls.errors).toEqual(['GPU error in rtx-vsr-streaming-low: Out of memory']);
     expect(r.video.style.getPropertyValue('object-position')).toBe('40% 60%');
     expect(r.video.callback).toBeNull();
     r.session.destroy();
@@ -1364,12 +1364,12 @@ describe('VideoSRSession: sharpness setting', () => {
     r.session.destroy();
   });
 
-  it('hot-swaps the pipeline without hiding glitches when fastFp16 is toggled', async () => {
-    const r = rig({ qualityLevel: 2, fastFp16: false });
+  it('hot-swaps the pipeline without hiding glitches when fastFp16 or modelProfile is changed', async () => {
+    const r = rig({ qualityLevel: 2, modelProfile: 'streaming', fastFp16: false });
     await startSession(r);
     expect(r.pipes).toHaveLength(1);
     expect(r.pipes[0]!.fastFp16).toBe(false);
-    expect(r.pipes[0]!.id).toBe('rtx-vsr-medium');
+    expect(r.pipes[0]!.id).toBe('rtx-vsr-streaming-medium');
     r.device.completeAll();
     await flush();
 
@@ -1381,19 +1381,33 @@ describe('VideoSRSession: sharpness setting', () => {
     await flush();
     expect(r.pipes).toHaveLength(2);
     expect(r.pipes[1]!.fastFp16).toBe(true);
-    expect(r.pipes[1]!.id).toBe('rtx-vsr-medium-fp16');
+    expect(r.pipes[1]!.id).toBe('rtx-vsr-streaming-medium-fp16');
     expect(r.pipes[0]!.destroyed).toBe(true);
-    expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-medium-fp16');
+    expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-streaming-medium-fp16');
 
-    // Toggle back off: rebuilds exact f32 pipeline.
-    r.settings.current = { ...r.settings.current, fastFp16: false };
+    // Switch modelProfile to highbitrate: rebuilds seamlessly with highbitrate-medium-fp16.
+    r.settings.current = { ...r.settings.current, modelProfile: 'highbitrate' };
     r.session.updateSettings(r.settings.current);
     r.tick(600);
     r.frame();
     await flush();
     expect(r.pipes).toHaveLength(3);
-    expect(r.pipes[2]!.fastFp16).toBe(false);
-    expect(r.pipes[2]!.id).toBe('rtx-vsr-medium');
+    expect(r.pipes[2]!.tier).toBe('highbitrate-medium');
+    expect(r.pipes[2]!.id).toBe('rtx-vsr-highbitrate-medium-fp16');
+    expect(r.pipes[1]!.destroyed).toBe(true);
+    expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-highbitrate-medium-fp16');
+    r.device.completeAll();
+    await flush();
+
+    // Switch to standard + exact f32: rebuilds exact standard medium pipeline.
+    r.settings.current = { ...r.settings.current, modelProfile: 'standard', fastFp16: false };
+    r.session.updateSettings(r.settings.current);
+    r.tick(600);
+    r.frame();
+    await flush();
+    expect(r.pipes).toHaveLength(4);
+    expect(r.pipes[3]!.fastFp16).toBe(false);
+    expect(r.pipes[3]!.id).toBe('rtx-vsr-medium');
     expect(r.calls.telemetry.at(-1)?.activeModel).toBe('rtx-vsr-medium');
     r.session.destroy();
   });
@@ -1405,8 +1419,8 @@ describe('VideoSRSession: sharpness setting', () => {
 
 describe('VideoSRSession: no frame-budget limit', () => {
   it.each([
-    [2, 'medium', 'rtx-vsr-medium'],
-    [1, 'low', 'rtx-vsr-low'],
+    [2, 'streaming-medium', 'rtx-vsr-streaming-medium'],
+    [1, 'streaming-low', 'rtx-vsr-streaming-low'],
   ] as const)('keeps %s active through sustained slow completions and repeated ring-full drops', async (qualityLevel, tier, modelId) => {
     const r = rig({ qualityLevel });
     try {

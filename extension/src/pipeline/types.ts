@@ -5,7 +5,20 @@
  * extra members below are additive.
  */
 
-export type ModelId = 'low' | 'medium';
+export type ModelSize = 'low' | 'medium';
+
+export type ModelId =
+  | 'low'
+  | 'medium'
+  | 'streaming-low'
+  | 'streaming-medium'
+  | 'highbitrate-low'
+  | 'highbitrate-medium';
+
+/** Architectural size family of a folded model (low: 16..64 ch, medium: 32..64 ch). */
+export function modelSizeOf(model: ModelId): ModelSize {
+  return model.endsWith('medium') ? 'medium' : 'low';
+}
 
 /**
  * Stored SR-head baseline coefficients at scale 2 (constructor constant bank 0x628,

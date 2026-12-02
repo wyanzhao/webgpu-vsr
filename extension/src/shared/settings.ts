@@ -7,16 +7,29 @@
  * every read goes through {@link sanitizeSettings}.
  */
 
+import type { ModelId } from '../pipeline/types';
+
 /** 1 = RTX VSR Low, 2 = RTX VSR Medium. Stored quality 0 migrates to Low. */
 export type QualityLevel = 1 | 2;
+
+/**
+ * NVIDIA VideoFX 1.3 VSR model profile:
+ * - 'streaming': VSR 1.3 StreamingSR (broadcast_*), tuned for compressed YouTube/Bilibili streams
+ * - 'highbitrate': VSR 1.3 HighBitrate (lossless_*), preserves fine texture on clean/high-bitrate streams
+ * - 'standard': Classic RTX VSR (low/medium)
+ */
+export type ModelProfile = 'streaming' | 'highbitrate' | 'standard';
+
+export const MODEL_PROFILES: readonly ModelProfile[] = Object.freeze(['streaming', 'highbitrate', 'standard']);
 
 export interface UserSettings {
   enabled: boolean;
   qualityLevel: QualityLevel;
+  modelProfile: ModelProfile;
   /** Residual gain control in [0, 1]; 0.5 is the network's native output (gain 2*sharpness). */
   sharpness: number;
   hudEnabled: boolean;
-  /** Optional native FP16 kernel mode (~10-20% faster, visually identical; exact f32 when false). */
+  /** Optional native FP16 kernel mode (faster, visually identical; exact f32 when false). */
   fastFp16: boolean;
   /** Per-hostname explicit enable (true) / disable (false). Absent = follow the site rule. */
   siteOverrides: Record<string, boolean>;
@@ -29,6 +42,7 @@ export interface UserSettings {
 export interface SettingsPatch {
   enabled?: boolean;
   qualityLevel?: QualityLevel;
+  modelProfile?: ModelProfile;
   sharpness?: number;
   hudEnabled?: boolean;
   fastFp16?: boolean;
@@ -40,6 +54,7 @@ export const SETTINGS_STORAGE_KEY = 'settings';
 export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   enabled: true,
   qualityLevel: 1,
+  modelProfile: 'streaming',
   sharpness: 0.25,
   hudEnabled: false,
   fastFp16: false,
@@ -54,11 +69,23 @@ export const QUALITY_LABELS: Readonly<Record<QualityLevel, string>> = Object.fre
   2: 'RTX VSR Medium',
 });
 
-/** Model / pipeline identifier used by the GPU pipelines for each quality level. */
+export const MODEL_PROFILE_LABELS: Readonly<Record<ModelProfile, string>> = Object.freeze({
+  streaming: 'Streaming (VSR 1.3)',
+  highbitrate: 'High-Bitrate (VSR 1.3)',
+  standard: 'Standard (Classic)',
+});
+
+/** Model / pipeline identifier used by the GPU pipelines for each quality level (standard profile). */
 export const QUALITY_PIPELINE_IDS: Readonly<Record<QualityLevel, string>> = Object.freeze({
   1: 'rtx-vsr-low',
   2: 'rtx-vsr-medium',
 });
+
+export function modelIdForSettings(qualityLevel: QualityLevel, profile: ModelProfile): ModelId {
+  const size = qualityLevel === 2 ? 'medium' : 'low';
+  if (profile === 'standard') return size;
+  return `${profile}-${size}` as ModelId;
+}
 
 export function defaultSettings(): UserSettings {
   return { ...DEFAULT_SETTINGS, siteOverrides: {} };
@@ -89,6 +116,12 @@ export function coerceQualityLevel(value: unknown): QualityLevel | null {
   return q as QualityLevel;
 }
 
+/** Validates a model profile string; returns null for unknown or non-string values. */
+export function coerceModelProfile(value: unknown): ModelProfile | null {
+  if (value === 'streaming' || value === 'highbitrate' || value === 'standard') return value;
+  return null;
+}
+
 /** Clamps sharpness into [0, 1]; non-finite or non-number -> null. */
 export function coerceSharpness(value: unknown): number | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
@@ -116,6 +149,7 @@ export function sanitizeSettings(raw: unknown): UserSettings {
   return {
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled,
     qualityLevel: coerceQualityLevel(raw.qualityLevel) ?? base.qualityLevel,
+    modelProfile: coerceModelProfile(raw.modelProfile) ?? base.modelProfile,
     sharpness: coerceSharpness(raw.sharpness) ?? base.sharpness,
     hudEnabled: typeof raw.hudEnabled === 'boolean' ? raw.hudEnabled : base.hudEnabled,
     fastFp16: typeof raw.fastFp16 === 'boolean' ? raw.fastFp16 : base.fastFp16,
@@ -133,6 +167,8 @@ export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
   if (typeof raw.enabled === 'boolean') patch.enabled = raw.enabled;
   const q = coerceQualityLevel(raw.qualityLevel);
   if (q !== null) patch.qualityLevel = q;
+  const p = coerceModelProfile(raw.modelProfile);
+  if (p !== null) patch.modelProfile = p;
   const s = coerceSharpness(raw.sharpness);
   if (s !== null) patch.sharpness = s;
   if (typeof raw.hudEnabled === 'boolean') patch.hudEnabled = raw.hudEnabled;
@@ -172,6 +208,7 @@ export function settingsEqual(a: UserSettings, b: UserSettings): boolean {
   if (
     a.enabled !== b.enabled ||
     a.qualityLevel !== b.qualityLevel ||
+    a.modelProfile !== b.modelProfile ||
     a.sharpness !== b.sharpness ||
     a.hudEnabled !== b.hudEnabled ||
     a.fastFp16 !== b.fastFp16
