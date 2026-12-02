@@ -9,7 +9,10 @@
 import { HIDDEN_OBJECT_POSITION } from '../../src/content/overlay';
 import type { SessionTelemetry } from '../../src/shared/messages';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { GpuSessionFactory, pipelineIdForTier } from '../../src/content/session';
+import { GpuSessionFactory, pipelineIdForTier, type SessionPipeline } from '../../src/content/session';
+import type { ComposedFeatures, ComposedInterpolateOptions, ComposedPipelineConfig, ComposedPresentOptions } from '../../src/pipeline/composed_pipeline';
+import type { TrueHdrParams } from '../../src/pipeline/truehdr_pipeline';
+import type { CanvasMode } from '../../src/pipeline/types';
 import { ContentController, type VideoSessionContext, type VideoSessionHandle } from '../../src/content/index';
 import { EligibilityLatches } from '../../src/content/eligibility';
 import { defaultSiteRule } from '../../src/content/site_rules';
@@ -25,11 +28,14 @@ import { FakeEnv, FakeNode } from './fake_dom';
 class FakeVideoFrame {
   static created = 0;
   static closed = 0;
+  static maxOpen = 0;
   static throwNext: Error | null = null;
   static transfer = 'bt709';
+  static visibleRectOverride: { width: number; height: number } | null = null;
   readonly colorSpace = { transfer: FakeVideoFrame.transfer };
   readonly displayWidth: number;
   readonly displayHeight: number;
+  readonly visibleRect: { width: number; height: number };
   private open = true;
 
   constructor(source: { videoWidth: number; videoHeight: number }) {
@@ -39,8 +45,11 @@ class FakeVideoFrame {
       throw e;
     }
     FakeVideoFrame.created++;
+    const live = FakeVideoFrame.created - FakeVideoFrame.closed;
+    if (live > FakeVideoFrame.maxOpen) FakeVideoFrame.maxOpen = live;
     this.displayWidth = source.videoWidth;
     this.displayHeight = source.videoHeight;
+    this.visibleRect = FakeVideoFrame.visibleRectOverride ?? { width: source.videoWidth, height: source.videoHeight };
   }
 
   close(): void {
@@ -277,8 +286,10 @@ beforeEach(() => {
   vi.stubGlobal('chrome', { runtime: { id: 'test-extension', sendMessage: async () => undefined } });
   FakeVideoFrame.created = 0;
   FakeVideoFrame.closed = 0;
+  FakeVideoFrame.maxOpen = 0;
   FakeVideoFrame.throwNext = null;
   FakeVideoFrame.transfer = 'bt709';
+  FakeVideoFrame.visibleRectOverride = null;
   vi.stubGlobal('VideoFrame', FakeVideoFrame);
   vi.stubGlobal('GPUBufferUsage', { MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128, QUERY_RESOLVE: 512 });
   vi.stubGlobal('GPUTextureUsage', { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 });
@@ -1465,6 +1476,746 @@ describe('VideoSRSession: no frame-budget limit', () => {
       expect(last?.droppedFrames).toBeGreaterThanOrEqual(25);
     } finally {
       r.session.destroy();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------------------------
+// Unified ComposedPipeline (8 feature combos, TrueHDR HDR canvas, VFG 2x scheduler & flushes)
+// ---------------------------------------------------------------------------------------------
+
+class FakeComposedPipeline implements SessionPipeline {
+  readonly id: string;
+  readonly features: ComposedFeatures;
+  readonly inits: Array<[number, number, number, number]> = [];
+  readonly directCalls: Array<ComposedPresentOptions | undefined> = [];
+  readonly ingestSlots: Array<0 | 1> = [];
+  readonly presentSlots: Array<{ slot: 0 | 1; opts?: ComposedPresentOptions }> = [];
+  readonly interpolates: Array<{ prev: 0 | 1; curr: 0 | 1; opts?: ComposedInterpolateOptions }> = [];
+  readonly presentInterps: Array<ComposedPresentOptions | undefined> = [];
+  readonly sharpnessUpdates: number[] = [];
+  readonly trueHdrUpdates: Array<Partial<TrueHdrParams>> = [];
+  readonly shotCutUpdates: boolean[] = [];
+  destroyed = false;
+  readonly shotCutBuf: GPUBuffer | null;
+
+  constructor(readonly config: ComposedPipelineConfig) {
+    this.features = Object.freeze({ vsr: config.vsr, trueHdr: config.trueHdr, vfg: config.vfg });
+    this.id = config.vsr
+      ? `rtx-vsr-${config.vsrModel ?? 'streaming-low'}${config.vsrFastFp16 ? '-fp16' : ''}`
+      : config.vfg && config.trueHdr
+        ? 'vfg+truehdr'
+        : config.trueHdr
+          ? 'truehdr'
+          : 'vfg-small';
+    this.shotCutBuf = config.vfg ? ({ size: 16, destroy: () => undefined } as unknown as GPUBuffer) : null;
+  }
+
+  canvasMode(): CanvasMode {
+    return this.features.trueHdr ? 'hdr' : 'sdr';
+  }
+
+  async initialize(_ctx: GpuContext, inW: number, inH: number, outW: number, outH: number): Promise<void> {
+    this.inits.push([inW, inH, outW, outH]);
+  }
+
+  encodeDirect(_enc: GPUCommandEncoder, _ext: GPUExternalTexture, _view: GPUTextureView, opts?: ComposedPresentOptions): void {
+    this.directCalls.push(opts);
+  }
+
+  encodeIngest(_enc: GPUCommandEncoder, _ext: GPUExternalTexture, slotIndex: 0 | 1): void {
+    this.ingestSlots.push(slotIndex);
+  }
+
+  encodePresentSlot(_enc: GPUCommandEncoder, slotIndex: 0 | 1, _view: GPUTextureView, opts?: ComposedPresentOptions): void {
+    this.presentSlots.push({ slot: slotIndex, opts });
+  }
+
+  encodeInterpolate(_enc: GPUCommandEncoder, prevSlot: 0 | 1, currSlot: 0 | 1, opts?: ComposedInterpolateOptions): void {
+    this.interpolates.push({ prev: prevSlot, curr: currSlot, opts });
+  }
+
+  encodePresentInterp(_enc: GPUCommandEncoder, _view: GPUTextureView, opts?: ComposedPresentOptions): void {
+    this.presentInterps.push(opts);
+  }
+
+  setSharpness(s: number): void {
+    this.sharpnessUpdates.push(s);
+  }
+
+  setTrueHdrParams(p: Partial<TrueHdrParams>): void {
+    this.trueHdrUpdates.push(p);
+  }
+
+  setVfgShotCutDetection(e: boolean): void {
+    this.shotCutUpdates.push(e);
+  }
+
+  shotCutBuffer(): GPUBuffer | null {
+    return this.shotCutBuf;
+  }
+
+  memoryBytes(): number {
+    return 0;
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+  }
+}
+
+interface ComposedRig {
+  session: VideoSessionHandle;
+  fx: FakeEnv;
+  video: FakeVideo;
+  device: FakeDevice & { importCalls: Array<{ colorSpace?: string }>; nextShotCut: boolean };
+  canvasConfigure: ReturnType<typeof vi.fn>;
+  pipes: FakeComposedPipeline[];
+  calls: { errors: string[]; active: number; evaluations: number; telemetry: SessionTelemetry[] };
+  settings: { current: UserSettings };
+  state: { clock: number; hidden: boolean; isHdrDisplay: boolean };
+  frame(dtMs?: number, presentedDelta?: number, mediaDeltaSec?: number): boolean;
+  fireRaf(ts?: number): number;
+  rafCount(): number;
+  setHidden(hidden: boolean): void;
+}
+
+function composedRig(
+  initial: Partial<UserSettings> = {},
+  opts: { supportsHdrCanvas?: boolean; isHdrDisplay?: boolean; videoSize?: [number, number]; boxSize?: [number, number] } = {},
+): ComposedRig {
+  const fx = new FakeEnv();
+  const canvasConfigure = vi.fn();
+  fx.canvasContext = { configure: canvasConfigure, unconfigure: vi.fn(), getCurrentTexture: () => ({ createView: () => ({}) }) };
+  const body = new FakeNode();
+  body.connectedRoot = true;
+  const parent = new FakeNode();
+  body.appendChild(parent);
+  const video = new FakeVideo();
+  parent.appendChild(video);
+  const [vw, vh] = opts.videoSize ?? [640, 360];
+  const [bw, bh] = opts.boxSize ?? [1280, 720];
+  parent.rect = { left: 0, top: 0, width: bw, height: bh };
+  video.rect = { left: 0, top: 0, width: bw, height: bh };
+  video.videoWidth = vw;
+  video.videoHeight = vh;
+  video.style.setProperty('object-position', '50% 50%');
+
+  const rawDevice = new FakeDevice();
+  const importCalls: Array<{ colorSpace?: string }> = [];
+  const device = Object.assign(rawDevice, {
+    importCalls,
+    nextShotCut: false,
+  });
+  device.importExternalTexture = ((desc?: { colorSpace?: string }) => {
+    importCalls.push({ colorSpace: desc?.colorSpace });
+    return {};
+  }) as unknown as FakeDevice['importExternalTexture'];
+  device.createBuffer = ((d: { size: number }) => ({
+    size: d.size,
+    destroy: () => undefined,
+    mapAsync: async () => undefined,
+    getMappedRange: () => {
+      const buf = new ArrayBuffer(d.size);
+      if (d.size >= 4) new Uint32Array(buf, d.size - 4, 1)[0] = device.nextShotCut ? 1 : 0;
+      return buf;
+    },
+    unmap: () => undefined,
+  })) as unknown as FakeDevice['createBuffer'];
+
+  const gpu = {
+    adapter: {},
+    device,
+    hasTimestamps: false,
+    storageFormat: 'bgra8unorm',
+    supportsHdrCanvas: opts.supportsHdrCanvas ?? true,
+  } as unknown as GpuContext;
+  const manager = {
+    current: gpu,
+    acquire: async () => gpu,
+    release: () => undefined,
+    onLost: () => () => undefined,
+    onRestored: () => () => undefined,
+    whenRecovered: async () => undefined,
+  } as unknown as GpuDeviceManager;
+
+  const pipes: FakeComposedPipeline[] = [];
+  const state = { clock: 1000, hidden: false, isHdrDisplay: opts.isHdrDisplay ?? true };
+  let presented = 0;
+  let mediaTime = 0;
+  const settings = { current: { ...defaultSettings(), ...initial } };
+  const calls = { errors: [] as string[], active: 0, evaluations: 0, telemetry: [] as SessionTelemetry[] };
+  const visListeners = new Set<() => void>();
+  let nextRafId = 1;
+  const rafQueue = new Map<number, FrameRequestCallback>();
+
+  const context: VideoSessionContext = {
+    id: 'v1',
+    video: video as unknown as HTMLVideoElement,
+    siteRule: defaultSiteRule(),
+    latches: new EligibilityLatches(),
+    getSettings: () => settings.current,
+    getEligibility: () => {
+      const scale = Math.min(bw / vw, bh / vh);
+      const needsUpscale = scale >= 1.15 && bw * bh > vw * vh;
+      return {
+        eligible: true,
+        point: null,
+        reason: null,
+        message: null,
+        sourceWidth: vw,
+        sourceHeight: vh,
+        targetWidth: bw,
+        targetHeight: bh,
+        features: {
+          vsr: settings.current.vsrEnabled && needsUpscale,
+          trueHdr: settings.current.trueHdrEnabled && state.isHdrDisplay,
+          vfg: settings.current.vfgEnabled,
+          displayHdr: state.isHdrDisplay,
+          needsUpscale,
+        },
+      };
+    },
+    reportTelemetry: (t) => void calls.telemetry.push(t),
+    reportActive: () => void calls.active++,
+    reportError: (m) => void calls.errors.push(m),
+    requestEvaluation: () => void calls.evaluations++,
+  };
+
+  const factory = new GpuSessionFactory({
+    deviceManager: manager,
+    createComposedPipeline: (cfg) => {
+      const p = new FakeComposedPipeline(cfg);
+      pipes.push(p);
+      return p;
+    },
+    now: () => state.clock,
+    isHdrDisplay: () => state.isHdrDisplay,
+    isDocumentHidden: () => state.hidden,
+    onVisibilityChange: (cb) => {
+      visListeners.add(cb);
+      return () => visListeners.delete(cb);
+    },
+    requestAnimationFrame: (cb) => {
+      const id = nextRafId++;
+      rafQueue.set(id, cb);
+      return id;
+    },
+    cancelAnimationFrame: (id) => {
+      rafQueue.delete(id);
+    },
+    overlayEnvironment: fx.env(),
+  });
+
+  const session = factory.create(context);
+  return {
+    session,
+    fx,
+    video,
+    device,
+    canvasConfigure,
+    pipes,
+    calls,
+    settings,
+    state,
+    frame: (dtMs = 1000 / 30, presentedDelta = 1, mediaDeltaSec?: number) => {
+      const cb = video.callback;
+      if (!cb) return false;
+      video.callback = null;
+      state.clock += dtMs;
+      presented += presentedDelta;
+      mediaTime += mediaDeltaSec ?? (dtMs / 1000) * video.playbackRate;
+      cb(state.clock, { presentedFrames: presented, mediaTime });
+      return true;
+    },
+    fireRaf: (ts?: number) => {
+      const entries = [...rafQueue.entries()];
+      rafQueue.clear();
+      const stamp = ts ?? state.clock;
+      for (const [, cb] of entries) cb(stamp);
+      return entries.length;
+    },
+    rafCount: () => rafQueue.size,
+    setHidden: (hidden: boolean) => {
+      state.hidden = hidden;
+      for (const l of visListeners) l();
+    },
+  };
+}
+
+describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2x)', () => {
+  it.each([
+    ['1: VSR only', true, false, false, 'bgra8unorm', [1280, 720]],
+    ['2: TrueHDR only', false, true, false, 'rgba16float', [640, 360]],
+    ['3: VFG only', false, false, true, 'bgra8unorm', [640, 360]],
+    ['4: VSR + TrueHDR', true, true, false, 'rgba16float', [1280, 720]],
+    ['5: VSR + VFG', true, false, true, 'bgra8unorm', [1280, 720]],
+    ['6: TrueHDR + VFG', false, true, true, 'rgba16float', [640, 360]],
+    ['7: VSR + TrueHDR + VFG', true, true, true, 'rgba16float', [1280, 720]],
+  ] as const)('initializes combo %s with exact canvas format, backing size and srgb external texture', async (_label, vsr, trueHdr, vfg, expectedFormat, expectedOut) => {
+    const r = composedRig({ vsrEnabled: vsr, trueHdrEnabled: trueHdr, vfgEnabled: vfg });
+    try {
+      r.session.attach();
+      await flush();
+      expect(r.pipes).toHaveLength(1);
+      expect(r.pipes[0]!.features).toEqual({ vsr, trueHdr, vfg });
+      expect(r.pipes[0]!.inits[0]).toEqual([640, 360, expectedOut[0], expectedOut[1]]);
+      expect(r.canvasConfigure.mock.calls.at(-1)?.[0].format).toBe(expectedFormat);
+      if (expectedFormat === 'rgba16float') {
+        expect(r.canvasConfigure.mock.calls.at(-1)?.[0]).toMatchObject({
+          colorSpace: 'display-p3',
+          toneMapping: { mode: 'extended' },
+        });
+      }
+      expect(r.device.importCalls.every((c) => c.colorSpace === 'srgb')).toBe(true);
+      expect(FakeVideoFrame.live).toBe(0);
+      expect(FakeVideoFrame.maxOpen).toBe(1); // at most 1 inside try/finally, 0 after callback returns
+      r.device.completeAll();
+      await flush();
+      expect(r.calls.errors).toEqual([]);
+      expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('handles live onDisplayDynamicRangeChange (XDR <-> SDR) by reconfiguring canvas mode cleanly', async () => {
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: false }, { isHdrDisplay: true });
+    try {
+      r.session.attach();
+      await flush();
+      expect(r.pipes[0]!.features).toEqual({ vsr: true, trueHdr: true, vfg: false });
+      expect(r.canvasConfigure.mock.calls.at(-1)?.[0].format).toBe('rgba16float');
+      r.device.completeAll();
+      await flush();
+      expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+
+      // Drag to SDR monitor -> switches to SDR canvas & rebuilds VSR-only without error
+      r.state.isHdrDisplay = false;
+      r.session.onDisplayDynamicRangeChange?.(false);
+      expect(r.canvasConfigure.mock.calls.at(-1)?.[0].format).toBe('bgra8unorm');
+      expect(r.video.style.getPropertyValue('object-position')).toBe('50% 50%');
+      r.frame();
+      await flush();
+      expect(r.pipes).toHaveLength(2);
+      expect(r.pipes[1]!.features).toEqual({ vsr: true, trueHdr: false, vfg: false });
+      r.device.completeAll();
+      await flush();
+      expect(r.video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+
+      // Drag back to XDR monitor -> switches back to rgba16float Display-P3 extended
+      r.state.isHdrDisplay = true;
+      r.session.onDisplayDynamicRangeChange?.(true);
+      expect(r.canvasConfigure.mock.calls.at(-1)?.[0].format).toBe('rgba16float');
+      r.frame();
+      await flush();
+      expect(r.pipes).toHaveLength(3);
+      expect(r.pipes[2]!.features).toEqual({ vsr: true, trueHdr: true, vfg: false });
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('runs VFG 2x 1-frame lookahead with midpoint rAF, shot-cut telemetry, and strict VideoFrame.close()', async () => {
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      const p = r.pipes[0]!;
+      r.device.completeAll();
+      await flush();
+
+      // Prime 120 Hz ProMotion DisplayRefreshEstimator (8.33 ms intervals)
+      let rafTs = r.state.clock;
+      for (let i = 0; i < 6; i++) {
+        rafTs += 8.33;
+        r.fireRaf(rafTs);
+      }
+      r.state.clock = rafTs;
+
+      // Frame 1 (priming cadence at 30 fps)
+      r.frame(33.33);
+      expect(FakeVideoFrame.live).toBe(0);
+      r.device.completeAll();
+      await flush();
+
+      // Frame 2 (steady state: Submit A presents slot[prev], Submit B interpolates -> interpTex, arms midpoint rAF)
+      r.device.nextShotCut = true;
+      const beforeInterp = p.interpolates.length;
+      r.frame(33.33);
+      expect(FakeVideoFrame.live).toBe(0);
+      expect(p.interpolates.length).toBe(beforeInterp + 1);
+      expect(r.rafCount()).toBeGreaterThanOrEqual(1);
+
+      // Complete Submit A & Submit B (marks interpReady = true and records shotCut = true)
+      r.device.completeAll();
+      await flush();
+
+      // Early rAF (+6 ms < 16.67 - 2 ms): re-arms without presenting midpoint yet
+      r.fireRaf(r.state.clock + 6);
+      expect(p.presentInterps).toHaveLength(0);
+      expect(r.rafCount()).toBeGreaterThanOrEqual(1);
+
+      // Midpoint rAF (+16.67 ms): presents interpTex (Submit C)
+      r.state.clock += 16.67;
+      r.fireRaf(r.state.clock);
+      expect(p.presentInterps).toHaveLength(1);
+      r.device.completeAll();
+      await flush();
+
+      // Advance past 500ms telemetry limiter with real 30fps frames (16.66ms + 16.67ms = 33.33ms per frame)
+      r.device.nextShotCut = false;
+      for (let i = 0; i < 18; i++) {
+        r.frame(16.66);
+        r.device.completeAll();
+        await flush();
+        r.state.clock += 16.67;
+        r.fireRaf(r.state.clock);
+        r.device.completeAll();
+        await flush();
+      }
+      const tel = r.calls.telemetry.at(-1);
+      expect(tel?.activeStages).toMatchObject({ vsr: true, trueHdr: true, vfg: 'active', deband: true });
+      expect(tel?.shotCuts).toBe(1);
+      expect(tel?.dynamicRange).toBe('hdr-edr');
+      expect(tel?.hdrPeakNits).toBe(650);
+      expect(FakeVideoFrame.live).toBe(0);
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('auto-bypasses VFG for >60.5 fps sources, 60Hz display on 60fps video, and extreme playbackRate', async () => {
+    // 1. >60.5 fps (90 fps stream)
+    const rHigh = composedRig({ vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      rHigh.session.attach();
+      await flush();
+      rHigh.device.completeAll();
+      await flush();
+      for (let i = 0; i < 52; i++) {
+        rHigh.frame(1000 / 90); // 11.11 ms -> 90 fps (~577 ms total -> triggers telemetry report)
+        rHigh.device.completeAll();
+        await flush();
+      }
+      expect(rHigh.pipes[0]!.interpolates).toHaveLength(0);
+      expect(rHigh.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('bypassed-high-fps');
+    } finally {
+      rHigh.session.destroy();
+    }
+
+    // 2. 60 fps on 60 Hz display
+    const r60Hz = composedRig({ vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      r60Hz.session.attach();
+      await flush();
+      r60Hz.device.completeAll();
+      await flush();
+      // Prime 60 Hz display (16.67 ms rAF) before rVFC playback starts
+      let ts = r60Hz.state.clock;
+      for (let i = 0; i < 6; i++) {
+        ts += 16.67;
+        r60Hz.fireRaf(ts);
+      }
+      r60Hz.state.clock = ts;
+      const before = r60Hz.pipes[0]!.interpolates.length;
+      for (let i = 0; i < 36; i++) {
+        r60Hz.frame(16.67);
+        r60Hz.device.completeAll();
+        await flush();
+      }
+      expect(r60Hz.pipes[0]!.interpolates.length).toBe(before);
+      expect(r60Hz.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('bypassed-display-hz');
+    } finally {
+      r60Hz.session.destroy();
+    }
+
+    // 3. Extreme playbackRate = 3.0
+    const rRate = composedRig({ vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      rRate.video.playbackRate = 3.0;
+      rRate.session.attach();
+      await flush();
+      rRate.device.completeAll();
+      await flush();
+      for (let i = 0; i < 18; i++) {
+        rRate.frame(33.33);
+        rRate.device.completeAll();
+        await flush();
+      }
+      expect(rRate.pipes[0]!.interpolates).toHaveLength(0);
+      expect(rRate.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('bypassed-rate');
+    } finally {
+      rRate.session.destroy();
+    }
+  });
+
+  it('flushes armed VFG midpoint cleanly on pause, seeking, and visibilitychange (no ghosted midpoint)', async () => {
+    const r = composedRig({ vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      const p = r.pipes[0]!;
+      r.device.completeAll();
+      await flush();
+      // Prime cadence and enter steady state with armed midpoint rAF
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      expect(r.rafCount()).toBeGreaterThanOrEqual(1);
+
+      // Pause cancels midpoint rAF and renders live current frame directly
+      const slotsBeforePause = p.presentSlots.length;
+      r.video.paused = true;
+      r.video.dispatch('pause');
+      expect(r.rafCount()).toBe(0);
+      expect(p.presentSlots.length).toBe(slotsBeforePause + 1);
+      expect(p.presentInterps).toHaveLength(0);
+      r.device.completeAll();
+      await flush();
+
+      // Resume -> re-prime -> arm midpoint -> tab hidden flushes & skips work while hidden
+      r.video.paused = false;
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+      expect(r.rafCount()).toBeGreaterThanOrEqual(1);
+
+      r.setHidden(true);
+      expect(r.rafCount()).toBe(0);
+      const submitsWhileHidden = r.device.submits;
+      r.frame(33.33);
+      expect(r.device.submits).toBe(submitsWhileHidden);
+
+      // Tab visible again -> resumes cleanly
+      r.setHidden(false);
+      r.frame(33.33);
+      expect(r.device.submits).toBeGreaterThan(submitsWhileHidden);
+      expect(FakeVideoFrame.live).toBe(0);
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('applies live sharpness, TrueHDR slider, and VFG shot-cut changes with zero pipeline rebuilds, and respects anamorphic visibleRect', async () => {
+    FakeVideoFrame.visibleRectOverride = { width: 480, height: 360 };
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      const p = r.pipes[0]!;
+      expect(p.inits[0]).toEqual([480, 360, 1280, 720]);
+      r.device.completeAll();
+      await flush();
+
+      r.settings.current = {
+        ...r.settings.current,
+        sharpness: 0.6,
+        trueHdrLuminance: 1200,
+        trueHdrContrast: 115,
+        trueHdrSaturation: 110,
+        trueHdrMiddleGray: 55,
+        trueHdrDebanding: false,
+        vfgShotCutDetection: false,
+      };
+      r.session.updateSettings(r.settings.current);
+      expect(r.pipes).toHaveLength(1);
+      expect(p.sharpnessUpdates.at(-1)).toBe(0.6);
+      expect(p.trueHdrUpdates.at(-1)).toEqual({
+        contrast: 115,
+        saturation: 110,
+        middleGray: 55,
+        maxLuminance: 1200,
+        debanding: false,
+      });
+      expect(p.shotCutUpdates.at(-1)).toBe(false);
+    } finally {
+      FakeVideoFrame.visibleRectOverride = null;
+      r.session.destroy();
+    }
+  });
+
+  it('degrades adaptively on repeated missed midpoints: Level 1 skips midpoint deband, Level 2 pauses VFG while real frames continue', async () => {
+    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: true, trueHdrDebanding: true });
+    try {
+      r.session.attach();
+      await flush();
+      const p = r.pipes[0]!;
+      r.device.completeAll();
+      await flush();
+
+      // Prime 120 Hz display & 30 fps cadence
+      let ts = r.state.clock;
+      for (let i = 0; i < 6; i++) {
+        ts += 8.33;
+        r.fireRaf(ts);
+      }
+      r.state.clock = ts;
+      r.frame(33.33);
+      r.device.completeAll();
+      await flush();
+
+      // Cause 4 missed midpoints (1 frame arms rAF + 4 frames arrive without midpoint rAF firing) -> Level 1
+      for (let i = 0; i < 5; i++) {
+        r.frame(33.33);
+        r.device.completeAll();
+        await flush();
+      }
+      // Next midpoint rAF fires -> should present with skipDeband: true (Level 1)
+      r.state.clock += 16.67;
+      r.fireRaf(r.state.clock);
+      expect(p.presentInterps.length).toBeGreaterThanOrEqual(1);
+      expect(p.presentInterps.at(-1)?.skipDeband).toBe(true);
+      r.device.completeAll();
+      await flush();
+
+      // Cause 4 more missed midpoints -> Level 2 (VFG degraded, real frames continue presenting)
+      for (let i = 0; i < 5; i++) {
+        r.frame(33.33);
+        r.device.completeAll();
+        await flush();
+      }
+      const interpBefore = p.interpolates.length;
+      const slotsBefore = p.presentSlots.length;
+      for (let i = 0; i < 18; i++) {
+        r.frame(33.33);
+        r.device.completeAll();
+        await flush();
+      }
+      expect(p.interpolates.length).toBe(interpBefore);
+      expect(p.presentSlots.length).toBe(slotsBefore + 18);
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('degraded');
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it('activates TrueHDR + HDR canvas when toggled ON on a running VSR-only session whose initial eligibility left displayHdr unprobed (false)', async () => {
+    // Reproduces eligibility.ts skipping isHdrDisplay() while trueHdrEnabled === false:
+    // initial elig.features.displayHdr is false, while services.isHdrDisplay() is true.
+    const fx = new FakeEnv();
+    const canvasConfigure = vi.fn();
+    fx.canvasContext = { configure: canvasConfigure, unconfigure: vi.fn(), getCurrentTexture: () => ({ createView: () => ({}) }) };
+    const body = new FakeNode();
+    body.connectedRoot = true;
+    const parent = new FakeNode();
+    body.appendChild(parent);
+    const video = new FakeVideo();
+    parent.appendChild(video);
+    parent.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    video.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    video.style.setProperty('object-position', '50% 50%');
+
+    const device = new FakeDevice();
+    device.createBuffer = ((d: { size: number }) => ({
+      size: d.size,
+      destroy: () => undefined,
+      mapAsync: async () => undefined,
+      getMappedRange: () => new ArrayBuffer(d.size),
+      unmap: () => undefined,
+    })) as unknown as FakeDevice['createBuffer'];
+    const gpu = {
+      adapter: {},
+      device,
+      hasTimestamps: false,
+      storageFormat: 'bgra8unorm',
+      supportsHdrCanvas: true,
+    } as unknown as GpuContext;
+    const manager = {
+      current: gpu,
+      acquire: async () => gpu,
+      release: () => undefined,
+      onLost: () => () => undefined,
+      onRestored: () => () => undefined,
+      whenRecovered: async () => undefined,
+    } as unknown as GpuDeviceManager;
+
+    const pipes: FakeComposedPipeline[] = [];
+    const settings = { current: { ...defaultSettings(), vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: false } };
+    const context: VideoSessionContext = {
+      id: 'v-toggle-hdr',
+      video: video as unknown as HTMLVideoElement,
+      siteRule: defaultSiteRule(),
+      latches: new EligibilityLatches(),
+      getSettings: () => settings.current,
+      getEligibility: () => ({
+        eligible: true,
+        point: null,
+        reason: null,
+        message: null,
+        sourceWidth: 640,
+        sourceHeight: 360,
+        targetWidth: 1280,
+        targetHeight: 720,
+        features: {
+          vsr: settings.current.vsrEnabled,
+          trueHdr: false,
+          vfg: false,
+          // Unprobed when trueHdrEnabled === false (matches eligibility.ts:297)
+          displayHdr: false,
+          needsUpscale: true,
+        },
+      }),
+      reportTelemetry: () => undefined,
+      reportActive: () => undefined,
+      reportError: (m) => { throw new Error(`unexpected session error: ${m}`); },
+      requestEvaluation: () => undefined,
+    };
+
+    const factory = new GpuSessionFactory({
+      deviceManager: manager,
+      createComposedPipeline: (cfg) => {
+        const p = new FakeComposedPipeline(cfg);
+        pipes.push(p);
+        return p;
+      },
+      isHdrDisplay: () => true,
+      isDocumentHidden: () => false,
+      onVisibilityChange: () => () => undefined,
+      overlayEnvironment: fx.env(),
+    });
+    const session = factory.create(context);
+    try {
+      session.attach();
+      await flush();
+      expect(pipes).toHaveLength(1);
+      expect(pipes[0]!.features).toEqual({ vsr: true, trueHdr: false, vfg: false });
+      expect(canvasConfigure.mock.calls.at(-1)?.[0].format).toBe('bgra8unorm');
+      device.completeAll();
+      await flush();
+
+      // User toggles TrueHDR ON in popup on an HDR/XDR display while VSR session is running
+      settings.current = { ...settings.current, trueHdrEnabled: true };
+      session.updateSettings(settings.current);
+      expect(canvasConfigure.mock.calls.at(-1)?.[0]).toMatchObject({
+        format: 'rgba16float',
+        colorSpace: 'display-p3',
+        toneMapping: { mode: 'extended' },
+      });
+
+      // Next video frame rebuilds with TrueHDR active
+      const cb = video.callback!;
+      video.callback = null;
+      cb(1033.33, { presentedFrames: 2, mediaTime: 0.033 });
+      await flush();
+      expect(pipes).toHaveLength(2);
+      expect(pipes[1]!.features).toEqual({ vsr: true, trueHdr: true, vfg: false });
+      device.completeAll();
+      await flush();
+      expect(video.style.getPropertyValue('object-position')).toBe(HIDDEN_OBJECT_POSITION);
+    } finally {
+      session.destroy();
     }
   });
 });

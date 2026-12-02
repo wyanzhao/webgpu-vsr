@@ -89,6 +89,11 @@ fn src_i(x: i32, y: i32) -> vec4<f32> {
 fn src_rgb(x: i32, y: i32) -> vec3<f32> {
   return textureLoad(SRC_TEX, vec2<i32>(x, y)).rgb;
 }${preprocessRgb}`;
+    case 'texture2d':
+      return `@group(0) @binding(${binding}) var SRC_TEX2D: texture_2d<f32>;
+fn src_rgb(x: i32, y: i32) -> vec3<f32> {
+  return textureLoad(SRC_TEX2D, vec2<i32>(x, y), 0).rgb;
+}${preprocessRgb}`;
     case 'rgba8':
       return `@group(0) @binding(${binding}) var<storage, read> SRC_PX: array<u32>;
 // float32(v / 255) correctly rounded, as dlpp_preProcessE computes it (div.rn.f64 + cvt.rn.f32)
@@ -164,6 +169,8 @@ export interface HeadSpec {
 
 export interface ResampleSpec {
   kind: 'resample';
+  /** Input layout: omitted / 'planar' reads SRC_PLANAR array<f16>; 'texture2d' reads texture_2d<f32>. */
+  source?: 'planar' | 'texture2d';
   output: OutputKind;
   storageFormat: GPUTextureFormat;
   cubicProducts?: boolean;
@@ -328,7 +335,12 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
   let c = clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0));
   textureStore(OUT_TEX, vec2<u32>(x, y), vec4<f32>(floor(c * 255.0) / 255.0, 1.0));
 }`
-          : `@group(0) @binding(5) var<storage, read_write> OUT_PLANAR: array<f16>;
+          : spec.output === 'fp16-texture'
+            ? `@group(0) @binding(5) var OUT_FP16: texture_storage_2d<rgba16float, write>;
+fn store_out(x: u32, y: u32, v: vec4<f32>) {
+  textureStore(OUT_FP16, vec2<u32>(x, y), vec4<f32>(clamp(v.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}`
+            : `@group(0) @binding(5) var<storage, read_write> OUT_PLANAR: array<f16>;
 fn store_out(x: u32, y: u32, v: vec4<f32>) {
   let i = y * P.out_w + x;
   let plane = P.out_w * P.out_h;
@@ -354,23 +366,35 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
       }, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
     }
     case 'resample': {
-      const src = `@group(0) @binding(1) var<storage, read> SRC_PLANAR: array<f16>;
+      const src =
+        spec.source === 'texture2d'
+          ? `@group(0) @binding(1) var SRC_TEX2D: texture_2d<f32>;
+fn load_src(x: i32, y: i32) -> vec3<f32> {
+  return textureLoad(SRC_TEX2D, vec2<i32>(x, y), 0).rgb;
+}`
+          : `@group(0) @binding(1) var<storage, read> SRC_PLANAR: array<f16>;
 fn load_src(x: i32, y: i32) -> vec3<f32> {
   let i = u32(y) * P.aux0 + u32(x);
   return vec3<f32>(f32(SRC_PLANAR[i]), f32(SRC_PLANAR[P.aux1 + i]), f32(SRC_PLANAR[2u * P.aux1 + i]));
 }`;
+      const fp16Out = spec.output === 'fp16-texture';
       const out =
         spec.output === 'canvas'
           ? `${storageTextureDecl(2, spec.storageFormat)}
 fn store_out(x: u32, y: u32, bytes: vec3<f32>) {
   textureStore(OUT_TEX, vec2<u32>(x, y), vec4<f32>(bytes / 255.0, 1.0));
 }`
-          : `@group(0) @binding(2) var<storage, read_write> OUT_PX: array<u32>;
+          : fp16Out
+            ? `@group(0) @binding(2) var OUT_FP16: texture_storage_2d<rgba16float, write>;
+fn store_out(x: u32, y: u32, rgb: vec3<f32>) {
+  textureStore(OUT_FP16, vec2<u32>(x, y), vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0));
+}`
+            : `@group(0) @binding(2) var<storage, read_write> OUT_PX: array<u32>;
 fn store_out(x: u32, y: u32, bytes: vec3<f32>) {
   let b = vec3<u32>(bytes);
   OUT_PX[y * P.out_w + x] = b.x | (b.y << 8u) | (b.z << 16u) | (255u << 24u);
 }`;
-      return assemble(resampleWgsl, {}, { CUBIC_PRODUCTS: spec.cubicProducts ?? false }, `${src}\n${out}`);
+      return assemble(resampleWgsl, {}, { CUBIC_PRODUCTS: spec.cubicProducts ?? false, FP16_OUT: fp16Out }, `${src}\n${out}`);
     }
   }
 }

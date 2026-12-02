@@ -34,15 +34,67 @@ const report = (over: Partial<VideoReport> = {}): VideoReport => ({
 });
 
 describe('formatHudLines', () => {
-  it('active session: resolution, scale, model, GPU mean/p95, fps, dropped, timing source', () => {
+  it('active session: resolution, scale, model, GPU mean/p95, stage, fps, dropped, timing source', () => {
     // 1920/960 = 2.00x; 4.2 -> "4.20"; 59.94 -> "59.9"
     expect(formatHudLines(report())).toEqual([
       'WebGPU VSR · ACTIVE',
       'Res   960×540 → 1920×1080 (2.00x)',
       'Model rtx-vsr-low',
       'GPU   4.20 ms mean · 5.10 ms p95 (GPU timestamps)',
+      'Stage VSR 4.20 ms',
       'FPS   59.9 · dropped 3',
     ]);
+  });
+
+  it('unified VFG + VSR + TrueHDR telemetry: badges, EDR nits, deband, per-stage ms, 2x FPS and shot-cut flash', () => {
+    const lines = formatHudLines(
+      report({
+        telemetry: telemetry({
+          inputWidth: 1280,
+          inputHeight: 720,
+          outputWidth: 1920,
+          outputHeight: 1080,
+          fps: 59.8,
+          sourceFps: 30.0,
+          gpuTimeMeanMs: 4.72,
+          gpuTimeP95Ms: 5.1,
+          droppedFrames: 0,
+          activeModel: 'rtx-vsr-streaming-low',
+          activeStages: { vsr: true, trueHdr: true, vfg: 'active', deband: true },
+          stageMs: { vfg: 1.85, vsr: 2.15, trueHdr: 0.72 },
+          dynamicRange: 'hdr-edr',
+          hdrPeakNits: 650,
+          shotCuts: 3,
+          lastShotCutAgoMs: 200,
+        }),
+      }),
+    );
+    expect(lines).toEqual([
+      'WebGPU VSR · ACTIVE · [VFG 2× · VSR · HDR]',
+      'Res   1280×720 → 1920×1080 (1.50x) · EDR P3 650 nit',
+      'Model rtx-vsr-streaming-low · DL-Deband ON',
+      'GPU   4.72 ms mean · 5.10 ms p95 (GPU timestamps)',
+      'Stage VFG 1.85 · VSR 2.15 · HDR 0.72 ms',
+      'FPS   59.8 (30.0×2) · dropped 0 · cuts 3 [CUT]',
+    ]);
+  });
+
+  it('shows VFG bypass status and clears [CUT] flash after 1000 ms', () => {
+    const lines = formatHudLines(
+      report({
+        telemetry: telemetry({
+          activeStages: { vsr: true, trueHdr: false, vfg: 'bypassed-display-hz', deband: false },
+          stageMs: { vfg: 0, vsr: 2.0, trueHdr: 0 },
+          dynamicRange: 'sdr',
+          shotCuts: 2,
+          lastShotCutAgoMs: 1500,
+        }),
+      }),
+    );
+    expect(lines[0]).toBe('WebGPU VSR · ACTIVE · [VFG bypass (60 Hz) · VSR]');
+    expect(lines[1]).toBe('Res   960×540 → 1920×1080 (2.00x) · SDR');
+    expect(lines[4]).toBe('Stage VSR 2.00 ms');
+    expect(lines[5]).toBe('FPS   59.9 · dropped 3 · cuts 2');
   });
 
   it('CPU cadence timing and non-integer scale', () => {
@@ -53,7 +105,8 @@ describe('formatHudLines', () => {
     expect(lines[1]).toBe('Res   720×404 → 1280×718 (1.78x)');
     expect(lines[2]).toBe('Model rtx-vsr-medium');
     expect(lines[3]).toBe('GPU   11.67 ms mean · 14.00 ms p95 (CPU cadence)');
-    expect(lines[4]).toBe('FPS   24.0 · dropped 0');
+    expect(lines[4]).toBe('Stage VSR 11.67 ms');
+    expect(lines[5]).toBe('FPS   24.0 · dropped 0');
   });
 
   it('labels a smaller player separately from the source and actual VSR output', () => {
@@ -66,6 +119,7 @@ describe('formatHudLines', () => {
       'Player target 1486×836 px',
       'VSR output –',
       'Model –',
+      'Stage –',
     ]);
   });
 
@@ -230,7 +284,7 @@ describe('VideoHud', () => {
       expect(el.attrs).toEqual(attrs);
       expect([...el.style.props]).toEqual(styles);
     }
-    expect(lines[4]!.textContent).toContain('33.0');
+    expect(lines[5]!.textContent).toContain('33.0');
     expect(hud.renders).toBe(4);
   });
 
@@ -238,7 +292,7 @@ describe('VideoHud', () => {
     const { hud, clock, lines } = makeHud();
     hud.update(report());
     expect(hud.renders).toBe(1);
-    expect(lines[4]?.textContent).toBe('FPS   59.9 · dropped 3');
+    expect(lines[5]?.textContent).toBe('FPS   59.9 · dropped 3');
 
     clock.advance(100);
     hud.update(report({ telemetry: telemetry({ droppedFrames: 4 }) }));
@@ -252,7 +306,7 @@ describe('VideoHud', () => {
     expect(hud.renders).toBe(1);
     clock.advance(1); // t = 250
     expect(hud.renders).toBe(2);
-    expect(lines[4]?.textContent).toBe('FPS   59.9 · dropped 5');
+    expect(lines[5]?.textContent).toBe('FPS   59.9 · dropped 5');
 
     clock.advance(1000);
     hud.update(report());
@@ -266,7 +320,7 @@ describe('VideoHud', () => {
     clock.advance(300);
     hud.update(report({ telemetry: telemetry({ fps: 30 }) }));
     const after = lines.map((l) => l.textWrites);
-    expect(after.map((n, i) => n - (before[i] as number))).toEqual([0, 0, 0, 0, 1]);
+    expect(after.map((n, i) => n - (before[i] as number))).toEqual([0, 0, 0, 0, 0, 1]);
   });
 
   it('positions itself at the anchor top-right in the container coordinate space', () => {

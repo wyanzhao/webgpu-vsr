@@ -80,12 +80,37 @@ describe('settings and telemetry guards', () => {
     expect(isUserSettings({ ...defaultSettings(), modelProfile: 'anime' })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), sharpness: 1.01 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), enabled: 1 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), vsrEnabled: 'yes' })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrEnabled: 1 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrLuminance: 399 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrLuminance: 2001 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrLuminance: 650.5 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrContrast: -1 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrContrast: 201 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrSaturation: 201 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrMiddleGray: 9 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrMiddleGray: 101 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), trueHdrDebanding: 0 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), vfgEnabled: 'on' })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), vfgShotCutDetection: null })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), siteOverrides: { 'a.com': 'yes' } })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), siteOverrides: null })).toBe(false);
   });
 
-  it('isSessionTelemetry validates every field', () => {
+  it('isSessionTelemetry validates every field including optional unified pipeline metrics', () => {
     expect(isSessionTelemetry(telemetry())).toBe(true);
+    expect(
+      isSessionTelemetry({
+        ...telemetry(),
+        sourceFps: 29.97,
+        activeStages: { vsr: true, trueHdr: true, vfg: 'active', deband: true },
+        stageMs: { vfg: 1.8, vsr: 2.1, trueHdr: 0.7 },
+        dynamicRange: 'hdr-edr',
+        hdrPeakNits: 650,
+        shotCuts: 4,
+        lastShotCutAgoMs: 320,
+      }),
+    ).toBe(true);
     expect(isSessionTelemetry({ ...telemetry(), timingSource: 'gpu' })).toBe(false);
     expect(isSessionTelemetry({ ...telemetry(), fps: -1 })).toBe(false);
     expect(isSessionTelemetry({ ...telemetry(), gpuTimeMeanMs: Number.NaN })).toBe(false);
@@ -93,6 +118,13 @@ describe('settings and telemetry guards', () => {
     expect(isSessionTelemetry({ ...telemetry(), outputWidth: 1920.5 })).toBe(false);
     expect(isSessionTelemetry({ ...telemetry(), presentedFrames: -1 })).toBe(false);
     expect(isSessionTelemetry({ ...telemetry(), pipelineInits: 0.5 })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), sourceFps: -1 })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), activeStages: { vsr: true, trueHdr: false, vfg: 'turbo', deband: false } })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), stageMs: { vfg: -0.1, vsr: 1, trueHdr: 0 } })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), dynamicRange: 'pq' })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), hdrPeakNits: 15000 })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), shotCuts: 1.5 })).toBe(false);
+    expect(isSessionTelemetry({ ...telemetry(), lastShotCutAgoMs: -5 })).toBe(false);
     const { presentedFrames: _frames, ...noFrames } = telemetry();
     expect(isSessionTelemetry(noFrames)).toBe(false);
     const { activeModel: _omit, ...missing } = telemetry();
@@ -122,6 +154,20 @@ describe('isExtensionMessage', () => {
     { type: 'GET_SETTINGS_RESPONSE', settings: defaultSettings() },
     { type: 'SETTINGS_CHANGED', settings: defaultSettings() },
     { type: 'UPDATE_SETTINGS', patch: { enabled: false, modelProfile: 'highbitrate', siteOverrides: { 'a.com': null } } },
+    {
+      type: 'UPDATE_SETTINGS',
+      patch: {
+        vsrEnabled: false,
+        trueHdrEnabled: true,
+        trueHdrLuminance: 1000,
+        trueHdrContrast: 110,
+        trueHdrSaturation: 105,
+        trueHdrMiddleGray: 45,
+        trueHdrDebanding: false,
+        vfgEnabled: true,
+        vfgShotCutDetection: false,
+      },
+    },
     { type: 'UPDATE_SETTINGS', patch: {} },
     { type: 'TELEMETRY_UPDATE', host: 'example.com', url: 'https://example.com/', videos: [activeReport(), ineligibleReport()] },
     { type: 'GET_TAB_STATE', tabId: 12 },
@@ -147,6 +193,10 @@ describe('isExtensionMessage', () => {
     ['patch out of range', { type: 'UPDATE_SETTINGS', patch: { sharpness: 4 } }],
     ['patch bad modelProfile', { type: 'UPDATE_SETTINGS', patch: { modelProfile: 'ultra' } }],
     ['patch non-integer quality', { type: 'UPDATE_SETTINGS', patch: { qualityLevel: 1.5 } }],
+    ['patch out-of-range luminance', { type: 'UPDATE_SETTINGS', patch: { trueHdrLuminance: 300 } }],
+    ['patch non-integer luminance', { type: 'UPDATE_SETTINGS', patch: { trueHdrLuminance: 650.5 } }],
+    ['patch out-of-range middle gray', { type: 'UPDATE_SETTINGS', patch: { trueHdrMiddleGray: 5 } }],
+    ['patch bad vfgEnabled', { type: 'UPDATE_SETTINGS', patch: { vfgEnabled: 'yes' } }],
     ['patch bad host', { type: 'UPDATE_SETTINGS', patch: { siteOverrides: { 'a b': true } } }],
     ['telemetry bad video', { type: 'TELEMETRY_UPDATE', host: 'a.com', url: 'https://a.com', videos: [{ id: 'v1' }] }],
     ['telemetry too many', { type: 'TELEMETRY_UPDATE', host: 'a.com', url: 'https://a.com', videos: Array.from({ length: MAX_VIDEOS_PER_REPORT + 1 }, activeReport) }],

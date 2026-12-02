@@ -12,16 +12,16 @@
     <img class="logo" src="icons/icon-48.png" width="28" height="28" alt="" />
     <div class="title-block">
       <h1>WebGPU VSR</h1>
-      <p class="subtitle">RTX Video Super Resolution · WebGPU</p>
+      <p class="subtitle">RTX Video Suite · WebGPU</p>
     </div>
     <span id="status" class="pill" role="status" data-state="pending">…</span>
   </header>
 
-  <section class="group" aria-label="Switches">
+  <section class="group" aria-label="Master controls">
     <div class="row">
       <label class="row-label" for="enabled">
-        <span class="row-title">Video super resolution</span>
-        <span class="row-sub">Upscales videos on this Mac's GPU</span>
+        <span class="row-title">Enable enhancements</span>
+        <span class="row-sub">Process eligible web video on this Mac's GPU</span>
       </label>
       <input id="enabled" class="switch" type="checkbox" role="switch" />
     </div>
@@ -35,48 +35,136 @@
     <div class="row">
       <label class="row-label" for="hud">
         <span class="row-title">Performance HUD</span>
-        <span class="row-sub">Resolution, model, GPU time and frame rate on the player</span>
+        <span class="row-sub">Stages, resolution, GPU time and frame rate on the player</span>
       </label>
       <input id="hud" class="switch" type="checkbox" role="switch" />
     </div>
   </section>
 
-  <section class="group" aria-label="Picture">
-    <div class="row">
-      <label class="row-label" for="model-profile">
-        <span class="row-title">Model</span>
-        <span id="model-profile-sub" class="row-sub">VSR 1.3 tuned for YouTube / Bilibili streams</span>
+  <section class="group" aria-label="Super Resolution">
+    <div class="row card-head">
+      <label class="row-label" for="vsr-enabled">
+        <span class="row-title">Video Super Resolution</span>
+        <span class="row-sub">AI upscaling and artifact removal (2× internal)</span>
       </label>
-      <select id="model-profile" class="select">
-        <option value="streaming">Streaming (VSR 1.3)</option>
-        <option value="highbitrate">High-Bitrate (VSR 1.3)</option>
-        <option value="standard">Standard (Classic)</option>
-      </select>
+      <input id="vsr-enabled" class="switch" type="checkbox" role="switch" />
     </div>
-    <div class="row">
-      <label class="row-label" for="quality">
-        <span class="row-title">Quality</span>
-        <span id="quality-sub" class="row-sub">Folded U-Net, 2x internal</span>
-      </label>
-      <select id="quality" class="select">
-        <option value="2">Medium</option>
-        <option value="1">Low</option>
-      </select>
-    </div>
-    <div class="row">
-      <label class="row-label" for="fast-fp16">
-        <span class="row-title">Fast FP16</span>
-        <span class="row-sub">Native FP16 compute (faster, visually identical)</span>
-      </label>
-      <input id="fast-fp16" class="switch" type="checkbox" role="switch" />
-    </div>
-    <div class="row column">
-      <div class="slider-head">
-        <label class="row-title" for="sharpness">Sharpness</label>
-        <output id="sharpness-value" for="sharpness">0.25</output>
+    <div id="vsr-body" class="card-body">
+      <div class="row">
+        <label class="row-label" for="model-profile">
+          <span class="row-title">Model</span>
+          <span id="model-profile-sub" class="row-sub">VSR 1.3 tuned for YouTube / Bilibili streams</span>
+        </label>
+        <select id="model-profile" class="select">
+          <option value="streaming">Streaming (VSR 1.3)</option>
+          <option value="highbitrate">High-Bitrate (VSR 1.3)</option>
+          <option value="standard">Standard (Classic)</option>
+        </select>
       </div>
-      <input id="sharpness" class="slider" type="range" min="0" max="1" step="0.05" value="0.25" />
-      <div class="slider-ends"><span>Soft</span><span>Native</span><span>Crisp</span></div>
+      <div class="row">
+        <label class="row-label" for="quality">
+          <span class="row-title">Quality</span>
+          <span id="quality-sub" class="row-sub">Folded U-Net, 2x internal</span>
+        </label>
+        <select id="quality" class="select">
+          <option value="2">Medium</option>
+          <option value="1">Low</option>
+        </select>
+      </div>
+      <div class="row">
+        <label class="row-label" for="fast-fp16">
+          <span class="row-title">Fast FP16</span>
+          <span class="row-sub">Native FP16 compute (faster, visually identical)</span>
+        </label>
+        <input id="fast-fp16" class="switch" type="checkbox" role="switch" />
+      </div>
+      <div class="row column">
+        <div class="slider-head">
+          <label class="row-title" for="sharpness">Sharpness</label>
+          <output id="sharpness-value" for="sharpness">0.25</output>
+        </div>
+        <input id="sharpness" class="slider" type="range" min="0" max="1" step="0.05" value="0.25" />
+        <div class="slider-ends"><span>Soft</span><span>Native</span><span>Crisp</span></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="group" aria-label="Auto HDR">
+    <div class="row card-head">
+      <label class="row-label" for="truehdr-enabled">
+        <span class="row-title-line">
+          <span class="row-title">RTX Auto HDR</span>
+          <span id="truehdr-display-badge" class="badge" hidden>SDR display</span>
+        </span>
+        <span class="row-sub">TrueHDR SDR-to-HDR expansion (Display P3 EDR)</span>
+      </label>
+      <input id="truehdr-enabled" class="switch" type="checkbox" role="switch" />
+    </div>
+    <div id="truehdr-body" class="card-body" hidden>
+      <div class="row column">
+        <div class="slider-head">
+          <label class="row-title" for="truehdr-luminance">Peak brightness</label>
+          <output id="truehdr-luminance-value" for="truehdr-luminance">650 nits</output>
+        </div>
+        <input id="truehdr-luminance" class="slider" type="range" min="400" max="2000" step="50" value="650" />
+        <div class="slider-ends"><span>400</span><span>1000</span><span>2000 nits</span></div>
+      </div>
+      <div class="row">
+        <label class="row-label" for="truehdr-debanding">
+          <span class="row-title">DL-Debander</span>
+          <span class="row-sub">Removes 8-bit shadow banding before HDR expansion</span>
+        </label>
+        <input id="truehdr-debanding" class="switch" type="checkbox" role="switch" />
+      </div>
+      <details class="tuning">
+        <summary class="tuning-summary">Color tuning</summary>
+        <div class="row column">
+          <div class="slider-head">
+            <label class="row-title" for="truehdr-contrast">Contrast</label>
+            <output id="truehdr-contrast-value" for="truehdr-contrast">100</output>
+          </div>
+          <input id="truehdr-contrast" class="slider" type="range" min="0" max="200" step="5" value="100" />
+          <div class="slider-ends"><span>0</span><span>100</span><span>200</span></div>
+        </div>
+        <div class="row column">
+          <div class="slider-head">
+            <label class="row-title" for="truehdr-saturation">Saturation</label>
+            <output id="truehdr-saturation-value" for="truehdr-saturation">100</output>
+          </div>
+          <input id="truehdr-saturation" class="slider" type="range" min="0" max="200" step="5" value="100" />
+          <div class="slider-ends"><span>0</span><span>100</span><span>200</span></div>
+        </div>
+        <div class="row column">
+          <div class="slider-head">
+            <label class="row-title" for="truehdr-middle-gray">Middle gray</label>
+            <output id="truehdr-middle-gray-value" for="truehdr-middle-gray">50</output>
+          </div>
+          <input id="truehdr-middle-gray" class="slider" type="range" min="10" max="100" step="5" value="50" />
+          <div class="slider-ends"><span>10</span><span>50</span><span>100</span></div>
+        </div>
+        <div class="row reset-row">
+          <button id="truehdr-reset" class="btn-secondary" type="button">Reset to NVIDIA defaults</button>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section class="group" aria-label="Frame Generation">
+    <div class="row card-head">
+      <label class="row-label" for="vfg-enabled">
+        <span class="row-title">2× Frame Generation</span>
+        <span class="row-sub">Smooth 2× motion for ≤ 60 fps video (1-frame lookahead)</span>
+      </label>
+      <input id="vfg-enabled" class="switch" type="checkbox" role="switch" />
+    </div>
+    <div id="vfg-body" class="card-body" hidden>
+      <div class="row">
+        <label class="row-label" for="vfg-shot-cut">
+          <span class="row-title">Scene-cut protection</span>
+          <span class="row-sub">Prevents morphing across hard cuts</span>
+        </label>
+        <input id="vfg-shot-cut" class="switch" type="checkbox" role="switch" />
+      </div>
     </div>
   </section>
 
@@ -86,7 +174,7 @@
   </section>
 
   <p id="error" class="error" role="alert" hidden></p>
-  <footer class="footer">Frames never leave this Mac · DRM and HDR video play untouched</footer>
+  <footer class="footer">Frames never leave this Mac · DRM and native HDR play untouched</footer>
   <script src="popup.js"></script>
 </body>
 </html>

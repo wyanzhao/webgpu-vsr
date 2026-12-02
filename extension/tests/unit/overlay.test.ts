@@ -6,6 +6,7 @@ import {
   VideoPictureGuard,
   canvasZIndexFor,
   computeCanvasPlacement,
+  computeCanvasResolution,
   computeLetterboxGeometry,
   cssPx,
   type LetterboxGeometry,
@@ -1468,5 +1469,79 @@ describe('CanvasOverlay', () => {
     video.rect = { ...video.rect, width: 640 };
     fx.fireResize();
     expect(layouts.length).toBe(n + 1);
+  });
+
+  it('setUpscaleActive(false) uses source resolution clamped to 4K ceiling instead of VSR target', () => {
+    // 960x540 source inside a 1920x1080 box: upscaled backing is 1920x1080, non-upscaled is 960x540
+    video.videoWidth = 960;
+    video.videoHeight = 540;
+    video.rect = { left: 0, top: 0, width: 1920, height: 1080 };
+    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 960, 540, true)).toEqual({ width: 1920, height: 1080, presentsInternal: true });
+    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 960, 540, false)).toEqual({ width: 960, height: 540, presentsInternal: false });
+    expect(computeCanvasResolution({ width: 1920, height: 1080 }, 7680, 4320, false)).toEqual({ width: 3840, height: 2160, presentsInternal: false });
+
+    const o = new CanvasOverlay(video as unknown as HTMLVideoElement, {
+      env: fx.env(),
+      upscaleActive: false,
+      onLayout: (l) => layouts.push(l),
+    });
+    expect(o.isUpscaleActive).toBe(false);
+    expect([canvasOf(o).width, canvasOf(o).height]).toEqual([960, 540]);
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(true);
+
+    const epochBefore = o.presentationEpoch;
+    o.setUpscaleActive(true);
+    expect(o.isUpscaleActive).toBe(true);
+    expect([canvasOf(o).width, canvasOf(o).height]).toEqual([1920, 1080]);
+    expect(o.videoHidden).toBe(false);
+    expect(o.presentationEpoch).toBeGreaterThan(epochBefore);
+    o.destroy();
+  });
+
+  it('prepareCanvasModeChange restores native video and bumps presentationEpoch without unmounting', () => {
+    const o = make();
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(true);
+    const epochBefore = o.presentationEpoch;
+    o.prepareCanvasModeChange();
+    expect(o.videoHidden).toBe(false);
+    expect(o.isMounted).toBe(true);
+    expect(o.presentationEpoch).toBe(epochBefore + 1);
+    expect(canvasOf(o).style.getPropertyValue('visibility')).toBe('hidden');
+    expect(video.style.getPropertyValue('object-position')).toBe('50% 50%');
+    o.destroy();
+  });
+
+  it('handles Safari webkitbeginfullscreen / webkitendfullscreen and webkitDisplayingFullscreen cleanly', () => {
+    const o = make();
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(true);
+
+    // Safari native video fullscreen entry restores video synchronously and refuses re-hide
+    (video as unknown as { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen = true;
+    video.dispatch('webkitbeginfullscreen');
+    expect(o.layout?.fullscreen).toBe('video');
+    expect(o.videoHidden).toBe(false);
+    expect(video.style.getPropertyValue('object-position')).toBe('50% 50%');
+    expect(canvasOf(o).style.getPropertyValue('visibility')).toBe('hidden');
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(false);
+
+    // Exit restores normal overlay presentation
+    (video as unknown as { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen = false;
+    video.dispatch('webkitendfullscreen');
+    expect(o.layout?.fullscreen).toBe('none');
+    o.markFramePresented();
+    expect(o.videoHidden).toBe(true);
+
+    // Property alone on sync() also protects native fullscreen
+    (video as unknown as { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen = true;
+    o.sync();
+    expect(o.layout?.fullscreen).toBe('video');
+    expect(o.videoHidden).toBe(false);
+
+    o.destroy();
+    expect(video.listenerCount()).toBe(0);
   });
 });

@@ -146,3 +146,181 @@ describe('controller HUD disable contract', () => {
     },
   );
 });
+
+describe('controller dynamic-range and Safari webkit fullscreen contracts', () => {
+  it('reacts to live matchMedia (dynamic-range: high) changes, notifies active sessions, and unsubscribes on stop', () => {
+    vi.useFakeTimers();
+    const fx = new FakeEnv();
+    const parent = new FakeNode();
+    parent.connectedRoot = true;
+    const video = Object.assign(new FakeNode(), { readyState: 4, mediaKeys: null, src: '', currentSrc: '' });
+    parent.appendChild(video);
+    video.videoWidth = 1920;
+    video.videoHeight = 1080;
+    video.rect = { left: 0, top: 0, width: 1920, height: 1080 };
+    const doc = Object.assign(fx.doc, {
+      documentElement: parent,
+      querySelectorAll: (selector: string) => (selector === 'video' ? [video] : [parent, video]),
+    });
+    vi.stubGlobal('VideoFrame', class {
+      readonly colorSpace = { transfer: 'bt709' };
+      close(): void {}
+    });
+
+    const mqListeners = new Set<(e: MediaQueryListEvent) => void>();
+    const mq = {
+      matches: false,
+      media: '(dynamic-range: high)',
+      addEventListener: (_type: string, cb: (e: MediaQueryListEvent) => void) => mqListeners.add(cb),
+      removeEventListener: (_type: string, cb: (e: MediaQueryListEvent) => void) => mqListeners.delete(cb),
+    };
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('window', {
+      document: doc,
+      location: { origin: 'https://example.com' },
+      devicePixelRatio: 1,
+      getComputedStyle: fx.env().getComputedStyle,
+      matchMedia: () => mq,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    });
+    vi.stubGlobal('chrome', { runtime: { id: 'test-extension', sendMessage: async () => undefined } });
+
+    const onHdrChange = vi.fn();
+    const destroy = vi.fn();
+    const contexts: VideoSessionContext[] = [];
+    const create = vi.fn((context: VideoSessionContext): VideoSessionHandle => {
+      contexts.push(context);
+      return {
+        attach: vi.fn(),
+        reattach: vi.fn(),
+        detach: vi.fn(),
+        refreshGeometry: vi.fn(),
+        isLayoutSupported: () => true,
+        updateSettings: vi.fn(),
+        onDisplayDynamicRangeChange: onHdrChange,
+        sourceChanged: vi.fn(),
+        destroy,
+      };
+    });
+
+    const controller = new ContentController({
+      settings: { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: true, vfgEnabled: false },
+      siteRule: defaultSiteRule(),
+      hostname: 'example.com',
+      isTopFrame: true,
+      getUrl: () => 'https://example.com/watch',
+      send: async () => undefined,
+      sessionFactory: { isGpuAvailable: () => true, create },
+    });
+    try {
+      controller.start();
+      expect(mqListeners.size).toBe(1);
+      // Starts on SDR display: TrueHDR-only is ineligible with sdr-display
+      expect(create).toHaveBeenCalledTimes(0);
+      expect(controller.reports()[0]).toMatchObject({ state: 'ineligible', point: 6, reason: 'sdr-display' });
+
+      // Window dragged onto XDR display -> dynamic-range: high becomes true
+      mq.matches = true;
+      for (const l of mqListeners) l({ matches: true } as MediaQueryListEvent);
+      expect(create).toHaveBeenCalledTimes(1);
+      expect(contexts[0]!.getEligibility().features.trueHdr).toBe(true);
+      expect(controller.reports()[0]).toMatchObject({ state: 'eligible', reason: null });
+
+      // Window dragged back onto SDR monitor -> active session notified and dropped cleanly
+      mq.matches = false;
+      for (const l of mqListeners) l({ matches: false } as MediaQueryListEvent);
+      expect(onHdrChange).toHaveBeenCalledWith(false);
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(controller.reports()[0]).toMatchObject({ state: 'ineligible', point: 6, reason: 'sdr-display' });
+    } finally {
+      controller.stop();
+    }
+    expect(mqListeners.size).toBe(0);
+  });
+
+  it('re-evaluates immediately on Safari webkitbeginfullscreen and webkitendfullscreen', () => {
+    vi.useFakeTimers();
+    const fx = new FakeEnv();
+    const parent = new FakeNode();
+    parent.connectedRoot = true;
+    const video = Object.assign(new FakeNode(), {
+      readyState: 4,
+      mediaKeys: null,
+      src: '',
+      currentSrc: '',
+      webkitDisplayingFullscreen: false,
+    });
+    parent.appendChild(video);
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    video.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    const doc = Object.assign(fx.doc, {
+      documentElement: parent,
+      querySelectorAll: (selector: string) => (selector === 'video' ? [video] : [parent, video]),
+    });
+    vi.stubGlobal('VideoFrame', class {
+      readonly colorSpace = { transfer: 'bt709' };
+      close(): void {}
+    });
+    vi.stubGlobal('document', doc);
+    vi.stubGlobal('window', {
+      document: doc,
+      location: { origin: 'https://example.com' },
+      devicePixelRatio: 1,
+      getComputedStyle: fx.env().getComputedStyle,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+    });
+    vi.stubGlobal('chrome', { runtime: { id: 'test-extension', sendMessage: async () => undefined } });
+
+    const destroy = vi.fn();
+    const create = vi.fn((): VideoSessionHandle => ({
+      attach: vi.fn(),
+      reattach: vi.fn(),
+      detach: vi.fn(),
+      refreshGeometry: vi.fn(),
+      isLayoutSupported: () => true,
+      updateSettings: vi.fn(),
+      sourceChanged: vi.fn(),
+      destroy,
+    }));
+
+    const controller = new ContentController({
+      settings: defaultSettings(),
+      siteRule: defaultSiteRule(),
+      hostname: 'example.com',
+      isTopFrame: true,
+      getUrl: () => 'https://example.com/watch',
+      send: async () => undefined,
+      sessionFactory: { isGpuAvailable: () => true, create },
+    });
+    try {
+      controller.start();
+      expect(create).toHaveBeenCalledTimes(1);
+
+      video.webkitDisplayingFullscreen = true;
+      video.dispatch('webkitbeginfullscreen');
+      vi.advanceTimersByTime(100);
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(controller.reports()[0]).toMatchObject({ state: 'ineligible', point: 2, reason: 'native-fullscreen' });
+
+      video.webkitDisplayingFullscreen = false;
+      video.dispatch('webkitendfullscreen');
+      vi.advanceTimersByTime(100);
+      expect(create).toHaveBeenCalledTimes(2);
+      expect(controller.reports()[0]).toMatchObject({ state: 'eligible', reason: null });
+    } finally {
+      controller.stop();
+    }
+    expect(video.listenerCount()).toBe(0);
+  });
+});

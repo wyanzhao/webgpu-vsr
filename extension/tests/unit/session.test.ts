@@ -1,5 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  AdaptiveDegrader,
+  DEGRADE_BASE_COOLDOWN_MS,
+  DEGRADE_WINDOW_SIZE,
   GAP_WINDOW_MS,
   GpuSessionFactory,
   MAX_COUNTED_GAP,
@@ -10,6 +13,7 @@ import {
   createPipeline,
   pipelineIdForTier,
   requestedTier,
+  trueHdrParamsFromSettings,
 } from '../../src/content/session';
 import { ContentController, type VideoSessionContext } from '../../src/content/index';
 import { FakeEnv, FakeNode } from './fake_dom';
@@ -97,6 +101,65 @@ describe('RateLimiter', () => {
   });
 });
 
+describe('AdaptiveDegrader', () => {
+  it('steps 0 -> 1 -> 2 on overload when debanding is enabled and recovers cleanly after cooldown', () => {
+    const d = new AdaptiveDegrader();
+    expect(d.level).toBe(0);
+    // 2 ring drops trigger Level 1 (skipDeband on midpoint)
+    d.record(1000, { ringDrop: true }, true);
+    expect(d.level).toBe(0);
+    d.record(1033, { ringDrop: true }, true);
+    expect(d.level).toBe(1);
+
+    // 4 missed midpoints trigger Level 2 (VFG paused, 100% real frames protected)
+    for (let i = 0; i < 4; i++) d.record(1100 + i * 33, { missedMidpoint: true }, true);
+    expect(d.level).toBe(2);
+
+    // Clean frames before cooldown expires stay at Level 2
+    for (let i = 0; i < DEGRADE_WINDOW_SIZE; i++) d.record(2000 + i * 33, {}, true);
+    expect(d.level).toBe(2);
+
+    // Past 5000 ms cooldown with clean window -> recovers one step (2 -> 1)
+    for (let i = 0; i < DEGRADE_WINDOW_SIZE; i++) d.record(1200 + DEGRADE_BASE_COOLDOWN_MS + i * 33, {}, true);
+    expect(d.level).toBe(1);
+
+    // Immediate recurrence within 3000 ms doubles cooldown to 10,000 ms
+    const recurAt = 1200 + DEGRADE_BASE_COOLDOWN_MS + 600;
+    d.record(recurAt, { ringDrop: true }, true);
+    d.record(recurAt + 33, { ringDrop: true }, true);
+    expect(d.level).toBe(2);
+
+    // At +6000 ms (past 5s, before doubled 10s cooldown): stays at Level 2
+    for (let i = 0; i < DEGRADE_WINDOW_SIZE; i++) d.record(recurAt + 6000 + i * 33, {}, true);
+    expect(d.level).toBe(2);
+
+    // Past doubled 10s cooldown: steps back up
+    for (let i = 0; i < DEGRADE_WINDOW_SIZE; i++) d.record(recurAt + 10500 + i * 33, {}, true);
+    expect(d.level).toBe(1);
+
+    d.reset();
+    expect(d.level).toBe(0);
+  });
+
+  it('jumps directly 0 -> 2 when debanding is off and triggers on sustained queue latency', () => {
+    const d = new AdaptiveDegrader();
+    for (let i = 0; i < 10; i++) d.record(1000 + i * 33, { queueOverBudget: true }, false);
+    expect(d.level).toBe(2);
+  });
+});
+
+describe('trueHdrParamsFromSettings', () => {
+  it('maps UserSettings TrueHDR controls to TrueHdrParams verbatim', () => {
+    expect(trueHdrParamsFromSettings(defaultSettings())).toEqual({
+      contrast: 100,
+      saturation: 100,
+      middleGray: 50,
+      maxLuminance: 650,
+      debanding: true,
+    });
+  });
+});
+
 // ---------------------------------------------------------------------------------------------
 // Session start-up paths that run before any GPU object exists
 // ---------------------------------------------------------------------------------------------
@@ -178,7 +241,7 @@ describe('VideoSRSession without a GPU', () => {
     const { context, calls } = fakeContext(video);
     const session = factory.create(context);
     session.attach();
-    expect(video.count()).toBe(4); // encrypted, waitingforkey, seeked, loadeddata
+    expect(video.count()).toBe(8); // encrypted, waitingforkey, seeked, loadeddata, pause, seeking, ended, ratechange
     expect([state.lost, state.restored]).toEqual([1, 1]);
     await flush();
     expect(factory.isGpuAvailable()).toBe(false);

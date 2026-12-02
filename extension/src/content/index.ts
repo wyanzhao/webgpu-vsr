@@ -30,6 +30,7 @@ import { VideoDiscovery } from './discovery';
 import {
   EligibilityLatches,
   collectEligibilityInput,
+  detectHdrDisplay,
   evaluateEligibility,
   probeVideoFrame,
   settingsBlockReason,
@@ -85,6 +86,8 @@ export interface VideoSessionHandle {
   /** Reads site values with the active overlay's picture override suspended. */
   readSiteStyle?<T>(read: () => T): T;
   updateSettings(settings: UserSettings): void;
+  /** Called when the window's display dynamic range changes (e.g. XDR <-> SDR monitor drag). */
+  onDisplayDynamicRangeChange?(isHdr: boolean): void;
   /** currentSrc, src or srcObject changed: reset per-source state; native video stays visible until the next frame. */
   sourceChanged(): void;
   /** Release every GPU and DOM resource and restore the native video. */
@@ -126,6 +129,8 @@ export interface ContentControllerOptions {
   sessionFactory: VideoSessionFactory;
   /** Delivers TELEMETRY_UPDATE to the service worker. */
   send: (message: TelemetryUpdateMessage) => Promise<void>;
+  /** Optional injectable HDR display probe (defaults to matchMedia('(dynamic-range: high)')). */
+  isHdrDisplay?: () => boolean;
   /** Called once when the controller stops (unsubscribe external listeners). */
   onStop?: () => void;
 }
@@ -138,6 +143,8 @@ const MEDIA_EVENTS = [
   'emptied',
   'enterpictureinpicture',
   'leavepictureinpicture',
+  'webkitbeginfullscreen',
+  'webkitendfullscreen',
 ] as const;
 
 const URGENT_REPORT_DELAY_MS = 50;
@@ -164,7 +171,10 @@ export class ContentController {
   private readonly isTopFrame: boolean;
   private factory: VideoSessionFactory;
   private readonly send: (message: TelemetryUpdateMessage) => Promise<void>;
+  private readonly isHdrDisplayOverride: (() => boolean) | null;
   private readonly onStop: (() => void) | null;
+  private displayHdr: boolean;
+  private hdrMediaQuery: MediaQueryList | null = null;
   private readonly latches = new EligibilityLatches();
   private readonly unsupportedInsertions = new WeakMap<HTMLVideoElement, InsertionContext>();
   private readonly unsupportedHudInsertions = new WeakMap<HTMLVideoElement, InsertionContext>();
@@ -180,6 +190,16 @@ export class ContentController {
   private stopped = false;
 
   private readonly onViewportChange = (): void => this.scheduleEvaluation();
+  private readonly onHdrMediaChange = (event?: MediaQueryListEvent): void => {
+    const next = typeof event?.matches === 'boolean' ? event.matches : this.hdrMediaQuery?.matches ?? detectHdrDisplay();
+    if (next === this.displayHdr && !this.isHdrDisplayOverride) return;
+    this.displayHdr = next;
+    for (const entry of this.entries.values()) {
+      const handle = entry.handle;
+      if (handle?.onDisplayDynamicRangeChange) this.safely(() => handle.onDisplayDynamicRangeChange?.(next));
+    }
+    this.evaluateAll();
+  };
 
   constructor(options: ContentControllerOptions) {
     this.settings = options.settings;
@@ -190,7 +210,9 @@ export class ContentController {
     this.topHostname = options.topHostname !== undefined ? options.topHostname : options.isTopFrame ? options.hostname : null;
     this.factory = options.sessionFactory;
     this.send = options.send;
+    this.isHdrDisplayOverride = options.isHdrDisplay ?? null;
     this.onStop = options.onStop ?? null;
+    this.displayHdr = this.isHdrDisplayOverride ? this.isHdrDisplayOverride() : detectHdrDisplay();
     this.discovery = new VideoDiscovery({ rule: options.siteRule });
     this.resizeObserver =
       typeof ResizeObserver === 'undefined'
@@ -217,6 +239,17 @@ export class ContentController {
   start(): void {
     document.addEventListener('fullscreenchange', this.onViewportChange);
     window.addEventListener('resize', this.onViewportChange, { passive: true });
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      try {
+        const mq = window.matchMedia('(dynamic-range: high)');
+        this.hdrMediaQuery = mq;
+        this.displayHdr = mq.matches === true;
+        if (typeof mq.addEventListener === 'function') mq.addEventListener('change', this.onHdrMediaChange);
+        else if (typeof mq.addListener === 'function') mq.addListener(this.onHdrMediaChange);
+      } catch {
+        this.hdrMediaQuery = null;
+      }
+    }
     this.discovery.start();
     if (this.isTopFrame) this.scheduleReport(true);
   }
@@ -227,6 +260,14 @@ export class ContentController {
     this.stopped = true;
     document.removeEventListener('fullscreenchange', this.onViewportChange);
     window.removeEventListener('resize', this.onViewportChange);
+    if (this.hdrMediaQuery) {
+      if (typeof this.hdrMediaQuery.removeEventListener === 'function') {
+        this.hdrMediaQuery.removeEventListener('change', this.onHdrMediaChange);
+      } else if (typeof this.hdrMediaQuery.removeListener === 'function') {
+        this.hdrMediaQuery.removeListener(this.onHdrMediaChange);
+      }
+      this.hdrMediaQuery = null;
+    }
     this.discovery.stop();
     this.resizeObserver?.disconnect();
     if (this.evaluateTimer !== null) window.clearTimeout(this.evaluateTimer);
@@ -252,9 +293,15 @@ export class ContentController {
     if (settingsEqual(next, this.settings)) return;
     const previous = this.settings;
     this.settings = next;
-    // Choosing another quality (or re-enabling) is the user's cue to retry failed videos;
-    // cosmetic changes (HUD, sharpness) are not.
-    const retry = next.qualityLevel !== previous.qualityLevel || (next.enabled && !previous.enabled);
+    // Choosing another quality/feature/model (or re-enabling) is the user's cue to retry failed
+    // videos; cosmetic changes (HUD, sharpness, HDR tuning) are not.
+    const retry =
+      next.qualityLevel !== previous.qualityLevel ||
+      next.modelProfile !== previous.modelProfile ||
+      next.vsrEnabled !== previous.vsrEnabled ||
+      next.trueHdrEnabled !== previous.trueHdrEnabled ||
+      next.vfgEnabled !== previous.vfgEnabled ||
+      (next.enabled && !previous.enabled);
     const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
     for (const entry of this.entries.values()) {
       if (retry) {
@@ -421,6 +468,7 @@ export class ContentController {
       latches: this.latches,
       probeFrame: () => this.frameProbe(entry),
       gpuAvailable: () => factory.isGpuAvailable(),
+      isHdrDisplay: () => (this.isHdrDisplayOverride ? this.isHdrDisplayOverride() : this.displayHdr),
     });
     const result = evaluateEligibility(input);
     entry.result = result;

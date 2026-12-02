@@ -8,6 +8,10 @@ import {
   coerceModelProfile,
   coerceQualityLevel,
   coerceSharpness,
+  coerceTrueHdrContrast,
+  coerceTrueHdrLuminance,
+  coerceTrueHdrMiddleGray,
+  coerceTrueHdrSaturation,
   defaultSettings,
   initializeSettings,
   loadSettings,
@@ -41,14 +45,23 @@ class MemoryArea implements SettingsStorageArea {
 }
 
 describe('defaults', () => {
-  it('match IMPLEMENTATION_NOTES section 5 exactly', () => {
+  it('match IMPLEMENTATION_NOTES section 5 and TrueHDR/VFG schema defaults', () => {
     expect({ ...DEFAULT_SETTINGS, siteOverrides: { ...DEFAULT_SETTINGS.siteOverrides } }).toEqual({
       enabled: true,
+      vsrEnabled: true,
       qualityLevel: 1,
       modelProfile: 'streaming',
       sharpness: 0.25,
       hudEnabled: false,
       fastFp16: false,
+      trueHdrEnabled: false,
+      trueHdrLuminance: 650,
+      trueHdrContrast: 100,
+      trueHdrSaturation: 100,
+      trueHdrMiddleGray: 50,
+      trueHdrDebanding: true,
+      vfgEnabled: false,
+      vfgShotCutDetection: true,
       siteOverrides: {},
     });
     expect(Object.isFrozen(DEFAULT_SETTINGS)).toBe(true);
@@ -96,6 +109,29 @@ describe('field coercion', () => {
     expect(coerceSharpness('0.5')).toBeNull();
   });
 
+  it('TrueHDR integer sliders round, clamp to NVIDIA SDK 1.3 bounds, and reject non-numbers', () => {
+    expect(coerceTrueHdrLuminance(650)).toBe(650);
+    expect(coerceTrueHdrLuminance(200)).toBe(400);
+    expect(coerceTrueHdrLuminance(5000)).toBe(2000);
+    expect(coerceTrueHdrLuminance(999.6)).toBe(1000);
+    expect(coerceTrueHdrLuminance('650')).toBeNull();
+    expect(coerceTrueHdrLuminance(Number.NaN)).toBeNull();
+
+    expect(coerceTrueHdrContrast(-10)).toBe(0);
+    expect(coerceTrueHdrContrast(250)).toBe(200);
+    expect(coerceTrueHdrContrast(120.4)).toBe(120);
+    expect(coerceTrueHdrContrast(null)).toBeNull();
+
+    expect(coerceTrueHdrSaturation(-1)).toBe(0);
+    expect(coerceTrueHdrSaturation(300)).toBe(200);
+    expect(coerceTrueHdrSaturation(Infinity)).toBeNull();
+
+    expect(coerceTrueHdrMiddleGray(5)).toBe(10);
+    expect(coerceTrueHdrMiddleGray(150)).toBe(100);
+    expect(coerceTrueHdrMiddleGray(49.6)).toBe(50);
+    expect(coerceTrueHdrMiddleGray(undefined)).toBeNull();
+  });
+
   it('hostnames are lower-cased, stripped of a trailing dot and validated', () => {
     expect(normalizeHostname('WWW.YouTube.com.')).toBe('www.youtube.com');
     expect(normalizeHostname('[::1]')).toBe('[::1]');
@@ -123,6 +159,7 @@ describe('sanitizeSettings', () => {
       contentMode: 'anime',
     });
     expect(s).toEqual({
+      ...defaultSettings(),
       enabled: false,
       qualityLevel: 1,
       modelProfile: 'streaming',
@@ -132,6 +169,31 @@ describe('sanitizeSettings', () => {
       siteOverrides: { 'example.com': false, 'b.net': true },
     });
     expect('contentMode' in s).toBe(false);
+  });
+
+  it('migrates legacy v1.4 stored settings seamlessly with TrueHDR/VFG defaults and vsrEnabled=true', () => {
+    const legacy = {
+      enabled: true,
+      qualityLevel: 2,
+      modelProfile: 'highbitrate',
+      sharpness: 0.4,
+      hudEnabled: true,
+      fastFp16: true,
+      siteOverrides: { 'youtube.com': true },
+    };
+    expect(sanitizeSettings(legacy)).toEqual({
+      ...defaultSettings(),
+      ...legacy,
+      vsrEnabled: true,
+      trueHdrEnabled: false,
+      trueHdrLuminance: 650,
+      trueHdrContrast: 100,
+      trueHdrSaturation: 100,
+      trueHdrMiddleGray: 50,
+      trueHdrDebanding: true,
+      vfgEnabled: false,
+      vfgShotCutDetection: true,
+    });
   });
 
   it('caps the number of stored overrides', () => {
@@ -163,10 +225,19 @@ describe('patches', () => {
     expect(applySettingsPatch(base, 'garbage')).toEqual(base);
   });
 
-  it('settingsEqual compares every field including overrides', () => {
+  it('settingsEqual compares every field including TrueHDR, VFG and overrides', () => {
     const a = defaultSettings();
     expect(settingsEqual(a, defaultSettings())).toBe(true);
     expect(settingsEqual(a, { ...a, sharpness: 0.55 })).toBe(false);
+    expect(settingsEqual(a, { ...a, vsrEnabled: false })).toBe(false);
+    expect(settingsEqual(a, { ...a, trueHdrEnabled: true })).toBe(false);
+    expect(settingsEqual(a, { ...a, trueHdrLuminance: 1000 })).toBe(false);
+    expect(settingsEqual(a, { ...a, trueHdrContrast: 110 })).toBe(false);
+    expect(settingsEqual(a, { ...a, trueHdrSaturation: 90 })).toBe(false);
+    expect(settingsEqual(a, { ...a, trueHdrMiddleGray: 60 })).toBe(false);
+    expect(settingsEqual(a, { ...a, trueHdrDebanding: false })).toBe(false);
+    expect(settingsEqual(a, { ...a, vfgEnabled: true })).toBe(false);
+    expect(settingsEqual(a, { ...a, vfgShotCutDetection: false })).toBe(false);
     expect(settingsEqual(a, { ...a, siteOverrides: { 'x.com': true } })).toBe(false);
     expect(settingsEqual({ ...a, siteOverrides: { 'x.com': true } }, { ...a, siteOverrides: { 'x.com': false } })).toBe(false);
   });

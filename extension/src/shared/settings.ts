@@ -22,8 +22,40 @@ export type ModelProfile = 'streaming' | 'highbitrate' | 'standard';
 
 export const MODEL_PROFILES: readonly ModelProfile[] = Object.freeze(['streaming', 'highbitrate', 'standard']);
 
+/** NVIDIA TrueHDR SDK 1.3 parameter bounds (nvVFXTrueHDR.h). */
+export const TRUEHDR_LUMINANCE_MIN = 400;
+export const TRUEHDR_LUMINANCE_MAX = 2000;
+export const TRUEHDR_CONTRAST_MIN = 0;
+export const TRUEHDR_CONTRAST_MAX = 200;
+export const TRUEHDR_SATURATION_MIN = 0;
+export const TRUEHDR_SATURATION_MAX = 200;
+export const TRUEHDR_MIDDLE_GRAY_MIN = 10;
+export const TRUEHDR_MIDDLE_GRAY_MAX = 100;
+
+/** Canonical key order used by sanitizeSettingsPatch and message validation. */
+export const SETTINGS_PATCH_KEYS = [
+  'enabled',
+  'vsrEnabled',
+  'qualityLevel',
+  'modelProfile',
+  'sharpness',
+  'hudEnabled',
+  'fastFp16',
+  'trueHdrEnabled',
+  'trueHdrLuminance',
+  'trueHdrContrast',
+  'trueHdrSaturation',
+  'trueHdrMiddleGray',
+  'trueHdrDebanding',
+  'vfgEnabled',
+  'vfgShotCutDetection',
+  'siteOverrides',
+] as const;
+
 export interface UserSettings {
   enabled: boolean;
+  /** Enable RTX Video Super Resolution upscaling (default true). */
+  vsrEnabled: boolean;
   qualityLevel: QualityLevel;
   modelProfile: ModelProfile;
   /** Residual gain control in [0, 1]; 0.5 is the network's native output (gain 2*sharpness). */
@@ -31,6 +63,22 @@ export interface UserSettings {
   hudEnabled: boolean;
   /** Optional native FP16 kernel mode (faster, visually identical; exact f32 when false). */
   fastFp16: boolean;
+  /** Enable RTX Video Auto HDR (TrueHDR SDR-to-HDR). */
+  trueHdrEnabled: boolean;
+  /** Target HDR display peak luminance in nits (400..2000, default 650). */
+  trueHdrLuminance: number;
+  /** TrueHDR contrast control (0..200, default 100). */
+  trueHdrContrast: number;
+  /** TrueHDR saturation control (0..200, default 100). */
+  trueHdrSaturation: number;
+  /** TrueHDR middle-gray reference (10..100, default 50). */
+  trueHdrMiddleGray: number;
+  /** Run DL-Debander before inverse tone mapping (default true; NVIDIA DebandingOff = 0). */
+  trueHdrDebanding: boolean;
+  /** Enable 2x Video Frame Generation (FGX_Small) with 1-frame lookahead. */
+  vfgEnabled: boolean;
+  /** Automatic scene-cut fallback via uncertainty_p95 (default true). */
+  vfgShotCutDetection: boolean;
   /** Per-hostname explicit enable (true) / disable (false). Absent = follow the site rule. */
   siteOverrides: Record<string, boolean>;
 }
@@ -41,11 +89,20 @@ export interface UserSettings {
  */
 export interface SettingsPatch {
   enabled?: boolean;
+  vsrEnabled?: boolean;
   qualityLevel?: QualityLevel;
   modelProfile?: ModelProfile;
   sharpness?: number;
   hudEnabled?: boolean;
   fastFp16?: boolean;
+  trueHdrEnabled?: boolean;
+  trueHdrLuminance?: number;
+  trueHdrContrast?: number;
+  trueHdrSaturation?: number;
+  trueHdrMiddleGray?: number;
+  trueHdrDebanding?: boolean;
+  vfgEnabled?: boolean;
+  vfgShotCutDetection?: boolean;
   siteOverrides?: Record<string, boolean | null>;
 }
 
@@ -53,11 +110,20 @@ export const SETTINGS_STORAGE_KEY = 'settings';
 
 export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   enabled: true,
+  vsrEnabled: true,
   qualityLevel: 1,
   modelProfile: 'streaming',
   sharpness: 0.25,
   hudEnabled: false,
   fastFp16: false,
+  trueHdrEnabled: false,
+  trueHdrLuminance: 650,
+  trueHdrContrast: 100,
+  trueHdrSaturation: 100,
+  trueHdrMiddleGray: 50,
+  trueHdrDebanding: true,
+  vfgEnabled: false,
+  vfgShotCutDetection: true,
   siteOverrides: Object.freeze({}) as Record<string, boolean>,
 });
 
@@ -128,6 +194,28 @@ export function coerceSharpness(value: unknown): number | null {
   return Math.min(1, Math.max(0, value));
 }
 
+/** Rounds and clamps an integer control into [min, max]; non-finite or non-number -> null. */
+export function coerceIntRange(value: unknown, min: number, max: number): number | null {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return null;
+  return Math.min(max, Math.max(min, Math.round(value)));
+}
+
+export function coerceTrueHdrLuminance(value: unknown): number | null {
+  return coerceIntRange(value, TRUEHDR_LUMINANCE_MIN, TRUEHDR_LUMINANCE_MAX);
+}
+
+export function coerceTrueHdrContrast(value: unknown): number | null {
+  return coerceIntRange(value, TRUEHDR_CONTRAST_MIN, TRUEHDR_CONTRAST_MAX);
+}
+
+export function coerceTrueHdrSaturation(value: unknown): number | null {
+  return coerceIntRange(value, TRUEHDR_SATURATION_MIN, TRUEHDR_SATURATION_MAX);
+}
+
+export function coerceTrueHdrMiddleGray(value: unknown): number | null {
+  return coerceIntRange(value, TRUEHDR_MIDDLE_GRAY_MIN, TRUEHDR_MIDDLE_GRAY_MAX);
+}
+
 function sanitizeOverrides(raw: unknown): Record<string, boolean> {
   const out: Record<string, boolean> = {};
   if (!isRecord(raw)) return out;
@@ -148,23 +236,33 @@ export function sanitizeSettings(raw: unknown): UserSettings {
   if (!isRecord(raw)) return base;
   return {
     enabled: typeof raw.enabled === 'boolean' ? raw.enabled : base.enabled,
+    vsrEnabled: typeof raw.vsrEnabled === 'boolean' ? raw.vsrEnabled : base.vsrEnabled,
     qualityLevel: coerceQualityLevel(raw.qualityLevel) ?? base.qualityLevel,
     modelProfile: coerceModelProfile(raw.modelProfile) ?? base.modelProfile,
     sharpness: coerceSharpness(raw.sharpness) ?? base.sharpness,
     hudEnabled: typeof raw.hudEnabled === 'boolean' ? raw.hudEnabled : base.hudEnabled,
     fastFp16: typeof raw.fastFp16 === 'boolean' ? raw.fastFp16 : base.fastFp16,
+    trueHdrEnabled: typeof raw.trueHdrEnabled === 'boolean' ? raw.trueHdrEnabled : base.trueHdrEnabled,
+    trueHdrLuminance: coerceTrueHdrLuminance(raw.trueHdrLuminance) ?? base.trueHdrLuminance,
+    trueHdrContrast: coerceTrueHdrContrast(raw.trueHdrContrast) ?? base.trueHdrContrast,
+    trueHdrSaturation: coerceTrueHdrSaturation(raw.trueHdrSaturation) ?? base.trueHdrSaturation,
+    trueHdrMiddleGray: coerceTrueHdrMiddleGray(raw.trueHdrMiddleGray) ?? base.trueHdrMiddleGray,
+    trueHdrDebanding: typeof raw.trueHdrDebanding === 'boolean' ? raw.trueHdrDebanding : base.trueHdrDebanding,
+    vfgEnabled: typeof raw.vfgEnabled === 'boolean' ? raw.vfgEnabled : base.vfgEnabled,
+    vfgShotCutDetection: typeof raw.vfgShotCutDetection === 'boolean' ? raw.vfgShotCutDetection : base.vfgShotCutDetection,
     siteOverrides: sanitizeOverrides(raw.siteOverrides),
   };
 }
 
 /**
  * Validates an untrusted patch. Unknown keys and invalid values are dropped; returns null when the
- * input is not an object at all.
+ * input is not an object at all. Keys are populated in {@link SETTINGS_PATCH_KEYS} order.
  */
 export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
   if (!isRecord(raw)) return null;
   const patch: SettingsPatch = {};
   if (typeof raw.enabled === 'boolean') patch.enabled = raw.enabled;
+  if (typeof raw.vsrEnabled === 'boolean') patch.vsrEnabled = raw.vsrEnabled;
   const q = coerceQualityLevel(raw.qualityLevel);
   if (q !== null) patch.qualityLevel = q;
   const p = coerceModelProfile(raw.modelProfile);
@@ -173,6 +271,18 @@ export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
   if (s !== null) patch.sharpness = s;
   if (typeof raw.hudEnabled === 'boolean') patch.hudEnabled = raw.hudEnabled;
   if (typeof raw.fastFp16 === 'boolean') patch.fastFp16 = raw.fastFp16;
+  if (typeof raw.trueHdrEnabled === 'boolean') patch.trueHdrEnabled = raw.trueHdrEnabled;
+  const lum = coerceTrueHdrLuminance(raw.trueHdrLuminance);
+  if (lum !== null) patch.trueHdrLuminance = lum;
+  const con = coerceTrueHdrContrast(raw.trueHdrContrast);
+  if (con !== null) patch.trueHdrContrast = con;
+  const sat = coerceTrueHdrSaturation(raw.trueHdrSaturation);
+  if (sat !== null) patch.trueHdrSaturation = sat;
+  const mg = coerceTrueHdrMiddleGray(raw.trueHdrMiddleGray);
+  if (mg !== null) patch.trueHdrMiddleGray = mg;
+  if (typeof raw.trueHdrDebanding === 'boolean') patch.trueHdrDebanding = raw.trueHdrDebanding;
+  if (typeof raw.vfgEnabled === 'boolean') patch.vfgEnabled = raw.vfgEnabled;
+  if (typeof raw.vfgShotCutDetection === 'boolean') patch.vfgShotCutDetection = raw.vfgShotCutDetection;
   if (isRecord(raw.siteOverrides)) {
     const overrides: Record<string, boolean | null> = {};
     let any = false;
@@ -207,11 +317,20 @@ export function applySettingsPatch(current: UserSettings, rawPatch: unknown): Us
 export function settingsEqual(a: UserSettings, b: UserSettings): boolean {
   if (
     a.enabled !== b.enabled ||
+    a.vsrEnabled !== b.vsrEnabled ||
     a.qualityLevel !== b.qualityLevel ||
     a.modelProfile !== b.modelProfile ||
     a.sharpness !== b.sharpness ||
     a.hudEnabled !== b.hudEnabled ||
-    a.fastFp16 !== b.fastFp16
+    a.fastFp16 !== b.fastFp16 ||
+    a.trueHdrEnabled !== b.trueHdrEnabled ||
+    a.trueHdrLuminance !== b.trueHdrLuminance ||
+    a.trueHdrContrast !== b.trueHdrContrast ||
+    a.trueHdrSaturation !== b.trueHdrSaturation ||
+    a.trueHdrMiddleGray !== b.trueHdrMiddleGray ||
+    a.trueHdrDebanding !== b.trueHdrDebanding ||
+    a.vfgEnabled !== b.vfgEnabled ||
+    a.vfgShotCutDetection !== b.vfgShotCutDetection
   ) {
     return false;
   }

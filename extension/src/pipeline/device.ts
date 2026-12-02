@@ -3,7 +3,9 @@
  * timestamp-query and bgra8unorm-storage, device-loss detection and automatic
  * re-acquisition with exponential backoff, plus the canvas configuration helper.
  */
-import type { GpuContext } from './types';
+import type { CanvasMode, GpuContext } from './types';
+
+export type { CanvasMode };
 
 export const OPTIONAL_FEATURES = ['timestamp-query', 'bgra8unorm-storage'] as const;
 export const RECOVERY_BASE_DELAY_MS = 1000;
@@ -40,6 +42,70 @@ export interface DeviceManagerOptions {
 /** Limits raised to the adapter's capability (the shaders use up to 17.8 KB of workgroup memory). */
 const RAISED_LIMITS = ['maxComputeWorkgroupStorageSize', 'maxStorageBuffersPerShaderStage', 'maxComputeInvocationsPerWorkgroup'] as const;
 
+/** Fallback numeric mask for GPUTextureUsage.STORAGE_BINDING | RENDER_ATTACHMENT in minimal fake test envs. */
+const STORAGE_RENDER_USAGE_FALLBACK = 0x08 | 0x10;
+
+function canvasTextureUsage(extraUsage: number): number {
+  const base =
+    typeof GPUTextureUsage !== 'undefined'
+      ? GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT
+      : STORAGE_RENDER_USAGE_FALLBACK;
+  return base | extraUsage;
+}
+
+/**
+ * Probe whether this runtime supports an rgba16float Display-P3 extended-tone-mapping
+ * storage canvas (Chrome 135+ and Safari 26+ on macOS). Returns false gracefully in
+ * non-DOM runtimes (Node/Dawn) or on older/fake devices without throwing.
+ */
+export async function probeHdrCanvasSupport(device: GPUDevice): Promise<boolean> {
+  let canvasContext: GPUCanvasContext | null = null;
+  try {
+    if (typeof OffscreenCanvas !== 'undefined') {
+      canvasContext = new OffscreenCanvas(1, 1).getContext('webgpu') as GPUCanvasContext | null;
+    } else if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+      const canvas = document.createElement('canvas');
+      canvas.width = 1;
+      canvas.height = 1;
+      canvasContext = canvas.getContext('webgpu') as GPUCanvasContext | null;
+    }
+  } catch {
+    return false;
+  }
+  if (!canvasContext || typeof canvasContext.configure !== 'function') return false;
+  const hasScopes = typeof device.pushErrorScope === 'function' && typeof device.popErrorScope === 'function';
+  if (hasScopes) device.pushErrorScope('validation');
+  let ok = false;
+  try {
+    canvasContext.configure({
+      device,
+      format: 'rgba16float',
+      colorSpace: 'display-p3',
+      toneMapping: { mode: 'extended' },
+      usage: canvasTextureUsage(0),
+      alphaMode: 'opaque',
+    });
+    ok = true;
+  } catch {
+    // HDR canvas configuration unsupported by this runtime.
+  } finally {
+    try {
+      canvasContext.unconfigure?.();
+    } catch {
+      // ignore probe cleanup errors
+    }
+  }
+  if (hasScopes) {
+    try {
+      const err = await device.popErrorScope();
+      if (err) return false;
+    } catch {
+      return false;
+    }
+  }
+  return ok;
+}
+
 export async function createGpuContext(gpu: GPU): Promise<GpuContext> {
   const adapter = await gpu.requestAdapter({ powerPreference: 'high-performance' });
   if (!adapter) throw new WebGpuUnavailableError('no WebGPU adapter');
@@ -48,27 +114,64 @@ export async function createGpuContext(gpu: GPU): Promise<GpuContext> {
   const requiredLimits: Record<string, number> = {};
   for (const name of RAISED_LIMITS) requiredLimits[name] = adapter.limits[name];
   const device = await adapter.requestDevice({ requiredFeatures, requiredLimits });
+  const canProbeCanvas = typeof OffscreenCanvas !== 'undefined' || (typeof document !== 'undefined' && typeof document.createElement === 'function');
+  const supportsHdrCanvas = canProbeCanvas ? await probeHdrCanvasSupport(device) : false;
   return {
     adapter,
     device,
     hasTimestamps: device.features.has('timestamp-query'),
     storageFormat: device.features.has('bgra8unorm-storage') ? 'bgra8unorm' : 'rgba8unorm',
+    supportsHdrCanvas,
   };
 }
 
 /**
  * Configure a canvas so its swap-chain texture can be written by compute shaders.
+ * In `'hdr'` mode (when `ctx.supportsHdrCanvas` is true), configures `rgba16float` +
+ * `display-p3` + `toneMapping: { mode: 'extended' }` for direct TrueHDR compute stores;
+ * falls back gracefully to SDR (`ctx.storageFormat`) if HDR canvas support is unavailable.
  * `extraUsage` adds usages such as COPY_SRC (read-back in tests).
  */
-export function configureCanvas(context: GPUCanvasContext, ctx: GpuContext, extraUsage = 0): GPUCanvasConfiguration {
-  const config: GPUCanvasConfiguration = {
+export function configureCanvas(context: GPUCanvasContext, ctx: GpuContext, extraUsage?: number): GPUCanvasConfiguration;
+export function configureCanvas(
+  context: GPUCanvasContext,
+  ctx: GpuContext,
+  mode?: CanvasMode,
+  extraUsage?: number,
+): GPUCanvasConfiguration;
+export function configureCanvas(
+  context: GPUCanvasContext,
+  ctx: GpuContext,
+  modeOrExtraUsage: CanvasMode | number = 'sdr',
+  extraUsage = 0,
+): GPUCanvasConfiguration {
+  const mode: CanvasMode = typeof modeOrExtraUsage === 'number' ? 'sdr' : modeOrExtraUsage;
+  const extra = typeof modeOrExtraUsage === 'number' ? modeOrExtraUsage : extraUsage;
+  const usage = canvasTextureUsage(extra);
+  if (mode === 'hdr' && ctx.supportsHdrCanvas) {
+    const hdrConfig: GPUCanvasConfiguration = {
+      device: ctx.device,
+      format: 'rgba16float',
+      colorSpace: 'display-p3',
+      toneMapping: { mode: 'extended' },
+      usage,
+      alphaMode: 'opaque',
+    };
+    try {
+      context.configure(hdrConfig);
+      return hdrConfig;
+    } catch {
+      // Fall back to SDR configuration if HDR canvas configuration is rejected at runtime.
+    }
+  }
+  const sdrConfig: GPUCanvasConfiguration = {
     device: ctx.device,
     format: ctx.storageFormat,
-    usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT | extraUsage,
+    usage,
     alphaMode: 'opaque',
   };
-  context.configure(config);
-  return config;
+  context.configure(sdrConfig);
+  return sdrConfig;
 }
 
 export class GpuDeviceManager {

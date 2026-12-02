@@ -80,7 +80,7 @@ describe('reason table', () => {
 });
 
 describe('baseline', () => {
-  it('a fully valid input is eligible and carries source/target sizes', () => {
+  it('a fully valid input is eligible and carries source/target sizes and active features', () => {
     expect(evaluateEligibility(passing())).toEqual({
       eligible: true,
       point: null,
@@ -90,6 +90,7 @@ describe('baseline', () => {
       sourceHeight: 540,
       targetWidth: 1920,
       targetHeight: 1080,
+      features: { vsr: true, trueHdr: false, vfg: false, displayHdr: false, needsUpscale: true },
     });
   });
 });
@@ -450,6 +451,26 @@ describe('live transform collection', () => {
     expect(evaluateEligibility(input).reason).toBe('native-fullscreen');
   });
 
+  it('rejects Safari webkitDisplayingFullscreen at point 2 even when document.fullscreenElement is null', () => {
+    const fx = new FakeEnv();
+    const parent = new FakeNode();
+    parent.connectedRoot = true;
+    const video = Object.assign(new FakeNode(), { webkitDisplayingFullscreen: true });
+    parent.appendChild(video);
+    video.videoWidth = 640;
+    video.videoHeight = 360;
+    video.rect = { left: 0, top: 0, width: 1280, height: 720 };
+    const input = collectEligibilityInput(video as unknown as HTMLVideoElement, {
+      settings: defaultSettings(), hostname: 'example.com', topHostname: 'example.com', siteRuleEnabled: true,
+      latches: new EligibilityLatches(), probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
+      gpuAvailable: () => true,
+      win: { document: fx.doc as unknown as Document, getComputedStyle: fx.env().getComputedStyle,
+        devicePixelRatio: 1, location: { origin: 'https://example.com' } as Location },
+    });
+    const r = evaluateEligibility(input);
+    expect([r.point, r.reason]).toEqual([2, 'native-fullscreen']);
+  });
+
   it.each(['0', '0.5'])('gates the video own computed opacity: %s', (opacity) => {
     const fx = new FakeEnv();
     const parent = new FakeNode();
@@ -543,5 +564,166 @@ describe('live transform collection', () => {
     expect(evaluateEligibility(withGeometry({ currentCSSZoom: 2 })).reason).toBe('unsupported-layout');
     expect(evaluateEligibility(withGeometry({ ancestors: [{ transform: 'none', scale: 'none', rotate: 'none', zoom: 1, currentCSSZoom: 2 }] })).reason).toBe('unsupported-layout');
     expect(evaluateEligibility(withGeometry({ layoutSupported: false })).reason).toBe('unsupported-layout');
+  });
+});
+
+describe('8 feature combinations (VSR x TrueHDR x VFG), native HDR safety and SDR-display fallback', () => {
+  const noUpscaleTarget = { width: 960, height: 540 };
+  const upscaleTarget = { width: 1920, height: 1080 };
+
+  it('covers all 8 (VSR, TrueHDR, VFG) combinations on an HDR display with and without upscaling', () => {
+    const cases: Array<{
+      name: string;
+      vsr: boolean;
+      hdr: boolean;
+      vfg: boolean;
+      upscale: boolean;
+      eligible: boolean;
+      reason: string | null;
+      active: [boolean, boolean, boolean];
+    }> = [
+      { name: '0: all off (upscale)', vsr: false, hdr: false, vfg: false, upscale: true, eligible: false, reason: 'no-features-enabled', active: [false, false, false] },
+      { name: '0: all off (1:1)', vsr: false, hdr: false, vfg: false, upscale: false, eligible: false, reason: 'no-features-enabled', active: [false, false, false] },
+      { name: '1: VSR only (upscale)', vsr: true, hdr: false, vfg: false, upscale: true, eligible: true, reason: null, active: [true, false, false] },
+      { name: '1: VSR only (1:1)', vsr: true, hdr: false, vfg: false, upscale: false, eligible: false, reason: 'no-upscale-needed', active: [false, false, false] },
+      { name: '2: TrueHDR only (upscale)', vsr: false, hdr: true, vfg: false, upscale: true, eligible: true, reason: null, active: [false, true, false] },
+      { name: '2: TrueHDR only (1:1)', vsr: false, hdr: true, vfg: false, upscale: false, eligible: true, reason: null, active: [false, true, false] },
+      { name: '3: VFG only (upscale)', vsr: false, hdr: false, vfg: true, upscale: true, eligible: true, reason: null, active: [false, false, true] },
+      { name: '3: VFG only (1:1)', vsr: false, hdr: false, vfg: true, upscale: false, eligible: true, reason: null, active: [false, false, true] },
+      { name: '4: VSR+HDR (upscale)', vsr: true, hdr: true, vfg: false, upscale: true, eligible: true, reason: null, active: [true, true, false] },
+      { name: '4: VSR+HDR (1:1 -> HDR only)', vsr: true, hdr: true, vfg: false, upscale: false, eligible: true, reason: null, active: [false, true, false] },
+      { name: '5: VSR+VFG (upscale)', vsr: true, hdr: false, vfg: true, upscale: true, eligible: true, reason: null, active: [true, false, true] },
+      { name: '5: VSR+VFG (1:1 -> VFG only)', vsr: true, hdr: false, vfg: true, upscale: false, eligible: true, reason: null, active: [false, false, true] },
+      { name: '6: HDR+VFG (upscale)', vsr: false, hdr: true, vfg: true, upscale: true, eligible: true, reason: null, active: [false, true, true] },
+      { name: '6: HDR+VFG (1:1)', vsr: false, hdr: true, vfg: true, upscale: false, eligible: true, reason: null, active: [false, true, true] },
+      { name: '7: VSR+HDR+VFG (upscale)', vsr: true, hdr: true, vfg: true, upscale: true, eligible: true, reason: null, active: [true, true, true] },
+      { name: '7: VSR+HDR+VFG (1:1 -> HDR+VFG)', vsr: true, hdr: true, vfg: true, upscale: false, eligible: true, reason: null, active: [false, true, true] },
+    ];
+    for (const c of cases) {
+      const r = evaluateEligibility(
+        passing({
+          target: c.upscale ? upscaleTarget : noUpscaleTarget,
+          settings: { ...defaultSettings(), vsrEnabled: c.vsr, trueHdrEnabled: c.hdr, vfgEnabled: c.vfg },
+          isHdrDisplay: () => true,
+        }),
+      );
+      expect([r.eligible, r.reason, r.features.vsr, r.features.trueHdr, r.features.vfg], c.name).toEqual([
+        c.eligible,
+        c.reason,
+        ...c.active,
+      ]);
+    }
+  });
+
+  it('strictly leaves native HDR (PQ/HLG) videos untouched across every combination (never double-HDR)', () => {
+    for (const vsr of [false, true]) {
+      for (const hdr of [false, true]) {
+        for (const vfg of [false, true]) {
+          for (const transfer of ['pq', 'hlg']) {
+            const r = evaluateEligibility(
+              passing({
+                settings: { ...defaultSettings(), vsrEnabled: vsr, trueHdrEnabled: hdr, vfgEnabled: vfg },
+                probeFrame: () => ({ tainted: false, transfer }),
+                isHdrDisplay: () => true,
+              }),
+            );
+            expect([r.eligible, r.point, r.reason]).toEqual([false, 6, 'hdr']);
+          }
+        }
+      }
+    }
+  });
+
+  it('gracefully handles SDR displays: rejects TrueHDR-only as sdr-display while keeping VSR/VFG active in SDR', () => {
+    // TrueHDR-only on SDR display -> ineligible (point 6: sdr-display)
+    const hdrOnly = evaluateEligibility(
+      passing({
+        settings: { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: true, vfgEnabled: false },
+        isHdrDisplay: () => false,
+      }),
+    );
+    expect([hdrOnly.eligible, hdrOnly.point, hdrOnly.reason]).toEqual([false, 6, 'sdr-display']);
+
+    // VSR + TrueHDR at 1:1 on SDR display -> neither can run -> sdr-display
+    const vsrHdr1to1 = evaluateEligibility(
+      passing({
+        target: noUpscaleTarget,
+        settings: { ...defaultSettings(), vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: false },
+        isHdrDisplay: () => false,
+      }),
+    );
+    expect([vsrHdr1to1.eligible, vsrHdr1to1.point, vsrHdr1to1.reason]).toEqual([false, 6, 'sdr-display']);
+
+    // VSR + TrueHDR with upscaling on SDR display -> VSR runs in SDR, TrueHDR suspended
+    const vsrHdrUpscale = evaluateEligibility(
+      passing({
+        target: upscaleTarget,
+        settings: { ...defaultSettings(), vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: false },
+        isHdrDisplay: () => false,
+      }),
+    );
+    expect(vsrHdrUpscale.eligible).toBe(true);
+    expect(vsrHdrUpscale.features).toEqual({ vsr: true, trueHdr: false, vfg: false, displayHdr: false, needsUpscale: true });
+
+    // TrueHDR + VFG at 1:1 on SDR display -> VFG runs in SDR, TrueHDR suspended
+    const hdrVfg = evaluateEligibility(
+      passing({
+        target: noUpscaleTarget,
+        settings: { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: true, vfgEnabled: true },
+        isHdrDisplay: () => false,
+      }),
+    );
+    expect(hdrVfg.eligible).toBe(true);
+    expect(hdrVfg.features).toEqual({ vsr: false, trueHdr: false, vfg: true, displayHdr: false, needsUpscale: false });
+  });
+
+  it('collectEligibilityInput uses injectable isHdrDisplay or matchMedia fallback', () => {
+    const fx = new FakeEnv();
+    const parent = new FakeNode();
+    parent.connectedRoot = true;
+    const video = new FakeNode();
+    parent.appendChild(video);
+    video.videoWidth = 1920;
+    video.videoHeight = 1080;
+    video.rect = { left: 0, top: 0, width: 1920, height: 1080 };
+    const hdrOnlySettings = { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: true, vfgEnabled: false };
+
+    const withMatchMedia = collectEligibilityInput(video as unknown as HTMLVideoElement, {
+      settings: hdrOnlySettings,
+      hostname: 'example.com',
+      topHostname: 'example.com',
+      siteRuleEnabled: true,
+      latches: new EligibilityLatches(),
+      probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
+      gpuAvailable: () => true,
+      win: {
+        document: fx.doc as unknown as Document,
+        getComputedStyle: fx.env().getComputedStyle,
+        devicePixelRatio: 1,
+        location: { origin: 'https://example.com' } as Location,
+        matchMedia: (q) => ({ matches: q === '(dynamic-range: high)' }),
+      },
+    });
+    expect(evaluateEligibility(withMatchMedia).eligible).toBe(true);
+    expect(evaluateEligibility(withMatchMedia).features.trueHdr).toBe(true);
+
+    const withOverrideFalse = collectEligibilityInput(video as unknown as HTMLVideoElement, {
+      settings: hdrOnlySettings,
+      hostname: 'example.com',
+      topHostname: 'example.com',
+      siteRuleEnabled: true,
+      latches: new EligibilityLatches(),
+      probeFrame: () => ({ tainted: false, transfer: 'bt709' }),
+      gpuAvailable: () => true,
+      isHdrDisplay: () => false,
+      win: {
+        document: fx.doc as unknown as Document,
+        getComputedStyle: fx.env().getComputedStyle,
+        devicePixelRatio: 1,
+        location: { origin: 'https://example.com' } as Location,
+        matchMedia: () => ({ matches: true }),
+      },
+    });
+    expect(evaluateEligibility(withOverrideFalse).reason).toBe('sdr-display');
   });
 });

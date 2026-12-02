@@ -25,19 +25,33 @@ import {
 } from './shader_source';
 import { modelSizeOf, type FrameSource, type FrameTarget, type ModelId, type OutputKind, type SRComputePipeline, type SourceKind } from './types';
 import { FOLD_CHANNELS, MODEL_CHANNELS, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
-import { loadWeightBundle, uploadPackedWeightBundle, uploadWeightBundle, vec4Offset } from '../weights/loader';
+import { getCachedWeightBuffer, loadWeightBundle, vec4Offset } from '../weights/loader';
 import { cubicProductTable, cubicWeightTable } from './cubic_weights';
 import { isDirectOutput } from './geometry';
+
+/** Optional persistent texture views supplied at initialize() to pre-bake static bind groups. */
+export interface VsrPersistentViews {
+  /** Persistent rgba16float output view when output === 'fp16-texture'. */
+  outputView?: GPUTextureView;
+  /** Persistent texture_2d<f32> input views when source === 'texture2d'. */
+  inputViews?: readonly GPUTextureView[];
+}
 
 export interface VsrPipelineOptions {
   model: ModelId;
   storageFormat: GPUTextureFormat;
   /** Weight bundle, or a loader invoked once on first initialize. */
   weights?: WeightBundle | (() => Promise<WeightBundle>);
-  /** Source variant ('texture' in production). */
+  /** Source variant ('texture' in production, 'texture2d' when fed by VFG). */
   source?: SourceKind;
-  /** Output variant ('canvas' in production; 'buffer' = planar FP16 / packed RGBA8). */
+  /** Output variant ('canvas' in production, 'fp16-texture' when feeding TrueHDR, 'buffer' = planar FP16 / packed RGBA8). */
   output?: OutputKind;
+  /** Initial sharpness in [0, 1] (default 0.5 for backwards compatibility). */
+  sharpness?: number;
+  /** Persistent rgba16float output view when output === 'fp16-texture' (can also be supplied to initialize()). */
+  outputView?: GPUTextureView;
+  /** Persistent texture_2d<f32> input views when source === 'texture2d' (can also be supplied to initialize()). */
+  inputViews?: readonly GPUTextureView[];
   /** Use false for an A/B comparison with the standard convolution tiling. */
   compactConvolutions?: boolean;
   /** Use false to benchmark the original folded input and head dispatches. */
@@ -59,11 +73,14 @@ export function defaultWeightsBaseUrl(): string {
 }
 
 function sourceResource(source: FrameSource): GPUBindingResource {
-  return source.kind === 'texture' ? source.texture : { buffer: source.buffer };
+  if (source.kind === 'texture') return source.texture;
+  if (source.kind === 'texture2d') return source.view;
+  return { buffer: source.buffer };
 }
 
 function targetResource(target: FrameTarget): GPUBindingResource {
-  return target.kind === 'canvas' ? target.view : { buffer: target.buffer };
+  if (target.kind === 'canvas' || target.kind === 'fp16-texture') return target.view;
+  return { buffer: target.buffer };
 }
 
 export type BufferRef = VsrBufferName | 'weights';
@@ -93,20 +110,30 @@ export class VsrPipeline implements SRComputePipeline {
   private bundle: WeightBundle | null = null;
   private weightLoader: (() => Promise<WeightBundle>) | null;
   private weightBuffer: GPUBuffer | null = null;
-  private readonly weightLedger = new GpuMemoryLedger();
   private readonly ledger = new GpuMemoryLedger();
   private buffers = new Map<VsrBufferName, GPUBuffer>();
   private allocated: VsrMemoryPlan | null = null;
   private plan: VsrMemoryPlan | null = null;
   private steps: CompiledStep[] = [];
   private baselineHead: CompiledStep | null = null;
-  private sharpness = 0.5;
+  private sharpness: number;
+  private frameUniformSynced = false;
+  private foldViewCache = new WeakMap<GPUTextureView, GPUBindGroup>();
+  private headViewCache = new WeakMap<GPUTextureView, GPUBindGroup>();
+  private headPairCache = new WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>();
+  private baselineViewCache = new WeakMap<GPUTextureView, GPUBindGroup>();
+  private baselinePairCache = new WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>();
+  private resampleViewCache = new WeakMap<GPUTextureView, GPUBindGroup>();
 
   constructor(private readonly options: VsrPipelineOptions) {
     this.model = options.model;
     this.id = `rtx-vsr-${options.model}${options.fastFp16 ? '-fp16' : ''}`;
     this.source = options.source ?? 'texture';
     this.output = options.output ?? 'canvas';
+    this.sharpness = options.sharpness ?? 0.5;
+    if (!(this.sharpness >= 0 && this.sharpness <= 1)) {
+      throw new RangeError(`sharpness must be in [0, 1], got ${this.sharpness}`);
+    }
     const w = options.weights;
     if (w && typeof w !== 'function') {
       this.bundle = w;
@@ -130,7 +157,25 @@ export class VsrPipeline implements SRComputePipeline {
     return this.plan?.direct ?? true;
   }
 
-  async initialize(device: GPUDevice, inWidth: number, inHeight: number, outWidth: number, outHeight: number): Promise<void> {
+  /** True when initialize() for this geometry will reuse every existing activation buffer in place. */
+  canResizeInPlace(inWidth: number, inHeight: number, outWidth: number, outHeight: number): boolean {
+    if (!this.allocated) return false;
+    const direct = isDirectOutput(inWidth, inHeight, outWidth, outHeight);
+    const products = !direct && this.options.cubicProducts !== false
+      ? cubicProductTable(2 * inWidth, 2 * inHeight, outWidth, outHeight)
+      : null;
+    const next = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength);
+    return planFits(this.allocated, next);
+  }
+
+  async initialize(
+    device: GPUDevice,
+    inWidth: number,
+    inHeight: number,
+    outWidth: number,
+    outHeight: number,
+    views?: VsrPersistentViews,
+  ): Promise<void> {
     if (!device.features.has('shader-f16')) throw new Error('RTX VSR requires the shader-f16 feature');
     if (this.device !== device) {
       this.releaseGpu();
@@ -142,8 +187,7 @@ export class VsrPipeline implements SRComputePipeline {
     }
     const packedWeights = this.options.packedWeights !== false;
     if (!this.weightBuffer) {
-      const upload = packedWeights ? uploadPackedWeightBundle : uploadWeightBundle;
-      this.weightBuffer = this.weightLedger.adopt(upload(device, this.bundle), `weights-${this.model}`);
+      this.weightBuffer = getCachedWeightBuffer(device, this.bundle, packedWeights);
     }
     const direct = isDirectOutput(inWidth, inHeight, outWidth, outHeight);
     const products = !direct && this.options.cubicProducts !== false
@@ -162,9 +206,11 @@ export class VsrPipeline implements SRComputePipeline {
         this.buffers.set(b.name, buffer);
       }
       this.allocated = plan;
+      this.frameUniformSynced = false;
     }
     if (!direct) device.queue.writeBuffer(this.buffer('cubic'), 0, products ?? cubicWeightTable());
     this.plan = plan;
+    this.clearViewCaches();
     const steps = buildVsrProgram(
       this.model,
       plan,
@@ -206,7 +252,12 @@ export class VsrPipeline implements SRComputePipeline {
         }
         return compiled;
       });
-      device.queue.writeBuffer(this.buffers.get('frame')!, 0, encodeFrameParams(this.sharpness));
+      const frame = this.buffers.get('frame')!;
+      if (!this.frameUniformSynced) {
+        device.queue.writeBuffer(frame, 0, encodeFrameParams(this.sharpness));
+        this.frameUniformSynced = true;
+      }
+      this.prebakePersistentViews(views?.outputView ?? this.options.outputView, views?.inputViews ?? this.options.inputViews, frame);
       initialized = true;
     } finally {
       const scope = device.popErrorScope();
@@ -289,16 +340,22 @@ export class VsrPipeline implements SRComputePipeline {
     const frame = this.buffers.get('frame');
     // Writes and draws are ordered on the queue. The session encodes and submits each
     // frame synchronously, well before another settings callback can change the gain.
-    if (this.device && frame) this.device.queue.writeBuffer(frame, 0, data);
+    if (this.device && frame) {
+      this.device.queue.writeBuffer(frame, 0, data);
+      this.frameUniformSynced = true;
+    } else {
+      this.frameUniformSynced = false;
+    }
   }
 
   memoryBytes(): number {
-    return this.ledger.totalBytes + this.weightLedger.totalBytes;
+    return this.ledger.totalBytes + (this.weightBuffer?.size ?? 0);
   }
 
   /** Per-allocation breakdown (labels and bytes). */
   memoryBreakdown(): { label: string; bytes: number }[] {
-    return [...this.weightLedger.breakdown(), ...this.ledger.breakdown()];
+    const weights = this.weightBuffer ? [{ label: `weights-${this.model}`, bytes: this.weightBuffer.size }] : [];
+    return [...weights, ...this.ledger.breakdown()];
   }
 
   /** The buffer holding the internal planar FP16 image (resample mode only). */
@@ -311,6 +368,11 @@ export class VsrPipeline implements SRComputePipeline {
     return this.buffers.get(name) ?? null;
   }
 
+  /** Read access to the shared cached weight buffer (testing and diagnostics). */
+  weightGpuBuffer(): GPUBuffer | null {
+    return this.weightBuffer;
+  }
+
   destroy(): void {
     this.releaseGpu();
     this.device = null;
@@ -318,13 +380,76 @@ export class VsrPipeline implements SRComputePipeline {
 
   private releaseGpu(): void {
     this.ledger.releaseAll();
-    this.weightLedger.releaseAll();
+    // Weight buffers are cached per GPUDevice in weights/loader.ts and shared across pipelines.
     this.weightBuffer = null;
     this.buffers.clear();
     this.allocated = null;
     this.plan = null;
     this.steps = [];
     this.baselineHead = null;
+    this.frameUniformSynced = false;
+    this.clearViewCaches();
+  }
+
+  private clearViewCaches(): void {
+    this.foldViewCache = new WeakMap();
+    this.headViewCache = new WeakMap();
+    this.headPairCache = new WeakMap();
+    this.baselineViewCache = new WeakMap();
+    this.baselinePairCache = new WeakMap();
+    this.resampleViewCache = new WeakMap();
+  }
+
+  private prebakePersistentViews(
+    outputView: GPUTextureView | undefined,
+    inputViews: readonly GPUTextureView[] | undefined,
+    frame: GPUBuffer,
+  ): void {
+    const plan = this.plan;
+    if (!plan) return;
+    if (this.output === 'fp16-texture' && outputView && !plan.direct) {
+      const resample = this.steps[this.steps.length - 1];
+      if (resample && resample.spec.kind === 'resample') {
+        this.resampleViewCache.set(outputView, this.buildBindGroup(resample, { kind: 'texture2d', view: outputView }, { kind: 'fp16-texture', view: outputView }, frame));
+      }
+    }
+    if (this.source === 'texture2d' && inputViews && inputViews.length > 0) {
+      const fold = this.steps[0];
+      const head = this.steps[this.steps.length - (plan.direct ? 1 : 2)];
+      for (const inView of inputViews) {
+        const src: FrameSource = { kind: 'texture2d', view: inView };
+        if (fold && fold.spec.kind === 'fold') {
+          this.foldViewCache.set(inView, this.buildBindGroup(fold, src, { kind: 'buffer', buffer: this.buffer('cat0') }, frame));
+        }
+        if (!plan.direct && head && head.spec.kind === 'head') {
+          const dummyTarget: FrameTarget = { kind: 'buffer', buffer: this.buffer(INTERNAL_ALIAS) };
+          this.headViewCache.set(inView, this.buildBindGroup(head, src, dummyTarget, frame));
+          if (this.baselineHead) {
+            this.baselineViewCache.set(inView, this.buildBindGroup(this.baselineHead, src, dummyTarget, frame));
+          }
+        } else if (plan.direct && this.output === 'fp16-texture' && outputView && head && head.spec.kind === 'head') {
+          const dst: FrameTarget = { kind: 'fp16-texture', view: outputView };
+          this.setPairCache(this.headPairCache, inView, outputView, this.buildBindGroup(head, src, dst, frame));
+          if (this.baselineHead) {
+            this.setPairCache(this.baselinePairCache, inView, outputView, this.buildBindGroup(this.baselineHead, src, dst, frame));
+          }
+        }
+      }
+    }
+  }
+
+  private setPairCache(
+    outer: WeakMap<GPUTextureView, WeakMap<GPUTextureView, GPUBindGroup>>,
+    inView: GPUTextureView,
+    outView: GPUTextureView,
+    bg: GPUBindGroup,
+  ): void {
+    let inner = outer.get(inView);
+    if (!inner) {
+      inner = new WeakMap();
+      outer.set(inView, inner);
+    }
+    inner.set(outView, bg);
   }
 
   private buffer(name: BufferRef): GPUBuffer {
@@ -338,6 +463,48 @@ export class VsrPipeline implements SRComputePipeline {
   }
 
   private frameBindGroup(step: CompiledStep, source: FrameSource, target: FrameTarget, frame: GPUBuffer): GPUBindGroup {
+    const kind = step.spec.kind;
+    if (kind === 'fold' && source.kind === 'texture2d') {
+      let bg = this.foldViewCache.get(source.view);
+      if (!bg) {
+        bg = this.buildBindGroup(step, source, target, frame);
+        this.foldViewCache.set(source.view, bg);
+      }
+      return bg;
+    }
+    if (kind === 'head' && source.kind === 'texture2d') {
+      const isBase = !!step.spec.baselineOnly;
+      if (!this.plan!.direct) {
+        const cache = isBase ? this.baselineViewCache : this.headViewCache;
+        let bg = cache.get(source.view);
+        if (!bg) {
+          bg = this.buildBindGroup(step, source, target, frame);
+          cache.set(source.view, bg);
+        }
+        return bg;
+      }
+      if (target.kind === 'fp16-texture') {
+        const outer = isBase ? this.baselinePairCache : this.headPairCache;
+        let bg = outer.get(source.view)?.get(target.view);
+        if (!bg) {
+          bg = this.buildBindGroup(step, source, target, frame);
+          this.setPairCache(outer, source.view, target.view, bg);
+        }
+        return bg;
+      }
+    }
+    if (kind === 'resample' && target.kind === 'fp16-texture') {
+      let bg = this.resampleViewCache.get(target.view);
+      if (!bg) {
+        bg = this.buildBindGroup(step, source, target, frame);
+        this.resampleViewCache.set(target.view, bg);
+      }
+      return bg;
+    }
+    return this.buildBindGroup(step, source, target, frame);
+  }
+
+  private buildBindGroup(step: CompiledStep, source: FrameSource, target: FrameTarget, frame: GPUBuffer): GPUBindGroup {
     const device = this.device!;
     const entries: GPUBindGroupEntry[] = [this.paramsEntry(step.slot)];
     const kind = step.spec.kind;

@@ -123,4 +123,26 @@ describe('real pipeline allocations (Dawn)', () => {
     expect(products.byteLength).toBeLessThan(CUBIC_TABLE_BYTES);
     expect(pipe.memoryBytes()).toBe(planVsrMemory('low', 1280, 720, 1920, 1080, products.byteLength).activationBytes + WEIGHT_BYTES.low);
   });
+
+  it('shares cached weight buffers across pipelines and survives destroy() without re-uploading', async () => {
+    const ctx = await nodeGpuContext();
+    const bundle = await nodeBundle('low');
+    const pipeA = new VsrPipeline({ model: 'low', storageFormat: ctx.storageFormat, weights: bundle });
+    const pipeB = new VsrPipeline({ model: 'low', storageFormat: ctx.storageFormat, weights: bundle });
+    pipes.push(pipeA, pipeB);
+    await pipeA.initialize(ctx.device, 320, 180, 640, 360);
+    const sharedWeight = pipeA.weightGpuBuffer();
+    expect(sharedWeight).not.toBeNull();
+    expect(pipeA.canResizeInPlace(160, 90, 320, 180)).toBe(true);
+    expect(pipeA.canResizeInPlace(640, 360, 1280, 720)).toBe(false);
+    await pipeB.initialize(ctx.device, 320, 180, 640, 360);
+    expect(pipeB.weightGpuBuffer()).toBe(sharedWeight);
+    // Destroying pipeA must NOT destroy the shared cached weight buffer used by pipeB.
+    pipeA.destroy();
+    const pipeC = new VsrPipeline({ model: 'low', storageFormat: ctx.storageFormat, weights: bundle });
+    pipes.push(pipeC);
+    await pipeC.initialize(ctx.device, 320, 180, 640, 360);
+    expect(pipeC.weightGpuBuffer()).toBe(sharedWeight);
+    expect(pipeC.memoryBytes()).toBe(pipeB.memoryBytes());
+  });
 });

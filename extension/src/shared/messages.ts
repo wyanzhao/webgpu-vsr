@@ -18,11 +18,39 @@
  */
 
 import { INELIGIBLE_REASONS, type EligibilityPoint, type IneligibleReason } from '../content/eligibility';
-import { sanitizeSettingsPatch, type SettingsPatch, type UserSettings } from './settings';
+import {
+  SETTINGS_PATCH_KEYS,
+  TRUEHDR_CONTRAST_MAX,
+  TRUEHDR_CONTRAST_MIN,
+  TRUEHDR_LUMINANCE_MAX,
+  TRUEHDR_LUMINANCE_MIN,
+  TRUEHDR_MIDDLE_GRAY_MAX,
+  TRUEHDR_MIDDLE_GRAY_MIN,
+  TRUEHDR_SATURATION_MAX,
+  TRUEHDR_SATURATION_MIN,
+  sanitizeSettingsPatch,
+  type SettingsPatch,
+  type UserSettings,
+} from './settings';
 
 export type { IneligibleReason };
 
 export type TimingSource = 'timestamp' | 'cpu';
+export type DynamicRangeMode = 'sdr' | 'hdr-edr';
+export type VfgStatus = 'off' | 'active' | 'bypassed-high-fps' | 'bypassed-display-hz' | 'bypassed-rate' | 'degraded';
+
+export interface ActiveStagesTelemetry {
+  vsr: boolean;
+  trueHdr: boolean;
+  vfg: VfgStatus;
+  deband: boolean;
+}
+
+export interface StageMsTelemetry {
+  vfg: number;
+  vsr: number;
+  trueHdr: number;
+}
 
 /** Live metrics of one processing session (IMPLEMENTATION_NOTES 5). */
 export interface SessionTelemetry {
@@ -30,6 +58,7 @@ export interface SessionTelemetry {
   inputHeight: number;
   outputWidth: number;
   outputHeight: number;
+  /** Effective presented FPS (2x source when VFG is active). */
   fps: number;
   gpuTimeMeanMs: number;
   gpuTimeP95Ms: number;
@@ -40,6 +69,20 @@ export interface SessionTelemetry {
   presentedFrames: number;
   /** Pipeline initialisations by this session (first start, resizes, tier switches, device recovery). */
   pipelineInits: number;
+  /** Native video rVFC cadence before frame generation. */
+  sourceFps?: number;
+  /** Which pipeline stages are currently running. */
+  activeStages?: ActiveStagesTelemetry;
+  /** Mean per-stage GPU durations in milliseconds. */
+  stageMs?: StageMsTelemetry;
+  /** Active presentation dynamic range ('sdr' or 'hdr-edr'). */
+  dynamicRange?: DynamicRangeMode;
+  /** Active HDR peak luminance target in nits (0 when SDR). */
+  hdrPeakNits?: number;
+  /** Cumulative scene cuts detected by VFG uncertainty_p95 in this session. */
+  shotCuts?: number;
+  /** Milliseconds since the last detected scene cut (for HUD flash indicator). */
+  lastShotCutAgoMs?: number;
 }
 
 /**
@@ -151,34 +194,89 @@ function isTabId(v: unknown): v is number {
   return typeof v === 'number' && Number.isInteger(v) && v >= 0;
 }
 
+function isIntInRange(v: unknown, min: number, max: number): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= min && v <= max;
+}
+
+const VFG_STATUS_SET: ReadonlySet<string> = new Set([
+  'off',
+  'active',
+  'bypassed-high-fps',
+  'bypassed-display-hz',
+  'bypassed-rate',
+  'degraded',
+]);
+
+function isActiveStagesTelemetry(v: unknown): v is ActiveStagesTelemetry {
+  return (
+    isRecord(v) &&
+    typeof v.vsr === 'boolean' &&
+    typeof v.trueHdr === 'boolean' &&
+    typeof v.vfg === 'string' &&
+    VFG_STATUS_SET.has(v.vfg) &&
+    typeof v.deband === 'boolean'
+  );
+}
+
+function isStageMsTelemetry(v: unknown): v is StageMsTelemetry {
+  return isRecord(v) && isFiniteNonNeg(v.vfg) && isFiniteNonNeg(v.vsr) && isFiniteNonNeg(v.trueHdr);
+}
+
 /** Strict structural check of {@link UserSettings} (exact field types and ranges). */
 export function isUserSettings(v: unknown): v is UserSettings {
   if (!isRecord(v)) return false;
-  if (typeof v.enabled !== 'boolean' || typeof v.hudEnabled !== 'boolean' || typeof v.fastFp16 !== 'boolean') return false;
+  if (
+    typeof v.enabled !== 'boolean' ||
+    typeof v.vsrEnabled !== 'boolean' ||
+    typeof v.hudEnabled !== 'boolean' ||
+    typeof v.fastFp16 !== 'boolean' ||
+    typeof v.trueHdrEnabled !== 'boolean' ||
+    typeof v.trueHdrDebanding !== 'boolean' ||
+    typeof v.vfgEnabled !== 'boolean' ||
+    typeof v.vfgShotCutDetection !== 'boolean'
+  ) {
+    return false;
+  }
   if (v.qualityLevel !== 1 && v.qualityLevel !== 2) return false;
   if (v.modelProfile !== 'streaming' && v.modelProfile !== 'highbitrate' && v.modelProfile !== 'standard') return false;
   if (typeof v.sharpness !== 'number' || !(v.sharpness >= 0 && v.sharpness <= 1)) return false;
+  if (!isIntInRange(v.trueHdrLuminance, TRUEHDR_LUMINANCE_MIN, TRUEHDR_LUMINANCE_MAX)) return false;
+  if (!isIntInRange(v.trueHdrContrast, TRUEHDR_CONTRAST_MIN, TRUEHDR_CONTRAST_MAX)) return false;
+  if (!isIntInRange(v.trueHdrSaturation, TRUEHDR_SATURATION_MIN, TRUEHDR_SATURATION_MAX)) return false;
+  if (!isIntInRange(v.trueHdrMiddleGray, TRUEHDR_MIDDLE_GRAY_MIN, TRUEHDR_MIDDLE_GRAY_MAX)) return false;
   if (!isRecord(v.siteOverrides)) return false;
   return Object.values(v.siteOverrides).every((x) => typeof x === 'boolean');
 }
 
 export function isSessionTelemetry(v: unknown): v is SessionTelemetry {
   if (!isRecord(v)) return false;
-  return (
-    isDimension(v.inputWidth) &&
-    isDimension(v.inputHeight) &&
-    isDimension(v.outputWidth) &&
-    isDimension(v.outputHeight) &&
-    isFiniteNonNeg(v.fps) &&
-    isFiniteNonNeg(v.gpuTimeMeanMs) &&
-    isFiniteNonNeg(v.gpuTimeP95Ms) &&
-    isFiniteNonNeg(v.droppedFrames) &&
-    Number.isInteger(v.droppedFrames) &&
-    isShortString(v.activeModel, 64) &&
-    (v.timingSource === 'timestamp' || v.timingSource === 'cpu') &&
-    isCount(v.presentedFrames) &&
-    isCount(v.pipelineInits)
-  );
+  if (
+    !(
+      isDimension(v.inputWidth) &&
+      isDimension(v.inputHeight) &&
+      isDimension(v.outputWidth) &&
+      isDimension(v.outputHeight) &&
+      isFiniteNonNeg(v.fps) &&
+      isFiniteNonNeg(v.gpuTimeMeanMs) &&
+      isFiniteNonNeg(v.gpuTimeP95Ms) &&
+      isFiniteNonNeg(v.droppedFrames) &&
+      Number.isInteger(v.droppedFrames) &&
+      isShortString(v.activeModel, 64) &&
+      (v.timingSource === 'timestamp' || v.timingSource === 'cpu') &&
+      isCount(v.presentedFrames) &&
+      isCount(v.pipelineInits)
+    )
+  ) {
+    return false;
+  }
+  if (v.sourceFps !== undefined && !isFiniteNonNeg(v.sourceFps)) return false;
+  if (v.activeStages !== undefined && !isActiveStagesTelemetry(v.activeStages)) return false;
+  if (v.stageMs !== undefined && !isStageMsTelemetry(v.stageMs)) return false;
+  if (v.dynamicRange !== undefined && v.dynamicRange !== 'sdr' && v.dynamicRange !== 'hdr-edr') return false;
+  if (v.hdrPeakNits !== undefined && !(isFiniteNonNeg(v.hdrPeakNits) && v.hdrPeakNits <= 10000)) return false;
+  if (v.shotCuts !== undefined && !isCount(v.shotCuts)) return false;
+  if (v.lastShotCutAgoMs !== undefined && !isFiniteNonNeg(v.lastShotCutAgoMs)) return false;
+  return true;
 }
 
 const REASON_SET: ReadonlySet<string> = new Set(INELIGIBLE_REASONS);
@@ -268,7 +366,7 @@ export function isExtensionMessage(v: unknown): v is ExtensionMessage {
 /** Key order used by sanitizeSettingsPatch, so a valid patch compares equal to its clean form. */
 function normalizePatchForCompare(patch: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const key of ['enabled', 'qualityLevel', 'modelProfile', 'sharpness', 'hudEnabled', 'fastFp16', 'siteOverrides']) {
+  for (const key of SETTINGS_PATCH_KEYS) {
     if (key in patch) out[key] = patch[key];
   }
   if (Object.keys(patch).some((k) => !(k in out))) out.__unknown = true;

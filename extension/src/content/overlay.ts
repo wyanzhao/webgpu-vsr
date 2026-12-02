@@ -7,7 +7,7 @@
  */
 
 import { captureLayoutSnapshot, compareLayoutSnapshots, registerExtensionNode } from './invariance';
-import { CEILING_LONG, CEILING_SHORT, decideOutput } from '../pipeline/geometry';
+import { CEILING_LONG, CEILING_SHORT, clampToCeiling, decideOutput } from '../pipeline/geometry';
 
 // ---------------------------------------------------------------------------------------------
 // Pure geometry
@@ -110,14 +110,21 @@ export interface CanvasResolution extends Size {
 }
 
 /**
- * Canvas backing-store size (IMPLEMENTATION_NOTES 3.12). Both models share the same
- * 2x geometry. The canvas presents that image directly when it fits the target.
+ * Canvas backing-store size (IMPLEMENTATION_NOTES 3.12). When upscaling (VSR) is active, both
+ * models share the 2x geometry and present the internal image directly when it fits the target.
+ * When upscaling is inactive (TrueHDR-only, VFG-only, or TrueHDR+VFG), the backing store matches
+ * the source resolution clamped to the 4K ceiling so no redundant upscaling pixels are processed.
  */
 export function computeCanvasResolution(
   target: Size,
   sourceWidth: number,
   sourceHeight: number,
+  upscaleActive = true,
 ): CanvasResolution {
+  if (!upscaleActive) {
+    const clamped = clampToCeiling(sourceWidth, sourceHeight);
+    return { ...clamped, presentsInternal: false };
+  }
   const { width, height, mode } = decideOutput(sourceWidth, sourceHeight, target.width, target.height);
   return { width, height, presentsInternal: mode === 'direct' };
 }
@@ -587,6 +594,8 @@ export interface OverlayOptions {
   onLayout?: (layout: OverlayLayout) => void;
   /** Debounce for backing-store resizes during fullscreen transitions. */
   fullscreenResizeDebounceMs?: number;
+  /** Whether VSR upscaling is active (default true); false uses source resolution clamped to 4K. */
+  upscaleActive?: boolean;
   env?: OverlayEnvironment;
 }
 
@@ -684,11 +693,24 @@ export class CanvasOverlay {
   private destroyed = false;
   private fullscreenTransition = false;
   private transitionTimer: unknown = null;
+  private upscaleActive: boolean;
+  private webkitFullscreen = false;
 
   private readonly onViewport = (): void => {
     this.sync();
   };
   private readonly onFullscreenChange = (): void => {
+    this.fullscreenTransition = true;
+    this.armTransitionTimer();
+    this.sync();
+  };
+  private readonly onWebkitBeginFullscreen = (): void => {
+    this.webkitFullscreen = true;
+    this.restoreVideo();
+    this.sync();
+  };
+  private readonly onWebkitEndFullscreen = (): void => {
+    this.webkitFullscreen = false;
     this.fullscreenTransition = true;
     this.armTransitionTimer();
     this.sync();
@@ -710,6 +732,7 @@ export class CanvasOverlay {
     this.env = options.env ?? browserOverlayEnvironment();
     this.onLayout = options.onLayout;
     this.debounceMs = options.fullscreenResizeDebounceMs ?? 150;
+    this.upscaleActive = options.upscaleActive ?? true;
     this.picture = new VideoPictureGuard(video.style, () => { void this.env.getComputedStyle(video).objectPosition; },
       () => this.recordVideoStyleAttribute());
     this.canvas = this.env.document.createElement('canvas');
@@ -721,6 +744,8 @@ export class CanvasOverlay {
 
     for (const type of MEDIA_RESTORE_EVENTS) video.addEventListener(type, this.onRestoreEvent);
     for (const type of MEDIA_SYNC_EVENTS) video.addEventListener(type, this.onViewport);
+    video.addEventListener('webkitbeginfullscreen', this.onWebkitBeginFullscreen);
+    video.addEventListener('webkitendfullscreen', this.onWebkitEndFullscreen);
     this.env.addWindowListener('resize', this.onViewport);
     this.env.document.addEventListener('fullscreenchange', this.onFullscreenChange);
 
@@ -730,6 +755,26 @@ export class CanvasOverlay {
 
   get layout(): OverlayLayout | null {
     return this.currentLayout;
+  }
+
+  get isUpscaleActive(): boolean {
+    return this.upscaleActive;
+  }
+
+  /** Switches between VSR upscaled backing store and 1:1 source backing store (TrueHDR/VFG-only). */
+  setUpscaleActive(active: boolean): void {
+    if (this.destroyed || this.upscaleActive === active) return;
+    this.upscaleActive = active;
+    this.sync();
+  }
+
+  /**
+   * Restores the native picture and bumps the presentation epoch before reconfiguring the WebGPU
+   * swapchain (e.g. SDR <-> HDR mode switch) so no blank or mismatched frame is ever exposed.
+   */
+  prepareCanvasModeChange(): void {
+    if (this.destroyed) return;
+    this.restoreVideo();
   }
 
   /** True once a frame has been presented and the native video picture is hidden. */
@@ -839,7 +884,11 @@ export class CanvasOverlay {
 
     const doc = this.env.document;
     const fsEl = deepFullscreenElement(doc);
-    const fullscreen: FullscreenState = fsEl === this.video ? 'video' : fsEl && composedContains(fsEl, this.video) ? 'container' : 'none';
+    const webkitFs =
+      this.webkitFullscreen ||
+      (this.video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen === true;
+    const fullscreen: FullscreenState =
+      webkitFs || fsEl === this.video ? 'video' : fsEl && composedContains(fsEl, this.video) ? 'container' : 'none';
     if (fullscreen === 'video') {
       // A fullscreen <video> is composited alone; a sibling canvas cannot appear above it.
       this.restoreVideo();
@@ -914,7 +963,7 @@ export class CanvasOverlay {
     }
     const placement = computeCanvasPlacement(input, geometry);
     const target = { width: geometry.backingWidth, height: geometry.backingHeight };
-    const canvasRes = computeCanvasResolution(target, sourceWidth, sourceHeight);
+    const canvasRes = computeCanvasResolution(target, sourceWidth, sourceHeight, this.upscaleActive);
 
     // Normalise overlapping radii on the outer border box before deriving inner radii.
     const radius = (value: string, axis: number): number | null => {
@@ -1068,6 +1117,8 @@ export class CanvasOverlay {
     this.transitionTimer = null;
     for (const type of MEDIA_RESTORE_EVENTS) this.video.removeEventListener(type, this.onRestoreEvent);
     for (const type of MEDIA_SYNC_EVENTS) this.video.removeEventListener(type, this.onViewport);
+    this.video.removeEventListener('webkitbeginfullscreen', this.onWebkitBeginFullscreen);
+    this.video.removeEventListener('webkitendfullscreen', this.onWebkitEndFullscreen);
     this.env.removeWindowListener('resize', this.onViewport);
     this.env.document.removeEventListener('fullscreenchange', this.onFullscreenChange);
     this.unpatchVideo();

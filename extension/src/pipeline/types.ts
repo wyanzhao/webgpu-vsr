@@ -32,12 +32,17 @@ export const BASELINE_COEFFICIENTS: readonly (readonly number[])[] = [
 
 export type QualityTier = ModelId;
 
+/** Presentation colour space / transfer mode of the overlay WebGPU canvas. */
+export type CanvasMode = 'sdr' | 'hdr';
+
 export interface GpuContext {
   adapter: GPUAdapter;
   device: GPUDevice;
   hasTimestamps: boolean;
   /** 'bgra8unorm' if bgra8unorm-storage is available, else 'rgba8unorm'. */
   storageFormat: GPUTextureFormat;
+  /** True if the runtime supports rgba16float + display-p3 + extended tone mapping storage canvas. */
+  supportsHdrCanvas: boolean;
 }
 
 export interface SRComputePipeline {
@@ -58,30 +63,38 @@ export interface SRComputePipeline {
   destroy(): void;
 }
 
-/** Where a pipeline reads its source frame from. Production uses 'texture'. */
+/** Where a pipeline reads its source frame from. Production uses 'texture' or 'texture2d'. */
 export type SourceKind =
   /** GPUExternalTexture (importExternalTexture of a VideoFrame). */
   | 'texture'
+  /** Sampled 2D texture view (e.g. persistent rgba16float VFG slot / interpTex / vsrOutTex). */
+  | 'texture2d'
   /** Tightly packed RGBA8 bytes, one u32 per pixel (R in the low byte). */
   | 'rgba8'
   /** Pre-normalised half4 I = [2R-1, 2G-1, 2B-1, 0] per pixel (exact-testing only). */
   | 'half4';
 
-/** Where the final image goes. Production uses 'canvas'. */
+/** Where the final image goes. Production uses 'canvas' (SDR) or 'fp16-texture' (feeding TrueHDR). */
 export type OutputKind =
-  /** write-only storage texture view (canvas swap-chain texture). */
+  /** Write-only storage texture view (SDR canvas swap-chain texture, 8-bit quantized). */
   | 'canvas'
+  /** Write-only rgba16float storage texture view (unquantized [0, 1] RGB for TrueHDR composition). */
+  | 'fp16-texture'
   /** Planar FP16 RGB buffer (VSR head) or packed RGBA8 u32 buffer (resample). */
   | 'buffer';
 
 /** Source binding handed to a pipeline for one frame. */
 export type FrameSource =
   | { kind: 'texture'; texture: GPUExternalTexture }
+  | { kind: 'texture2d'; view: GPUTextureView }
   | { kind: 'rgba8'; buffer: GPUBuffer }
   | { kind: 'half4'; buffer: GPUBuffer };
 
 /** Destination binding for one frame. */
-export type FrameTarget = { kind: 'canvas'; view: GPUTextureView } | { kind: 'buffer'; buffer: GPUBuffer };
+export type FrameTarget =
+  | { kind: 'canvas'; view: GPUTextureView }
+  | { kind: 'fp16-texture'; view: GPUTextureView }
+  | { kind: 'buffer'; buffer: GPUBuffer };
 
 export type TimingSource = 'timestamp' | 'cpu';
 
@@ -91,4 +104,8 @@ export interface FrameTiming {
   timingSource: TimingSource;
   /** submit -> onSubmittedWorkDone (queue wait + execution + callback delivery), ms. */
   latencyMs: number;
+  /** Per-stage GPU execution durations in ms when FrameRing has stageCount > 1 and timestamps resolved. */
+  stageMs?: number[];
+  /** Scene-cut flag read back from GPU when piggybacked via FrameRing.encodeResolve(). */
+  shotCut?: boolean;
 }

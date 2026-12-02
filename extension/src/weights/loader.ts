@@ -211,6 +211,49 @@ export function uploadPackedWeightBundle(device: GPUDevice, bundle: WeightBundle
   return buffer;
 }
 
+const deviceWeightCache = new WeakMap<GPUDevice, Map<string, GPUBuffer>>();
+
+function weightBufferCacheKey(bundle: WeightBundle, packed: boolean): string {
+  return `${bundle.model}:${packed ? 'packed' : 'raw'}:${bundle.manifest.bundle_sha256}`;
+}
+
+/**
+ * Return a device-scoped cached weight GPUBuffer, packing and uploading at most once per
+ * (GPUDevice, model, layout, digest) across resizes, ABR switches and multi-video sessions.
+ * Callers must NOT destroy the returned shared buffer; entries are evicted on device loss
+ * or garbage-collected with the device.
+ */
+export function getCachedWeightBuffer(device: GPUDevice, bundle: WeightBundle, packed = true): GPUBuffer {
+  let byKey = deviceWeightCache.get(device);
+  if (!byKey) {
+    byKey = new Map();
+    deviceWeightCache.set(device, byKey);
+    const lost = (device as { lost?: Promise<unknown> }).lost;
+    if (lost && typeof lost.then === 'function') {
+      const evict = () => {
+        if (deviceWeightCache.get(device) === byKey) deviceWeightCache.delete(device);
+      };
+      void lost.then(evict, evict);
+    }
+  }
+  const key = weightBufferCacheKey(bundle, packed);
+  let buffer = byKey.get(key);
+  if (!buffer) {
+    buffer = packed ? uploadPackedWeightBundle(device, bundle) : uploadWeightBundle(device, bundle);
+    byKey.set(key, buffer);
+  }
+  return buffer;
+}
+
+/** Destroy and evict all cached weight buffers for a device (tests / explicit cleanup). */
+export function clearWeightBufferCache(device: GPUDevice): void {
+  const byKey = deviceWeightCache.get(device);
+  if (!byKey) return;
+  for (const buffer of byKey.values()) buffer.destroy();
+  byKey.clear();
+  deviceWeightCache.delete(device);
+}
+
 /** Offset of a tensor in vec4<f16> (8-byte) units, as consumed by the shaders. */
 export function vec4Offset(view: TensorView): number {
   if (view.elementOffset % 4 !== 0) throw new WeightValidationError(`${view.name}: element offset ${view.elementOffset} is not vec4-aligned`);

@@ -37,9 +37,11 @@ export const INELIGIBLE_REASONS = [
   'cross-origin',
   'no-upscale-needed',
   'hdr',
+  'sdr-display',
   'extension-disabled',
   'site-disabled',
   'site-rule-disabled',
+  'no-features-enabled',
   'webgpu-unavailable',
 ] as const;
 
@@ -58,9 +60,11 @@ export const REASON_POINT: Readonly<Record<IneligibleReason, EligibilityPoint>> 
   'cross-origin': 4,
   'no-upscale-needed': 5,
   hdr: 6,
+  'sdr-display': 6,
   'extension-disabled': 7,
   'site-disabled': 7,
   'site-rule-disabled': 7,
+  'no-features-enabled': 7,
   'webgpu-unavailable': 8,
 });
 
@@ -77,9 +81,11 @@ export const REASON_TEXT: Readonly<Record<IneligibleReason, string>> = Object.fr
   'cross-origin': 'Cross-origin video without a crossorigin attribute',
   'no-upscale-needed': 'Display size is less than 1.15x the source resolution',
   hdr: 'HDR video (PQ / HLG transfer) is left untouched',
+  'sdr-display': 'Auto HDR requires an HDR-capable display',
   'extension-disabled': 'WebGPU VSR is turned off',
   'site-disabled': 'Turned off for this site',
   'site-rule-disabled': 'Disabled by the built-in rule for this site',
+  'no-features-enabled': 'All enhancement features are turned off',
   'webgpu-unavailable': 'WebGPU device unavailable',
 });
 
@@ -144,6 +150,16 @@ export interface EligibilityInput {
   siteRuleEnabled: boolean;
   probeFrame: () => FrameProbeResult;
   gpuAvailable: () => boolean;
+  /** Lazy probe for HDR display headroom (`(dynamic-range: high)`); defaults to false when omitted. */
+  isHdrDisplay?: () => boolean;
+}
+
+export interface EligibleFeatures {
+  vsr: boolean;
+  trueHdr: boolean;
+  vfg: boolean;
+  displayHdr: boolean;
+  needsUpscale: boolean;
 }
 
 export interface EligibilityResult {
@@ -156,6 +172,8 @@ export interface EligibilityResult {
   sourceHeight: number;
   targetWidth: number;
   targetHeight: number;
+  /** Which enhancement features passed the gate (all false when ineligible). */
+  features: EligibleFeatures;
 }
 
 /** Origin of a media URL; blob:/data: and stream sources count as same-origin. */
@@ -199,8 +217,18 @@ export function settingsBlockReason(
   const override = siteOverrideFor(settings, hostname);
   const topOverride = topHostname === null ? undefined : siteOverrideFor(settings, topHostname);
   if (override === false || topOverride === false) return 'site-disabled';
-  return override === undefined && !siteRuleEnabled ? 'site-rule-disabled' : null;
+  if (override === undefined && !siteRuleEnabled) return 'site-rule-disabled';
+  if (!settings.vsrEnabled && !settings.trueHdrEnabled && !settings.vfgEnabled) return 'no-features-enabled';
+  return null;
 }
+
+const NO_FEATURES: Readonly<EligibleFeatures> = Object.freeze({
+  vsr: false,
+  trueHdr: false,
+  vfg: false,
+  displayHdr: false,
+  needsUpscale: false,
+});
 
 /** Evaluates the 8 points in order; see the module comment. */
 export function evaluateEligibility(input: EligibilityInput): EligibilityResult {
@@ -217,6 +245,7 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
     point: REASON_POINT[reason],
     reason,
     message: REASON_TEXT[reason],
+    features: { ...NO_FEATURES },
   });
 
   // 1. DRM / EME
@@ -255,13 +284,21 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   const frame = input.probeFrame();
   if (frame.tainted) return fail('tainted');
 
-  // 5. Resolution / upscale threshold (limiting axis) and strictly larger output
+  // 5. Resolution / upscale threshold (limiting axis) and strictly larger output.
+  // Bypassed when Auto HDR or Frame Generation is enabled so they can enhance 1:1 sources.
   const { width: tw, height: th } = input.target;
   const scale = Math.min(tw / g.videoWidth, th / g.videoHeight);
-  if (!(scale >= MIN_UPSCALE_FACTOR) || !(tw * th > g.videoWidth * g.videoHeight)) return fail('no-upscale-needed');
+  const needsUpscale = scale >= MIN_UPSCALE_FACTOR && tw * th > g.videoWidth * g.videoHeight;
+  const { vsrEnabled, trueHdrEnabled, vfgEnabled } = input.settings;
+  if (vsrEnabled && !trueHdrEnabled && !vfgEnabled && !needsUpscale) return fail('no-upscale-needed');
 
-  // 6. Dynamic range
+  // 6. Dynamic range: native HDR (PQ/HLG) is always left untouched (never double-HDR).
   if (isHdrTransfer(frame.transfer)) return fail('hdr');
+  const displayHdr = trueHdrEnabled ? (input.isHdrDisplay ? input.isHdrDisplay() : false) : false;
+  const vsrActive = vsrEnabled && needsUpscale;
+  const trueHdrActive = trueHdrEnabled && displayHdr;
+  const vfgActive = vfgEnabled;
+  if (trueHdrEnabled && !displayHdr && !vsrActive && !vfgActive) return fail('sdr-display');
 
   // 7. User / site settings
   const settingsBlock = settingsBlockReason(input.settings, input.hostname, input.topHostname, input.siteRuleEnabled);
@@ -270,7 +307,14 @@ export function evaluateEligibility(input: EligibilityInput): EligibilityResult 
   // 8. WebGPU device availability
   if (!input.gpuAvailable()) return fail('webgpu-unavailable');
 
-  return { ...base, eligible: true, point: null, reason: null, message: null };
+  return {
+    ...base,
+    eligible: true,
+    point: null,
+    reason: null,
+    message: null,
+    features: { vsr: vsrActive, trueHdr: trueHdrActive, vfg: vfgActive, displayHdr, needsUpscale },
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -366,6 +410,22 @@ export function probeVideoFrame(video: HTMLVideoElement): ProbedFrame {
   }
 }
 
+export function detectHdrDisplay(
+  win?: { matchMedia?: (query: string) => { matches: boolean } },
+): boolean {
+  const target = win ?? (typeof window !== 'undefined' ? window : undefined);
+  if (!target || typeof target.matchMedia !== 'function') return false;
+  try {
+    return target.matchMedia('(dynamic-range: high)').matches === true;
+  } catch {
+    return false;
+  }
+}
+
+export function isWebkitVideoFullscreen(video: HTMLVideoElement): boolean {
+  return (video as HTMLVideoElement & { webkitDisplayingFullscreen?: boolean }).webkitDisplayingFullscreen === true;
+}
+
 export interface LiveInputDeps {
   settings: UserSettings;
   hostname: string;
@@ -374,12 +434,17 @@ export interface LiveInputDeps {
   latches: EligibilityLatches;
   probeFrame: () => FrameProbeResult;
   gpuAvailable: () => boolean;
+  /** Injectable HDR display probe; defaults to matchMedia('(dynamic-range: high)'). */
+  isHdrDisplay?: () => boolean;
   /** Whether an active overlay established a usable parent positioning context. */
   layoutSupported?: boolean;
   /** Active overlays suspend their picture-hiding override for these synchronous reads. */
   readSiteStyle?: <T>(read: () => T) => T;
   /** Defaults to the global window. */
-  win?: Pick<Window, 'getComputedStyle' | 'devicePixelRatio' | 'location'> & { document: Document };
+  win?: Pick<Window, 'getComputedStyle' | 'devicePixelRatio' | 'location'> & {
+    document: Document;
+    matchMedia?: (query: string) => { matches: boolean };
+  };
 }
 
 /** Reads a live video element into an {@link EligibilityInput}. */
@@ -436,7 +501,7 @@ export function collectEligibilityInput(video: HTMLVideoElement, deps: LiveInput
     drm: { mediaKeys: video.mediaKeys != null, encryptedEventLatched: deps.latches.isDrmLatched(video) },
     presentation: {
       pictureInPicture: (doc as Document & { pictureInPictureElement?: Element | null }).pictureInPictureElement === video,
-      videoIsFullscreenElement: deepFullscreenElement(doc) === video,
+      videoIsFullscreenElement: deepFullscreenElement(doc) === video || isWebkitVideoFullscreen(video),
     },
     geometry: {
       connected,
@@ -476,5 +541,6 @@ export function collectEligibilityInput(video: HTMLVideoElement, deps: LiveInput
     siteRuleEnabled: deps.siteRuleEnabled,
     probeFrame: deps.probeFrame,
     gpuAvailable: deps.gpuAvailable,
+    isHdrDisplay: deps.isHdrDisplay ?? (() => detectHdrDisplay(win)),
   };
 }

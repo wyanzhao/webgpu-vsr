@@ -8,17 +8,63 @@
  * The panel has `pointer-events: none`, so it never intercepts player input.
  */
 
-import type { VideoReport } from '../shared/messages';
+import type { SessionTelemetry, VfgStatus, VideoReport } from '../shared/messages';
 import type { Rect } from './overlay';
 import { captureLayoutSnapshot, compareLayoutSnapshots, registerExtensionNode, type LayoutSnapshotEnvironment } from './invariance';
 
 export const HUD_MIN_INTERVAL_MS = 250;
 export const HUD_CLASS = 'webgpu-vsr-hud';
-export const HUD_LINE_COUNT = 5;
+export const HUD_LINE_COUNT = 6;
 const HUD_MARGIN_PX = 8;
+const SHOT_CUT_FLASH_MS = 1000;
 
 function dims(w: number, h: number): string {
   return `${w}×${h}`;
+}
+
+function vfgBadge(status: VfgStatus): string | null {
+  switch (status) {
+    case 'active':
+      return 'VFG 2×';
+    case 'bypassed-high-fps':
+      return 'VFG bypass (>60 fps)';
+    case 'bypassed-display-hz':
+      return 'VFG bypass (60 Hz)';
+    case 'bypassed-rate':
+      return 'VFG bypass (rate)';
+    case 'degraded':
+      return 'VFG degraded';
+    case 'off':
+    default:
+      return null;
+  }
+}
+
+function formatActiveHeader(t: SessionTelemetry | null): string {
+  const stages = t?.activeStages;
+  if (!stages) return 'WebGPU VSR · ACTIVE';
+  const tags: string[] = [];
+  const vfg = vfgBadge(stages.vfg);
+  if (vfg) tags.push(vfg);
+  if (stages.vsr) tags.push('VSR');
+  if (stages.trueHdr) tags.push('HDR');
+  return tags.length > 0 ? `WebGPU VSR · ACTIVE · [${tags.join(' · ')}]` : 'WebGPU VSR · ACTIVE';
+}
+
+function formatStageLine(t: SessionTelemetry): string {
+  if (!t.stageMs) return `Stage VSR ${t.gpuTimeMeanMs.toFixed(2)} ms`;
+  const parts: string[] = [];
+  const stages = t.activeStages;
+  if (stages ? stages.vfg === 'active' || t.stageMs.vfg > 0 : t.stageMs.vfg > 0) {
+    parts.push(`VFG ${t.stageMs.vfg.toFixed(2)}`);
+  }
+  if (stages ? stages.vsr || t.stageMs.vsr > 0 : t.stageMs.vsr > 0) {
+    parts.push(`VSR ${t.stageMs.vsr.toFixed(2)}`);
+  }
+  if (stages ? stages.trueHdr || t.stageMs.trueHdr > 0 : t.stageMs.trueHdr > 0) {
+    parts.push(`HDR ${t.stageMs.trueHdr.toFixed(2)}`);
+  }
+  return parts.length > 0 ? `Stage ${parts.join(' · ')} ms` : 'Stage –';
 }
 
 /** Pure formatter: the HUD's text lines for a report (always {@link HUD_LINE_COUNT} lines). */
@@ -27,7 +73,7 @@ export function formatHudLines(report: VideoReport): string[] {
   const lines: string[] = [];
   switch (report.state) {
     case 'active':
-      lines.push('WebGPU VSR · ACTIVE');
+      lines.push(formatActiveHeader(t));
       break;
     case 'eligible':
       lines.push('WebGPU VSR · ELIGIBLE · starting');
@@ -41,10 +87,25 @@ export function formatHudLines(report: VideoReport): string[] {
   }
   if (report.state === 'active' && t) {
     const scale = t.inputWidth > 0 ? t.outputWidth / t.inputWidth : 0;
-    lines.push(`Res   ${dims(t.inputWidth, t.inputHeight)} → ${dims(t.outputWidth, t.outputHeight)} (${scale.toFixed(2)}x)`);
-    lines.push(`Model ${t.activeModel}`);
+    const rangeTag =
+      t.dynamicRange === 'hdr-edr'
+        ? ` · EDR P3${t.hdrPeakNits ? ` ${Math.round(t.hdrPeakNits)} nit` : ''}`
+        : t.dynamicRange === 'sdr'
+          ? ' · SDR'
+          : '';
+    lines.push(`Res   ${dims(t.inputWidth, t.inputHeight)} → ${dims(t.outputWidth, t.outputHeight)} (${scale.toFixed(2)}x)${rangeTag}`);
+    const debandTag = t.activeStages?.trueHdr ? ` · DL-Deband ${t.activeStages.deband ? 'ON' : 'OFF'}` : '';
+    lines.push(`Model ${t.activeModel}${debandTag}`);
     lines.push(`GPU   ${t.gpuTimeMeanMs.toFixed(2)} ms mean · ${t.gpuTimeP95Ms.toFixed(2)} ms p95 (${t.timingSource === 'timestamp' ? 'GPU timestamps' : 'CPU cadence'})`);
-    lines.push(`FPS   ${t.fps.toFixed(1)} · dropped ${t.droppedFrames}`);
+    lines.push(formatStageLine(t));
+    const fpsText =
+      t.activeStages?.vfg === 'active' && typeof t.sourceFps === 'number' && t.sourceFps > 0
+        ? `${t.fps.toFixed(1)} (${t.sourceFps.toFixed(1)}×2)`
+        : t.fps.toFixed(1);
+    const showCuts = typeof t.shotCuts === 'number' && (t.activeStages?.vfg === 'active' || t.shotCuts > 0);
+    const cutFlash = typeof t.lastShotCutAgoMs === 'number' && t.lastShotCutAgoMs < SHOT_CUT_FLASH_MS ? ' [CUT]' : '';
+    const cutText = showCuts ? ` · cuts ${t.shotCuts}${cutFlash}` : '';
+    lines.push(`FPS   ${fpsText} · dropped ${t.droppedFrames}${cutText}`);
   } else {
     const source = report.sourceWidth > 0 && report.sourceHeight > 0 ? dims(report.sourceWidth, report.sourceHeight) : '–';
     const target = report.targetWidth > 0 && report.targetHeight > 0 ? `${dims(report.targetWidth, report.targetHeight)} px` : '–';
@@ -52,6 +113,7 @@ export function formatHudLines(report: VideoReport): string[] {
     lines.push(`Player target ${target}`);
     lines.push('VSR output –');
     lines.push('Model –');
+    lines.push('Stage –');
   }
   return lines;
 }

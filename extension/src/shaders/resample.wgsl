@@ -34,6 +34,7 @@ fn cubic_weights(t: f32) -> vec4<f32> {
 }
 #endif
 
+#if !FP16_OUT
 // round-half-up of s >= 0, identical to add.rz(s, 0.5) followed by truncation:
 // floor(s) + (frac(s) >= 0.5), where s - floor(s) is exact.
 fn round_half_up(s: vec3<f32>) -> vec3<f32> {
@@ -44,6 +45,7 @@ fn round_half_up(s: vec3<f32>) -> vec3<f32> {
 fn to_bytes(acc: vec3<f32>) -> vec3<f32> {
   return round_half_up(clamp(acc, vec3<f32>(0.0), vec3<f32>(1.0)) * 255.0);
 }
+#endif
 
 @compute @workgroup_size(32, 8)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -89,5 +91,9 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
   }
 #endif
+#if FP16_OUT
+  store_out(gid.x, gid.y, acc);
+#else
   store_out(gid.x, gid.y, to_bytes(acc));
+#endif
 }
