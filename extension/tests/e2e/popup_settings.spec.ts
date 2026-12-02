@@ -57,6 +57,18 @@ const EXPECTED = {
   siteOverrides: { localhost: false },
 };
 
+async function expectPopupFits(page: Page): Promise<void> {
+  const box = await page.evaluate(() => ({
+    scrollHeight: document.body.scrollHeight,
+    clientHeight: document.body.clientHeight,
+    scrollWidth: document.body.scrollWidth,
+    clientWidth: document.body.clientWidth,
+  }));
+  expect(box.scrollHeight).toBeLessThanOrEqual(580);
+  expect(box.scrollHeight).toBeLessThanOrEqual(box.clientHeight + 1);
+  expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth + 1);
+}
+
 async function expectPopupShows(page: Page): Promise<void> {
   await expect(page.locator('#enabled')).not.toBeChecked();
   await expect(page.locator('#vsr-enabled')).toBeChecked();
@@ -107,6 +119,10 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     await expect(popup.locator('#truehdr-body')).toBeHidden();
     await expect(popup.locator('#vfg-enabled')).not.toBeChecked();
     await expect(popup.locator('#vfg-body')).toBeHidden();
+
+    // Regression: popup must fit inside browser popover height budget (580 px) without clipping
+    // or horizontal overflow in the default state.
+    await expectPopupFits(popup);
 
     // Each control round-trips through the service worker into storage.
     await popup.locator('#quality').selectOption('2');
@@ -193,6 +209,8 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     await popup.reload();
     await expect(popup.locator('body')).toHaveAttribute('data-ready', 'true');
     await expectPopupShows(popup);
+    // Regression: even with VSR + TrueHDR + VFG all expanded, popup still fits in 580 px.
+    await expectPopupFits(popup);
     expect(await popup.evaluate(() => chrome.runtime.sendMessage({ type: 'GET_SETTINGS' }))).toEqual({ type: 'GET_SETTINGS_RESPONSE', settings: EXPECTED });
     // The worker is running again (Chrome keeps the target id of a registration's version; the
     // marker below shows that the global scope is new).

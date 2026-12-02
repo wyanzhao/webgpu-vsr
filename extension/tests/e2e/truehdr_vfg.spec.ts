@@ -186,7 +186,7 @@ hdrTest.describe('TrueHDR + VFG + VSR end-to-end (HDR display)', () => {
 
       const extId = new URL(worker.url()).host;
       const popup = await context.newPage();
-      await popup.setViewportSize({ width: 380, height: 820 });
+      await popup.setViewportSize({ width: 620, height: 640 });
       await popup.goto(`chrome-extension://${extId}/popup.html?tabId=${tabId}`);
       await expect(popup.locator('body')).toHaveAttribute('data-ready', 'true');
       await popup.locator('summary.tuning-summary').click();

@@ -200,6 +200,7 @@ function render(): void {
     ui.site.disabled = h === null;
     ui.site.checked = h === null ? false : siteOverrideFor(settings, h) !== false;
     ui.siteHost.textContent = h ?? 'No website in this tab';
+    ui.siteHost.title = h ?? '';
 
     // VSR card
     ui.vsrEnabled.checked = settings.vsrEnabled;
