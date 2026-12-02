@@ -1,0 +1,262 @@
+{
+  "model": "truehdr-deband",
+  "format_version": 1,
+  "byte_order": "little_endian",
+  "alignment_bytes": 16,
+  "source_lib_sha256": "2ec41bc1a5664c44f2a8a97ab59e60890ab3becda143b753337d12588c993688",
+  "architecture": {
+    "name": "Flatten_DLDebander",
+    "input_channels": 4,
+    "unshuffle_factor": 2,
+    "layers": [
+      {
+        "name": "conv0",
+        "in_channels": 16,
+        "out_channels": 32,
+        "kernel": [
+          7,
+          7
+        ],
+        "stride": 1,
+        "pad": 3,
+        "activation": "leaky_relu",
+        "leaky_slope": 0.1,
+        "post_op": "max_pool_2x2"
+      },
+      {
+        "name": "conv1",
+        "in_channels": 32,
+        "out_channels": 64,
+        "kernel": [
+          5,
+          5
+        ],
+        "stride": 1,
+        "pad": 2,
+        "activation": "leaky_relu",
+        "leaky_slope": 0.1,
+        "post_op": null
+      },
+      {
+        "name": "conv2",
+        "pre_op": "nearest_upsample_2x",
+        "in_channels": 64,
+        "out_channels": 32,
+        "kernel": [
+          3,
+          3
+        ],
+        "stride": 1,
+        "pad": 1,
+        "activation": "leaky_relu",
+        "leaky_slope": 0.1,
+        "post_op": null
+      },
+      {
+        "name": "conv3",
+        "pre_op": "nearest_upsample_2x",
+        "in_channels": 32,
+        "out_channels": 8,
+        "kernel": [
+          3,
+          3
+        ],
+        "stride": 1,
+        "pad": 1,
+        "activation": "relu",
+        "post_op": null
+      }
+    ],
+    "debanding_lut_length": 500128
+  },
+  "total_size_bytes": 1194576,
+  "raw_payload_bytes": 1194576,
+  "bundle_sha256": "b6171c456081e65b9ce842d1ead1b3ef48728ac619340d045bc914c83576faa3",
+  "tensor_count": 10,
+  "tensors": {
+    "Flatten_DLDebander_conv0_weight_7x7": {
+      "offset": 0,
+      "size": 50176,
+      "dtype": "float16",
+      "logical_shape": [
+        32,
+        16,
+        7,
+        7
+      ],
+      "physical_shape": [
+        32,
+        7,
+        7,
+        16
+      ],
+      "physical_layout": "KRSC",
+      "layer": "conv0",
+      "kind": "weight",
+      "op": "7x7",
+      "sha256": "c7af2d5611227fddfad982078705599ac0861aa946540e8b3cbf550520242dba"
+    },
+    "Flatten_DLDebander_conv0_bias_7x7": {
+      "offset": 50176,
+      "size": 64,
+      "dtype": "float16",
+      "logical_shape": [
+        32
+      ],
+      "physical_shape": [
+        32
+      ],
+      "physical_layout": null,
+      "layer": "conv0",
+      "kind": "bias",
+      "op": "7x7",
+      "sha256": "22f8074732b41c5eddc1acf2131434500a0f7ee5a434931c21122921b178dea8"
+    },
+    "Flatten_DLDebander_conv1_weight_5x5": {
+      "offset": 50240,
+      "size": 102400,
+      "dtype": "float16",
+      "logical_shape": [
+        64,
+        32,
+        5,
+        5
+      ],
+      "physical_shape": [
+        64,
+        5,
+        5,
+        32
+      ],
+      "physical_layout": "KRSC",
+      "layer": "conv1",
+      "kind": "weight",
+      "op": "5x5",
+      "sha256": "3922f26bb2370c615410ba288cd11ef19d2862031d440dabe548b8154b1f3b90"
+    },
+    "Flatten_DLDebander_conv1_bias_5x5": {
+      "offset": 152640,
+      "size": 128,
+      "dtype": "float16",
+      "logical_shape": [
+        64
+      ],
+      "physical_shape": [
+        64
+      ],
+      "physical_layout": null,
+      "layer": "conv1",
+      "kind": "bias",
+      "op": "5x5",
+      "sha256": "e9911c88a711e888555f3005500fc6ac65d049f3b33de7294c16689867d8813b"
+    },
+    "Flatten_DLDebander_conv2_weight_3x3": {
+      "offset": 152768,
+      "size": 36864,
+      "dtype": "float16",
+      "logical_shape": [
+        32,
+        64,
+        3,
+        3
+      ],
+      "physical_shape": [
+        32,
+        3,
+        3,
+        64
+      ],
+      "physical_layout": "KRSC",
+      "layer": "conv2",
+      "kind": "weight",
+      "op": "3x3",
+      "sha256": "49fb5eaf30c9f05e4584ceb8c1a2aba914fac5f64c57a08c81e5b01150e0f593"
+    },
+    "Flatten_DLDebander_conv2_bias_3x3": {
+      "offset": 189632,
+      "size": 64,
+      "dtype": "float16",
+      "logical_shape": [
+        32
+      ],
+      "physical_shape": [
+        32
+      ],
+      "physical_layout": null,
+      "layer": "conv2",
+      "kind": "bias",
+      "op": "3x3",
+      "sha256": "a629817051224f9f97b7f96b6487f76c3de6a9761421585d9edca0f877c6b736"
+    },
+    "Flatten_DLDebander_conv3_weight_3x3": {
+      "offset": 189696,
+      "size": 4608,
+      "dtype": "float16",
+      "logical_shape": [
+        8,
+        32,
+        3,
+        3
+      ],
+      "physical_shape": [
+        8,
+        3,
+        3,
+        32
+      ],
+      "physical_layout": "KRSC",
+      "layer": "conv3",
+      "kind": "weight",
+      "op": "3x3",
+      "sha256": "5065628e9de20c0199ed67080989d6540c29a8ac562e9999591a401ae5a5968d"
+    },
+    "Flatten_DLDebander_conv3_bias_3x3": {
+      "offset": 194304,
+      "size": 16,
+      "dtype": "float16",
+      "logical_shape": [
+        8
+      ],
+      "physical_shape": [
+        8
+      ],
+      "physical_layout": null,
+      "layer": "conv3",
+      "kind": "bias",
+      "op": "3x3",
+      "sha256": "8d0f74ef37d496ff8bc6d03ea4111cb2ab1700c619bf425d119336b996e812eb"
+    },
+    "truehdr_debanding_randR": {
+      "offset": 194320,
+      "size": 500128,
+      "dtype": "uint8",
+      "logical_shape": [
+        500128
+      ],
+      "physical_shape": [
+        500128
+      ],
+      "physical_layout": null,
+      "layer": "deband_lut",
+      "kind": "lut",
+      "op": "polar_radius",
+      "sha256": "9173bfdabf4cc9205007ada88462dc88a57e04f08cda834c7c8344d29dffa8a6"
+    },
+    "truehdr_debanding_randAngle": {
+      "offset": 694448,
+      "size": 500128,
+      "dtype": "uint8",
+      "logical_shape": [
+        500128
+      ],
+      "physical_shape": [
+        500128
+      ],
+      "physical_layout": null,
+      "layer": "deband_lut",
+      "kind": "lut",
+      "op": "polar_angle",
+      "sha256": "7c4ba4d8bced6acb19cc1169bc88c2fec927c7a22fe9708b4cad8398c4071e55"
+    }
+  }
+}
