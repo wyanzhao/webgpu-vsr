@@ -7,6 +7,8 @@ import { fileURLToPath } from 'node:url';
 import type { Page } from '@playwright/test';
 import type { HarnessApi } from './harness';
 import { createWeightBundle } from '../../src/weights/loader';
+import { createTrueHdrBundle, type TrueHdrBundle, type TrueHdrManifest } from '../../src/weights/truehdr_loader';
+import { createVfgWeightBundle, type VfgWeightBundle, type VfgWeightManifest } from '../../src/weights/vfg_loader';
 import type { WeightBundle, WeightManifest } from '../../src/weights/types';
 import type { ModelId } from '../../src/pipeline/types';
 import type { RefWeights } from '../reference/network';
@@ -58,6 +60,36 @@ export function loadBundle(model: ModelId): Promise<WeightBundle> {
     bundleCache.set(model, b);
   }
   return b;
+}
+
+let trueHdrCache: Promise<TrueHdrBundle> | null = null;
+/** The shipped TrueHDR bundle, validated by the production loader. */
+export function loadTrueHdrBundleNode(): Promise<TrueHdrBundle> {
+  if (!trueHdrCache) {
+    const dir = join(EXTENSION_ROOT, 'public', 'weights');
+    const manifest = JSON.parse(readFileSync(join(dir, 'truehdr-deband.json'), 'utf8')) as TrueHdrManifest;
+    const raw = readFileSync(join(dir, 'truehdr-deband.bin'));
+    trueHdrCache = createTrueHdrBundle(
+      manifest,
+      raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+    );
+  }
+  return trueHdrCache;
+}
+
+let vfgCache: Promise<VfgWeightBundle> | null = null;
+/** The shipped VFG FGX_Small bundle, validated by the production loader. */
+export function loadVfgBundleNode(): Promise<VfgWeightBundle> {
+  if (!vfgCache) {
+    const dir = join(EXTENSION_ROOT, 'public', 'weights');
+    const manifest = JSON.parse(readFileSync(join(dir, 'vfg-small.json'), 'utf8')) as VfgWeightManifest;
+    const raw = readFileSync(join(dir, 'vfg-small.bin'));
+    vfgCache = createVfgWeightBundle(
+      manifest,
+      raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer,
+    );
+  }
+  return vfgCache;
 }
 
 export function refWeights(bundle: WeightBundle): RefWeights {

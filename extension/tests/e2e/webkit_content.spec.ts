@@ -243,4 +243,92 @@ test.describe('Safari build on WebKit', () => {
 
     expect(errors).toEqual([]);
   });
+
+  test('TrueHDR + VFG active rendering, live slider updates, and exact off-switch rollback on WebKit', async () => {
+    const url = await servePage(
+      context,
+      'webkit-truehdr-vfg',
+      playerPage([{ id: 'a', width: 960, height: 540, clip: 'clip_540p30.webm', loop: true, videoStyle: 'object-position: 25% 75%;' }]),
+    );
+    const page = await context.newPage();
+    const errors: string[] = [];
+    page.on('pageerror', (e) => errors.push(e.message));
+    page.on('console', (m) => {
+      if (m.type() === 'error') errors.push(m.text());
+    });
+    // Ensure (dynamic-range: high) matches in headless WebKit so TrueHDR activates on the 1:1 player.
+    await page.addInitScript(() => {
+      const orig = window.matchMedia.bind(window);
+      window.matchMedia = (q: string) =>
+        q.includes('dynamic-range') && q.includes('high')
+          ? ({
+              matches: true,
+              media: q,
+              onchange: null,
+              addListener() {},
+              removeListener() {},
+              addEventListener() {},
+              removeEventListener() {},
+              dispatchEvent: () => false,
+            } as unknown as MediaQueryList)
+          : orig(q);
+    });
+    await page.goto(url);
+    await page.waitForFunction(() => document.querySelector('video')!.readyState >= 2);
+    const pageStyle = await page.evaluate(() => document.querySelector('video')!.style.cssText);
+    await injectExtension(page);
+
+    // At 1:1 (960x540), default VSR-only is ineligible (no-upscale-needed).
+    await expect.poll(async () => (await videoReports(page))[0]?.reason, { timeout: 15000 }).toBe('no-upscale-needed');
+
+    // Enabling TrueHDR + VFG bypasses the 1.15x upscale threshold and activates on WebKit WebGPU!
+    await patchSettings(page, {
+      vsrEnabled: false,
+      trueHdrEnabled: true,
+      trueHdrLuminance: 800,
+      trueHdrDebanding: true,
+      vfgEnabled: true,
+      vfgShotCutDetection: true,
+      hudEnabled: true,
+    });
+    const t = await waitForTelemetry(
+      page,
+      (tel) => tel.presentedFrames >= 3 && tel.activeStages?.trueHdr === true && tel.dynamicRange === 'hdr-edr',
+    );
+    expect(t.inputWidth).toBe(960);
+    expect(t.inputHeight).toBe(540);
+    expect(t.hdrPeakNits).toBe(800);
+    await expect.poll(() => pictureHidden(page)).toBe(true);
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const panel = document.querySelector('.webgpu-vsr-hud')?.shadowRoot?.querySelector('.panel');
+          return panel ? getComputedStyle(panel).visibility : null;
+        }),
+      )
+      .toBe('visible');
+
+    // Live TrueHDR slider update does not rebuild the pipeline (pipelineInits stays constant)
+    const initsBefore = t.pipelineInits;
+    await patchSettings(page, { trueHdrLuminance: 1200, trueHdrContrast: 130, trueHdrDebanding: false });
+    const t2 = await waitForTelemetry(
+      page,
+      (tel) => tel.presentedFrames > t.presentedFrames && tel.hdrPeakNits === 1200 && tel.activeStages?.deband === false,
+    );
+    expect(t2.pipelineInits).toBe(initsBefore);
+    console.log(
+      `[webkit-truehdr-vfg] ${t2.inputWidth}x${t2.inputHeight}->${t2.outputWidth}x${t2.outputHeight} model=${t2.activeModel} ` +
+        `vfg=${t2.activeStages?.vfg} hdr=${t2.hdrPeakNits}nit GPU=${t2.gpuTimeMeanMs.toFixed(2)}ms fps=${t2.fps.toFixed(1)}`,
+    );
+
+    // Off switch removes canvas + HUD and restores exact inline style
+    await patchSettings(page, { enabled: false });
+    await expect.poll(() => pictureHidden(page)).toBe(false);
+    await expect.poll(() => page.evaluate(() => document.querySelector('canvas.webgpu-vsr-canvas') === null)).toBe(true);
+    await expect.poll(() => page.evaluate(() => document.querySelector('.webgpu-vsr-hud') === null)).toBe(true);
+    expect(await page.evaluate(() => document.querySelector('video')!.style.cssText)).toBe(pageStyle);
+    await expect.poll(async () => (await videoReports(page))[0]?.reason).toBe('extension-disabled');
+
+    expect(errors).toEqual([]);
+  });
 });

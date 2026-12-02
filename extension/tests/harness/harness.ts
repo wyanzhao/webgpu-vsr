@@ -7,11 +7,16 @@
 import { GpuDeviceManager, configureCanvas, createGpuContext } from '../../src/pipeline/device';
 import { FrameRing } from '../../src/pipeline/ring';
 import { cubicProductTable, cubicWeightTable } from '../../src/pipeline/cubic_weights';
+import { ComposedPipeline } from '../../src/pipeline/composed_pipeline';
+import { TrueHdrPipeline, type TrueHdrParams } from '../../src/pipeline/truehdr_pipeline';
+import { VfgPipeline } from '../../src/pipeline/vfg_pipeline';
 import { VsrPipeline } from '../../src/pipeline/vsr_pipeline';
 import { encodeLayerParams, getComputePipeline, resampleParams, type ConvSpec, type LayerParamsData } from '../../src/pipeline/shader_source';
 import type { VsrBufferName } from '../../src/pipeline/memory';
 import type { GpuContext, ModelId, OutputKind } from '../../src/pipeline/types';
 import { createWeightBundle, loadWeightBundle, sha256Hex } from '../../src/weights/loader';
+import { loadTrueHdrBundle, type TrueHdrBundle } from '../../src/weights/truehdr_loader';
+import { loadVfgWeightBundle, type VfgWeightBundle } from '../../src/weights/vfg_loader';
 import { tensorName, type WeightBundle, type WeightManifest } from '../../src/weights/types';
 import { fromBase64, toBase64 } from '../reference/patterns';
 import { readBack } from './gpu_readback';
@@ -30,6 +35,63 @@ function realBundle(model: ModelId): Promise<WeightBundle> {
     bundles.set(model, b);
   }
   return b;
+}
+
+let trueHdrBundlePromise: Promise<TrueHdrBundle> | null = null;
+function realTrueHdrBundle(): Promise<TrueHdrBundle> {
+  if (!trueHdrBundlePromise) {
+    trueHdrBundlePromise = loadTrueHdrBundle({ baseUrl: '/weights/' });
+  }
+  return trueHdrBundlePromise;
+}
+
+let vfgBundlePromise: Promise<VfgWeightBundle> | null = null;
+function realVfgBundle(): Promise<VfgWeightBundle> {
+  if (!vfgBundlePromise) {
+    vfgBundlePromise = loadVfgWeightBundle({ baseUrl: '/weights/' });
+  }
+  return vfgBundlePromise;
+}
+
+function uploadRgba16fTexture(device: GPUDevice, f16Bytes: Uint8Array, width: number, height: number): GPUTexture {
+  const expected = width * height * 8;
+  if (f16Bytes.byteLength !== expected) {
+    throw new Error(`uploadRgba16fTexture: got ${f16Bytes.byteLength} B, expected ${expected} B for ${width}x${height}`);
+  }
+  const tex = device.createTexture({
+    label: 'harness-rgba16f-src',
+    size: [width, height],
+    format: 'rgba16float',
+    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.COPY_SRC,
+  });
+  device.queue.writeTexture(
+    { texture: tex },
+    f16Bytes as Uint8Array<ArrayBuffer>,
+    { bytesPerRow: width * 8, rowsPerImage: height },
+    { width, height },
+  );
+  return tex;
+}
+
+/** Read an rgba16float texture back as tightly packed Float16 RGBA bytes (8 B/pixel). */
+async function readRgba16fTexture(device: GPUDevice, texture: GPUTexture): Promise<Uint8Array> {
+  const w = texture.width;
+  const h = texture.height;
+  const rowBytes = w * 8;
+  const bytesPerRow = Math.ceil(rowBytes / 256) * 256;
+  const buf = device.createBuffer({ size: bytesPerRow * h, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+  const enc = device.createCommandEncoder();
+  enc.copyTextureToBuffer({ texture }, { buffer: buf, bytesPerRow }, { width: w, height: h });
+  device.queue.submit([enc.finish()]);
+  await buf.mapAsync(GPUMapMode.READ);
+  const raw = new Uint8Array(buf.getMappedRange());
+  const out = new Uint8Array(rowBytes * h);
+  for (let y = 0; y < h; y++) {
+    out.set(raw.subarray(y * bytesPerRow, y * bytesPerRow + rowBytes), y * rowBytes);
+  }
+  buf.unmap();
+  buf.destroy();
+  return out;
 }
 
 function storageBuffer(device: GPUDevice, bytes: Uint8Array): GPUBuffer {
@@ -352,6 +414,7 @@ async function info() {
     hasF16: ctx.device.features.has('shader-f16'),
     hasTimestamps: ctx.hasTimestamps,
     storageFormat: ctx.storageFormat,
+    supportsHdrCanvas: ctx.supportsHdrCanvas,
     maxComputeWorkgroupStorageSize: ctx.device.limits.maxComputeWorkgroupStorageSize,
   };
 }
@@ -539,7 +602,671 @@ async function profile(args: ProfileArgs) {
   return { labels, perStep };
 }
 
-const api = { info, runNetwork, runHeadFixture, runConv, runResample, runProduction, deviceRecovery, bench, profile };
+export interface RunVsrFp16Args {
+  model: ModelId;
+  width: number;
+  height: number;
+  outWidth: number;
+  outHeight: number;
+  rgbaF16: string;
+  sharpness?: number;
+  fastFp16?: boolean;
+}
+
+/** Run VsrPipeline in texture2d -> fp16-texture mode (unquantized rgba16float output). */
+async function runVsrFp16(args: RunVsrFp16Args) {
+  const ctx = await gpuContext();
+  const { device } = ctx;
+  return withValidation(device, async () => {
+    const srcTex = uploadRgba16fTexture(device, fromBase64(args.rgbaF16), args.width, args.height);
+    const outTex = device.createTexture({
+      label: 'harness-vsr-fp16-out',
+      size: [args.outWidth, args.outHeight],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    const srcView = srcTex.createView();
+    const outView = outTex.createView();
+    const pipe = new VsrPipeline({
+      model: args.model,
+      storageFormat: ctx.storageFormat,
+      weights: await realBundle(args.model),
+      source: 'texture2d',
+      output: 'fp16-texture',
+      sharpness: args.sharpness,
+      fastFp16: args.fastFp16,
+    });
+    try {
+      await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight, {
+        inputViews: [srcView],
+        outputView: outView,
+      });
+      const enc = device.createCommandEncoder();
+      pipe.encodeFrame(enc, { kind: 'texture2d', view: srcView }, { kind: 'fp16-texture', view: outView });
+      device.queue.submit([enc.finish()]);
+      const outBytes = await readRgba16fTexture(device, outTex);
+      return { outputF16: toBase64(outBytes), direct: pipe.direct };
+    } finally {
+      pipe.destroy();
+      srcTex.destroy();
+      outTex.destroy();
+    }
+  });
+}
+
+export interface RunTrueHdrArgs {
+  width: number;
+  height: number;
+  outWidth?: number;
+  outHeight?: number;
+  rgbaF16: string;
+  params?: Partial<TrueHdrParams>;
+  netSizeOverride?: { netW: number; netH: number };
+  skipDeband?: boolean;
+  readMask?: boolean;
+}
+
+/** Run TrueHdrPipeline into a real rgba16float Display-P3 extended WebGPU canvas. */
+async function runTrueHdr(args: RunTrueHdrArgs) {
+  const ctx = await gpuContext();
+  const { device } = ctx;
+  const outW = args.outWidth ?? args.width;
+  const outH = args.outHeight ?? args.height;
+  return withValidation(device, async () => {
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    document.body.appendChild(canvas);
+    const gctx = canvas.getContext('webgpu');
+    if (!gctx) throw new Error('no webgpu canvas context');
+    const cfg = configureCanvas(gctx, ctx, 'hdr', GPUTextureUsage.COPY_SRC);
+    const srcTex = uploadRgba16fTexture(device, fromBase64(args.rgbaF16), args.width, args.height);
+    const pipe = new TrueHdrPipeline({
+      weights: await realTrueHdrBundle(),
+      source: 'texture2d',
+      output: 'canvas',
+      params: args.params,
+      netSizeOverride: args.netSizeOverride,
+    });
+    try {
+      await pipe.initialize(device, args.width, args.height, outW, outH);
+      const tex = gctx.getCurrentTexture();
+      const enc = device.createCommandEncoder();
+      pipe.encode(enc, srcTex.createView(), tex.createView(), { skipDeband: args.skipDeband });
+      device.queue.submit([enc.finish()]);
+      const outBytes = await readRgba16fTexture(device, tex);
+      let maskF32: string | null = null;
+      if (args.readMask) {
+        const mb = pipe.maskBuffer();
+        if (mb) maskF32 = toBase64(await readBack(device, mb));
+      }
+      return {
+        outputF16: toBase64(outBytes),
+        maskF32,
+        canvasFormat: cfg.format,
+        canvasColorSpace: cfg.colorSpace ?? null,
+        netSize: pipe.netSize(),
+        memoryBytes: pipe.memoryBytes(),
+      };
+    } finally {
+      pipe.destroy();
+      srcTex.destroy();
+      canvas.remove();
+    }
+  });
+}
+
+export interface RunVfgArgs {
+  width: number;
+  height: number;
+  prevF16: string;
+  currF16: string;
+  t?: number;
+  shotCutDetection?: boolean;
+  targetHeight?: number;
+  threshold?: number;
+}
+
+/** Run VfgPipeline (FGX_Small) on two rgba16float frames and read back the interpolated texture + shotCutBuf. */
+async function runVfg(args: RunVfgArgs) {
+  const ctx = await gpuContext();
+  const { device } = ctx;
+  return withValidation(device, async () => {
+    const prevTex = uploadRgba16fTexture(device, fromBase64(args.prevF16), args.width, args.height);
+    const currTex = uploadRgba16fTexture(device, fromBase64(args.currF16), args.width, args.height);
+    const outTex = device.createTexture({
+      label: 'harness-vfg-out',
+      size: [args.width, args.height],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+    });
+    const pipe = new VfgPipeline();
+    try {
+      await pipe.initialize(ctx, args.width, args.height, await realVfgBundle(), {
+        targetHeight: args.targetHeight,
+        threshold: args.threshold,
+      });
+      const enc = device.createCommandEncoder();
+      pipe.encode(enc, prevTex.createView(), currTex.createView(), outTex.createView(), {
+        t: args.t,
+        shotCutDetection: args.shotCutDetection,
+        threshold: args.threshold,
+      });
+      device.queue.submit([enc.finish()]);
+      const outBytes = await readRgba16fTexture(device, outTex);
+      const scBytes = await readBack(device, pipe.shotCutBuffer());
+      const scCopy = scBytes.slice(0);
+      const shotCutFlag = new Uint32Array(scCopy.buffer, 0, 1)[0]!;
+      const p95 = new Float32Array(scCopy.buffer, 4, 1)[0]!;
+      return {
+        outputF16: toBase64(outBytes),
+        shotCut: shotCutFlag !== 0,
+        shotCutFlag,
+        p95,
+        geom: pipe.geometry(),
+        memoryBytes: pipe.memoryBytes(),
+      };
+    } finally {
+      pipe.destroy();
+      prevTex.destroy();
+      currTex.destroy();
+      outTex.destroy();
+    }
+  });
+}
+
+export interface RunComposedArgs {
+  vsr: boolean;
+  trueHdr: boolean;
+  vfg: boolean;
+  vsrModel?: ModelId;
+  vsrFastFp16?: boolean;
+  vsrSharpness?: number;
+  trueHdrParams?: Partial<TrueHdrParams>;
+  trueHdrNetSizeOverride?: { netW: number; netH: number };
+  vfgShotCutDetection?: boolean;
+  vfgTargetHeight?: number;
+  width: number;
+  height: number;
+  outWidth: number;
+  outHeight: number;
+  prevF16: string;
+  currF16?: string;
+  t?: number;
+  skipDeband?: boolean;
+}
+
+/** Run ComposedPipeline on a real browser WebGPU canvas (HDR rgba16float when TrueHDR is enabled, SDR otherwise). */
+async function runComposed(args: RunComposedArgs) {
+  const ctx = await gpuContext();
+  const { device } = ctx;
+  return withValidation(device, async () => {
+    const pipe = new ComposedPipeline({
+      vsr: args.vsr,
+      trueHdr: args.trueHdr,
+      vfg: args.vfg,
+      vsrModel: args.vsrModel,
+      vsrFastFp16: args.vsrFastFp16,
+      vsrSharpness: args.vsrSharpness,
+      trueHdrParams: args.trueHdrParams,
+      trueHdrNetSizeOverride: args.trueHdrNetSizeOverride,
+      vfgShotCutDetection: args.vfgShotCutDetection,
+      vfgTargetHeight: args.vfgTargetHeight,
+      directSource: 'texture2d',
+      vsrWeights: args.vsr ? () => realBundle(args.vsrModel ?? 'streaming-low') : undefined,
+      trueHdrWeights: args.trueHdr ? () => realTrueHdrBundle() : undefined,
+      vfgWeights: args.vfg ? () => realVfgBundle() : undefined,
+    });
+    const canvas = document.createElement('canvas');
+    canvas.width = args.outWidth;
+    canvas.height = args.outHeight;
+    document.body.appendChild(canvas);
+    const gctx = canvas.getContext('webgpu');
+    if (!gctx) throw new Error('no webgpu canvas context');
+    const cfg = configureCanvas(gctx, ctx, pipe.canvasMode(), GPUTextureUsage.COPY_SRC);
+    const prevTex = uploadRgba16fTexture(device, fromBase64(args.prevF16), args.width, args.height);
+    const currTex = args.vfg
+      ? uploadRgba16fTexture(device, fromBase64(args.currF16 ?? args.prevF16), args.width, args.height)
+      : null;
+
+    const readCanvas = async (tex: GPUTexture) =>
+      tex.format === 'rgba16float' ? readRgba16fTexture(device, tex) : readTexture(device, tex);
+
+    try {
+      await pipe.initialize(ctx, args.width, args.height, args.outWidth, args.outHeight);
+      if (!args.vfg) {
+        const tex = gctx.getCurrentTexture();
+        const enc = device.createCommandEncoder();
+        pipe.encodeDirect(enc, prevTex.createView(), tex.createView(), { skipDeband: args.skipDeband });
+        device.queue.submit([enc.finish()]);
+        const out = await readCanvas(tex);
+        return {
+          canvasMode: pipe.canvasMode(),
+          canvasFormat: cfg.format,
+          activeModel: pipe.activeModelLabel(),
+          output: toBase64(out),
+          slotOutput: null as string | null,
+          shotCut: null as boolean | null,
+          p95: null as number | null,
+          memoryBytes: pipe.memoryBytes(),
+        };
+      }
+      // VFG-ON: ingest both frames, interpolate midpoint, present interp, then present real slot 1.
+      const interpTex = gctx.getCurrentTexture();
+      const enc1 = device.createCommandEncoder();
+      pipe.encodeIngestTexture2d(enc1, prevTex.createView(), 0);
+      pipe.encodeIngestTexture2d(enc1, currTex!.createView(), 1);
+      pipe.encodeInterpolate(enc1, 0, 1, { t: args.t });
+      pipe.encodePresentInterp(enc1, interpTex.createView(), { skipDeband: args.skipDeband });
+      device.queue.submit([enc1.finish()]);
+      const interpBytes = await readCanvas(interpTex);
+      const scBuf = pipe.shotCutBuffer()!;
+      const scBytes = (await readBack(device, scBuf)).slice(0);
+      const shotCut = new Uint32Array(scBytes.buffer, 0, 1)[0]! !== 0;
+      const p95 = new Float32Array(scBytes.buffer, 4, 1)[0]!;
+
+      const slotTex = gctx.getCurrentTexture();
+      const enc2 = device.createCommandEncoder();
+      pipe.encodePresentSlot(enc2, 1, slotTex.createView(), { skipDeband: args.skipDeband });
+      device.queue.submit([enc2.finish()]);
+      const slotBytes = await readCanvas(slotTex);
+
+      return {
+        canvasMode: pipe.canvasMode(),
+        canvasFormat: cfg.format,
+        activeModel: pipe.activeModelLabel(),
+        output: toBase64(interpBytes),
+        slotOutput: toBase64(slotBytes),
+        shotCut,
+        p95,
+        memoryBytes: pipe.memoryBytes(),
+      };
+    } finally {
+      pipe.destroy();
+      prevTex.destroy();
+      currTex?.destroy();
+      canvas.remove();
+    }
+  });
+}
+
+export interface BenchSuiteCaseArgs {
+  kind: 'truehdr' | 'vfg' | 'composed';
+  width: number;
+  height: number;
+  outWidth: number;
+  outHeight: number;
+  frames: number;
+  warmup: number;
+  debanding?: boolean;
+  vsr?: boolean;
+  trueHdr?: boolean;
+  vfg?: boolean;
+  vsrModel?: ModelId;
+  vsrFastFp16?: boolean;
+  skipDebandOnInterp?: boolean;
+}
+
+/**
+ * Production-path roofline benchmark for TrueHDR, VFG, and ComposedPipeline using
+ * WebGPU timestamp queries and triple-buffered FrameRing.
+ */
+async function benchSuiteCase(args: BenchSuiteCaseArgs) {
+  const ctx = await gpuContext();
+  const { device } = ctx;
+  const total = args.warmup + args.frames;
+
+  if (args.kind === 'truehdr') {
+    const canvas = document.createElement('canvas');
+    canvas.width = args.outWidth;
+    canvas.height = args.outHeight;
+    document.body.appendChild(canvas);
+    const gctx = canvas.getContext('webgpu')!;
+    const cfg = configureCanvas(gctx, ctx, 'hdr');
+    const pipe = new TrueHdrPipeline({
+      weights: await realTrueHdrBundle(),
+      source: 'texture',
+      output: 'canvas',
+      params: { debanding: args.debanding ?? true },
+    });
+    await pipe.initialize(device, args.width, args.height, args.outWidth, args.outHeight);
+    const ring = new FrameRing(device, ctx.hasTimestamps);
+    const rgba = new Uint8Array(4 * args.width * args.height);
+    for (let i = 0; i < rgba.length; i++) rgba[i] = (i * 2654435761) >>> 24;
+    const times: number[] = [];
+    const sources = new Set<string>();
+    const pending: Promise<void>[] = [];
+    const t0 = performance.now();
+    try {
+      for (let f = 0; f < total; f++) {
+        let slot = ring.acquire();
+        while (!slot) {
+          await Promise.race(pending);
+          slot = ring.acquire();
+        }
+        const frame = makeFrame(rgba, args.width, args.height);
+        try {
+          const ext = device.importExternalTexture({ source: frame });
+          const enc = device.createCommandEncoder();
+          pipe.encode(enc, ext, gctx.getCurrentTexture().createView(), { timestampWrites: slot.timestampWrites });
+          ring.encodeResolve(enc, slot);
+          const done = ring.submit(slot, [enc.finish()]).then((r) => {
+            if (f >= args.warmup) {
+              times[f - args.warmup] = r.gpuTimeMs;
+              sources.add(r.timingSource);
+            }
+          });
+          const tracked: Promise<void> = done.finally(() => pending.splice(pending.indexOf(tracked), 1));
+          pending.push(tracked);
+        } finally {
+          frame.close();
+        }
+      }
+      await Promise.all(pending);
+      return {
+        times,
+        realTimes: times,
+        interpTimes: [] as number[],
+        stageVfg: [] as number[],
+        stageVsr: [] as number[],
+        stageTrueHdr: times,
+        timingSources: [...sources],
+        canvasFormat: cfg.format,
+        memoryBytes: pipe.memoryBytes() + ring.memoryBytes(),
+        wallMs: performance.now() - t0,
+        frames: total,
+      };
+    } finally {
+      ring.destroy();
+      pipe.destroy();
+      canvas.remove();
+    }
+  }
+
+  if (args.kind === 'vfg') {
+    const f16Count = args.width * args.height * 4;
+    const f16A = new Float16Array(f16Count);
+    const f16B = new Float16Array(f16Count);
+    for (let y = 0; y < args.height; y++) {
+      for (let x = 0; x < args.width; x++) {
+        const i = (y * args.width + x) * 4;
+        const r = ((x * 3 + y * 5) & 255) / 255;
+        const g = ((x * 7 + y * 2) & 255) / 255;
+        const b = ((x * 11 + y * 13) & 255) / 255;
+        f16A[i] = r;
+        f16A[i + 1] = g;
+        f16A[i + 2] = b;
+        f16A[i + 3] = 1;
+        const xs = (x + 4) % args.width;
+        f16B[i] = ((xs * 3 + y * 5) & 255) / 255;
+        f16B[i + 1] = ((xs * 7 + y * 2) & 255) / 255;
+        f16B[i + 2] = ((xs * 11 + y * 13) & 255) / 255;
+        f16B[i + 3] = 1;
+      }
+    }
+    const prevTex = uploadRgba16fTexture(device, new Uint8Array(f16A.buffer), args.width, args.height);
+    const currTex = uploadRgba16fTexture(device, new Uint8Array(f16B.buffer), args.width, args.height);
+    const outTex = device.createTexture({
+      size: [args.width, args.height],
+      format: 'rgba16float',
+      usage: GPUTextureUsage.STORAGE_BINDING,
+    });
+    const prevView = prevTex.createView();
+    const currView = currTex.createView();
+    const outView = outTex.createView();
+    const pipe = new VfgPipeline();
+    await pipe.initialize(ctx, args.width, args.height, await realVfgBundle());
+    const ring = new FrameRing(device, ctx.hasTimestamps, { stageCount: 1, shotCutReadback: true });
+    const times: number[] = [];
+    const sources = new Set<string>();
+    const pending: Promise<void>[] = [];
+    const t0 = performance.now();
+    try {
+      for (let f = 0; f < total; f++) {
+        let slot = ring.acquire();
+        while (!slot) {
+          await Promise.race(pending);
+          slot = ring.acquire();
+        }
+        const ts = slot.timestampWrites;
+        const enc = device.createCommandEncoder();
+        pipe.encode(enc, prevView, currView, outView, {
+          t: 0.5,
+          shotCutDetection: true,
+          startTimestampWrites: ts
+            ? { querySet: ts.querySet, beginningOfPassWriteIndex: ts.beginningOfPassWriteIndex }
+            : undefined,
+          endTimestampWrites: ts
+            ? { querySet: ts.querySet, endOfPassWriteIndex: ts.endOfPassWriteIndex }
+            : undefined,
+        });
+        ring.encodeResolve(enc, slot, { shotCutBuffer: pipe.shotCutBuffer() });
+        const done = ring.submit(slot, [enc.finish()]).then((r) => {
+          if (f >= args.warmup) {
+            times[f - args.warmup] = r.gpuTimeMs;
+            sources.add(r.timingSource);
+          }
+        });
+        const tracked: Promise<void> = done.finally(() => pending.splice(pending.indexOf(tracked), 1));
+        pending.push(tracked);
+      }
+      await Promise.all(pending);
+      return {
+        times,
+        realTimes: [] as number[],
+        interpTimes: times,
+        stageVfg: times,
+        stageVsr: [] as number[],
+        stageTrueHdr: [] as number[],
+        timingSources: [...sources],
+        canvasFormat: 'rgba16float',
+        memoryBytes: pipe.memoryBytes() + ring.memoryBytes(),
+        wallMs: performance.now() - t0,
+        frames: total,
+      };
+    } finally {
+      ring.destroy();
+      pipe.destroy();
+      prevTex.destroy();
+      currTex.destroy();
+      outTex.destroy();
+    }
+  }
+
+  // kind === 'composed': full stack with real VideoFrame ingest + alternating real/interp frames
+  const vsr = args.vsr ?? true;
+  const trueHdr = args.trueHdr ?? true;
+  const vfg = args.vfg ?? true;
+  const vsrModel = args.vsrModel ?? 'low';
+  const pipe = new ComposedPipeline({
+    vsr,
+    trueHdr,
+    vfg,
+    vsrModel,
+    vsrFastFp16: args.vsrFastFp16 ?? false,
+    trueHdrParams: { debanding: args.debanding ?? true },
+    vfgShotCutDetection: true,
+    vsrWeights: vsr ? () => realBundle(vsrModel) : undefined,
+    trueHdrWeights: trueHdr ? () => realTrueHdrBundle() : undefined,
+    vfgWeights: vfg ? () => realVfgBundle() : undefined,
+  });
+  const canvas = document.createElement('canvas');
+  canvas.width = args.outWidth;
+  canvas.height = args.outHeight;
+  document.body.appendChild(canvas);
+  const gctx = canvas.getContext('webgpu')!;
+  const cfg = configureCanvas(gctx, ctx, pipe.canvasMode());
+  await pipe.initialize(ctx, args.width, args.height, args.outWidth, args.outHeight);
+
+  const ring = new FrameRing(device, ctx.hasTimestamps, { stageCount: 3, shotCutReadback: vfg });
+  const rgba = new Uint8Array(4 * args.width * args.height);
+  for (let i = 0; i < rgba.length; i++) rgba[i] = (i * 2654435761) >>> 24;
+
+  // Prime slot 0 & slot 1 when VFG is enabled
+  if (vfg) {
+    const f0 = makeFrame(rgba, args.width, args.height);
+    try {
+      const ext = device.importExternalTexture({ source: f0 });
+      const enc = device.createCommandEncoder();
+      pipe.encodeIngest(enc, ext, 0);
+      pipe.encodeIngest(enc, ext, 1);
+      device.queue.submit([enc.finish()]);
+      await device.queue.onSubmittedWorkDone();
+    } finally {
+      f0.close();
+    }
+  }
+
+  const times: number[] = [];
+  const realTimes: number[] = [];
+  const interpTimes: number[] = [];
+  const stageVfg: number[] = [];
+  const stageVsr: number[] = [];
+  const stageTrueHdr: number[] = [];
+  const sources = new Set<string>();
+  const pending: Promise<void>[] = [];
+  const t0 = performance.now();
+  let curSlot: 0 | 1 = 0;
+
+  try {
+    for (let f = 0; f < total; f++) {
+      let slot = ring.acquire();
+      while (!slot) {
+        await Promise.race(pending);
+        slot = ring.acquire();
+      }
+      const isInterp = vfg && (f & 1) === 1;
+      const writtenStages: number[] = [];
+      const tsFor = (stage: 'vsr' | 'trueHdr') => {
+        const idx = stage === 'vsr' ? 1 : 2;
+        writtenStages.push(idx);
+        return slot!.timestampWritesFor(idx);
+      };
+
+      if (!vfg) {
+        const frame = makeFrame(rgba, args.width, args.height);
+        try {
+          const ext = device.importExternalTexture({ source: frame });
+          const enc = device.createCommandEncoder();
+          pipe.encodeDirect(enc, ext, gctx.getCurrentTexture().createView(), { timestampWrites: tsFor });
+          ring.encodeResolve(enc, slot, { writtenStages });
+          const done = ring.submit(slot, [enc.finish()]).then((r) => {
+            if (f >= args.warmup) {
+              times.push(r.gpuTimeMs);
+              realTimes.push(r.gpuTimeMs);
+              if (r.stageMs) {
+                if (vsr) stageVsr.push(r.stageMs[1]!);
+                if (trueHdr) stageTrueHdr.push(r.stageMs[2]!);
+              }
+              sources.add(r.timingSource);
+            }
+          });
+          const tracked: Promise<void> = done.finally(() => pending.splice(pending.indexOf(tracked), 1));
+          pending.push(tracked);
+        } finally {
+          frame.close();
+        }
+      } else if (!isInterp) {
+        // Real frame: ingest VideoFrame -> slot[curSlot], then present slot
+        const frame = makeFrame(rgba, args.width, args.height);
+        try {
+          const ext = device.importExternalTexture({ source: frame });
+          const enc = device.createCommandEncoder();
+          pipe.encodeIngest(enc, ext, curSlot);
+          pipe.encodePresentSlot(enc, curSlot, gctx.getCurrentTexture().createView(), {
+            timestampWrites: tsFor,
+            blitTimestampWrites: !vsr && !trueHdr ? (writtenStages.push(1), slot.timestampWritesFor(1)) : undefined,
+          });
+          ring.encodeResolve(enc, slot, { writtenStages });
+          const done = ring.submit(slot, [enc.finish()]).then((r) => {
+            if (f >= args.warmup) {
+              times.push(r.gpuTimeMs);
+              realTimes.push(r.gpuTimeMs);
+              if (r.stageMs) {
+                if (vsr) stageVsr.push(r.stageMs[1]!);
+                if (trueHdr) stageTrueHdr.push(r.stageMs[2]!);
+              }
+              sources.add(r.timingSource);
+            }
+          });
+          const tracked: Promise<void> = done.finally(() => pending.splice(pending.indexOf(tracked), 1));
+          pending.push(tracked);
+        } finally {
+          frame.close();
+        }
+        curSlot = curSlot === 0 ? 1 : 0;
+      } else {
+        // Interpolated frame: VFG(prev, curr) -> interpTex -> present
+        const prevSlot: 0 | 1 = curSlot;
+        const currSlot: 0 | 1 = curSlot === 0 ? 1 : 0;
+        const enc = device.createCommandEncoder();
+        writtenStages.push(0);
+        pipe.encodeInterpolate(enc, prevSlot, currSlot, {
+          t: 0.5,
+          timestampWrites: slot.timestampWritesFor(0),
+        });
+        pipe.encodePresentInterp(enc, gctx.getCurrentTexture().createView(), {
+          skipDeband: args.skipDebandOnInterp ?? false,
+          timestampWrites: tsFor,
+          blitTimestampWrites: !vsr && !trueHdr ? (writtenStages.push(1), slot.timestampWritesFor(1)) : undefined,
+        });
+        ring.encodeResolve(enc, slot, {
+          writtenStages,
+          shotCutBuffer: pipe.shotCutBuffer() ?? undefined,
+        });
+        const done = ring.submit(slot, [enc.finish()]).then((r) => {
+          if (f >= args.warmup) {
+            times.push(r.gpuTimeMs);
+            interpTimes.push(r.gpuTimeMs);
+            if (r.stageMs) {
+              stageVfg.push(r.stageMs[0]!);
+              if (vsr) stageVsr.push(r.stageMs[1]!);
+              if (trueHdr) stageTrueHdr.push(r.stageMs[2]!);
+            }
+            sources.add(r.timingSource);
+          }
+        });
+        const tracked: Promise<void> = done.finally(() => pending.splice(pending.indexOf(tracked), 1));
+        pending.push(tracked);
+      }
+    }
+    await Promise.all(pending);
+    return {
+      times,
+      realTimes,
+      interpTimes,
+      stageVfg,
+      stageVsr,
+      stageTrueHdr,
+      timingSources: [...sources],
+      canvasFormat: cfg.format,
+      memoryBytes: pipe.memoryBytes() + ring.memoryBytes(),
+      wallMs: performance.now() - t0,
+      frames: total,
+    };
+  } finally {
+    ring.destroy();
+    pipe.destroy();
+    canvas.remove();
+  }
+}
+
+const api = {
+  info,
+  runNetwork,
+  runHeadFixture,
+  runConv,
+  runResample,
+  runProduction,
+  runVsrFp16,
+  runTrueHdr,
+  runVfg,
+  runComposed,
+  deviceRecovery,
+  bench,
+  benchSuiteCase,
+  profile,
+};
 export type HarnessApi = typeof api;
 (globalThis as unknown as { mvsr: HarnessApi }).mvsr = api;
 document.title = 'webgpu-vsr harness ready';

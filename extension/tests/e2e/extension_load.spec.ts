@@ -117,7 +117,24 @@ test.describe('extension load', () => {
     // onInstalled wrote the defaults (IMPLEMENTATION_NOTES section 5).
     await expect
       .poll(() => worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings))
-      .toEqual({ enabled: true, qualityLevel: 1, modelProfile: 'streaming', sharpness: 0.25, hudEnabled: false, fastFp16: false, siteOverrides: {} });
+      .toEqual({
+        enabled: true,
+        vsrEnabled: true,
+        qualityLevel: 1,
+        modelProfile: 'streaming',
+        sharpness: 0.25,
+        hudEnabled: false,
+        fastFp16: false,
+        trueHdrEnabled: false,
+        trueHdrLuminance: 650,
+        trueHdrContrast: 100,
+        trueHdrSaturation: 100,
+        trueHdrMiddleGray: 50,
+        trueHdrDebanding: true,
+        vfgEnabled: false,
+        vfgShotCutDetection: true,
+        siteOverrides: {},
+      });
 
     // Round-trip a request through the runtime message router from an extension page.
     const page = await context.newPage();

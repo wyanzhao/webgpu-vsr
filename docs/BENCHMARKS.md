@@ -6,6 +6,39 @@ resolutions. Model operation counts and allocation accounting are identified sep
 Basic and Quality 0 measurements predate the removal of the filter pipeline.
 Commit `7de0d1c` contains the historical Basic A/B tests.
 
+## RTX Video Suite: TrueHDR, VFG 2× and Composed Stack (2026-12-02)
+
+Measured on Apple M5 Max (40-core GPU), macOS 27.2, Playwright Chromium WebGPU (`apple metal-3`,
+`rgba16float` Display-P3 `extended` HDR canvas, GPU timestamps, 200 frames after 40 warm-up frames;
+`tests/e2e/gpu_bench.spec.ts`):
+
+| Pipeline | Source → target | Median (ms) | p95 (ms) | Allocated MB |
+|---|---|---:|---:|---:|
+| VSR Low (Exact F32 / Fast FP16) | 960x540 → 1920x1080 | 1.352 / 0.992 | — | 19.300 |
+| VSR Low (Exact F32 / Fast FP16) | 1920x1080 → 3840x2160 | 4.892 / 3.627 | — | 74.527 |
+| TrueHDR (deband OFF) | 1920x1080 → 1920x1080 | 0.195 | — | — |
+| TrueHDR (deband ON) | 1920x1080 → 1920x1080 | 1.414 | 1.437 | 21.06 |
+| TrueHDR (deband OFF) | 3840x2160 → 3840x2160 | 0.376 | — | — |
+| TrueHDR (deband ON) | 3840x2160 → 3840x2160 | 1.720 | 1.761 | 21.06 |
+| VFG `FGX_Small` | 1280x720 → 1280x720 | 2.052 | — | — |
+| VFG `FGX_Small` | 1920x1080 → 1920x1080 | 2.153 | 2.165 | 23.64 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1280x720 → 1920x1080 | real 3.677 / interp 5.829 | 5.861 | 132.13 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1280x720 → 1920x1080 | real 3.073 / interp 5.218 | 5.251 | 132.13 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1920x1080 → 3840x2160 | real 6.127 / interp 8.370 | 8.622 | 235.35 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1920x1080 → 3840x2160 | real 5.014 / interp 7.368 | 7.503 | 235.35 |
+
+VSR baseline times show zero regression against the earlier roofline table below. Under Fast FP16,
+the full `VFG + VSR-low + TrueHDR` 1080p → 4K stack runs in **7.368 ms** median (**7.503 ms** p95),
+fitting within a 120 Hz (8.33 ms) frame budget.
+
+```sh
+cd extension
+npm run build:harness
+npx playwright test tests/e2e/gpu_bench.spec.ts
+npx playwright test tests/e2e/gpu_parity.spec.ts
+npm run test:e2e:safari
+```
+
 ## Roofline packed outer-product FMA pass and VSR 1.3 models
 
 All 4D KRSC weight tensors (`[K, R, S, C]`) are repacked on upload into K-inner
@@ -548,5 +581,10 @@ bytes. Eligible shapes use a smaller product table in the current build.
 | Planar model-output resampler vs reference (5 sizes, testing both cubic table paths and the 1280x720 → 854x480 double-rounding case) | byte-exact |
 | (h) every RB / TB convolution (rbA, rbB + projection, rb4, tbU, tbA, tbB; real weights, 160x96) evaluated by the reference on the GPU's own layer input | 0 - 0.21 % of a layer's halves differ (limit 1 %), each within one rounding flip; shader mutations that break the policy make 11 - 63 % differ while (e) still passes |
 | (i) SR head (hidden 3x3, 1x1, z rounding; real weights) on the GPU's own d3, 160x96 | 21 / 184,320 outputs differ for low and for medium (limit 0.1 %), max \|Δ\| 9.77e-4; mutated (low / medium): no z rounding 521 / 919, half-precision hidden sums 6,242 / 4,279 |
+| (j) VSR `texture2d → fp16-texture` inter-stage handoff (Chromium & WebKit) | max \|Δ\| 1.95e-3, mean 1.11e-4, 80.2 % of values off the 8-bit grid (zero 8-bit quantization round-trip) |
+| (k) TrueHDR on real `rgba16float` `display-p3` `extended` canvas (Chromium & WebKit) | 650 nit deband ON: max \|Δ\| 9.77e-4, mean 1.77e-4; 1600 nit `skipDeband`: max \|Δ\| 1.92e-3, peak 2.426 |
+| (l) VFG `FGX_Small` optical flow + synthesis + shot-cut (Chromium & WebKit) | 256x256 PSNR(GT) 48.94 dB; 140x84 non-16-aligned PSNR(CPU) 69.66 dB; 384x384 hard cut `flag=1`, `p95=10.42`, max \|out − I0\| 0.00e+0 |
+| (m) `ComposedPipeline` end-to-end (Chromium & WebKit) | Combo #4 (`VSR + TrueHDR`) max \|Δ\| 0.00e+0, peak 1.995; Combo #7 (`VFG + VSR + TrueHDR`) `peakInterp=1.658`, `peakSlot=1.658`, 8.13 MB |
 
-Tolerance used for the full network: max ≤ 2^-8, p99.9 ≤ 2^-9, mean ≤ 2^-12.
+Tolerance used for the full VSR network: max ≤ 2^-8, p99.9 ≤ 2^-9, mean ≤ 2^-12. All 21/21 GPU
+parity checks pass identically on both Chromium and Playwright WebKit (`npm run test:e2e:safari`).

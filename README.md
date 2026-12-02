@@ -1,8 +1,10 @@
 # WebGPU VSR
 
 WebGPU VSR is a personal Manifest V3 extension for Chrome and Safari on Apple Silicon Macs. It runs a
-reconstruction of NVIDIA RTX Video Super Resolution's low and medium networks in WebGPU
-compute shaders and draws the upscaled picture under the page's own video controls.
+reconstruction of the NVIDIA RTX Video Suite in WebGPU compute shaders — **Video Super Resolution
+(VSR)** low and medium networks, **Auto HDR (TrueHDR)** SDR-to-HDR expansion with DL-Debanding,
+and **2× Video Frame Generation (VFG)** (`FGX_Small`) — and draws the processed picture under the
+page's own video controls.
 This is an independent personal project, not affiliated with or endorsed by NVIDIA.
 
 ![YouTube fullscreen playback with medium SR and the site's controls visible](docs/images/youtube_fullscreen_medium.jpg)
@@ -23,14 +25,16 @@ source; otherwise the page's own picture is left as is.
 
 ## Features
 
-- NVIDIA RTX VSR Low and Medium networks across three model profiles: **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)**.
-- Roofline-optimized WebGPU compute shaders (K-inner packed outer-product FMA, 2-row compact-`f16` sliding register cache, deferred cooperative skip-projection staging, and opt-in **Fast FP16** with `4×2` wide-pixel tiling).
-- GPU processing driven by decoded video frames, without CPU pixel readbacks.
+- **RTX Video Super Resolution (VSR):** Low and Medium networks across three model profiles: **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)**, with roofline-optimized WebGPU compute shaders and opt-in **Fast FP16**.
+- **RTX Video Auto HDR (TrueHDR):** Real-time SDR-to-HDR expansion targeting extended-dynamic-range `rgba16float` Display-P3 canvases (`toneMapping: 'extended'`), with NVIDIA's 4-layer **DL-Debander**, polar-jitter debanding LUTs, and live Peak Luminance / Contrast / Saturation / Middle Gray tuning. Receives VSR output in FP16 with zero 8-bit quantization round-trip, suspends cleanly on SDR displays, and never touches native HDR (PQ/HLG) video.
+- **2× Video Frame Generation (VFG):** Optical-flow midpoint interpolation (`FGX_Small`) with a 1-frame lookahead `rAF` scheduler, GPU-side `uncertainty_p95` shot-cut fallback, automatic bypass for `>60 fps` / 60 Hz-on-60 fps / extreme playback speeds, and DVFS-safe adaptive degradation that protects real frames.
+- **Unified `VFG → VSR → TrueHDR → Canvas` composition:** All 8 feature combinations work seamlessly, including 1:1 native-resolution TrueHDR and/or VFG when upscaling is not needed.
+- GPU processing driven by decoded video frames with synchronous `VideoFrame.close()` (`maxOpen === 0`) and zero CPU pixel readbacks.
 - Picture-only hiding that preserves native controls, WebVTT captions and pointer input.
 - Player resize, theater mode and container fullscreen support, with a 4K (3840x2160) output ceiling.
 - Native playback fallback on failure or unsupported layouts.
-- Popup settings (Quality, Model profile, Sharpness, Fast FP16, per-site switch) and an optional performance HUD.
-- A separate native Metal benchmark covering low, medium, high and ultra float models.
+- Grouped NVIDIA-style popup controls (Super Resolution, Auto HDR, Frame Generation, Reset to defaults, per-site switch) and a 6-line live telemetry HUD (effective/source FPS, per-stage GPU timings, dynamic range/peak nits, shot-cut counter).
+- A separate native Metal benchmark covering VSR low, medium, high and ultra float models.
 
 ## Requirements
 
@@ -52,14 +56,14 @@ so every release ships a zip that you unpack and load.
 ### Option A: install from a GitHub release (recommended)
 
 1. Open the repository's **Releases** page and download `webgpu-vsr-<version>.zip` from the
-   latest release (for example `webgpu-vsr-1.4.0.zip`).
+   latest release (for example `webgpu-vsr-1.5.0.zip`).
 2. Unzip it into a folder that will stay where it is, for example
    `~/Applications/webgpu-vsr`. Chrome loads the extension from this folder every time it
    starts, so do not delete or move it afterwards.
 
    ```sh
    mkdir -p ~/Applications/webgpu-vsr
-   unzip -o ~/Downloads/webgpu-vsr-1.4.0.zip -d ~/Applications/webgpu-vsr
+   unzip -o ~/Downloads/webgpu-vsr-1.5.0.zip -d ~/Applications/webgpu-vsr
    ```
 
    The folder must contain `manifest.json` directly (not inside another subfolder).
@@ -162,23 +166,32 @@ personal-use extension.
 
 Open a video page and click the extension icon:
 
-- **Video super resolution** enables or disables processing globally.
-- **Enable on this site** controls the current tab's hostname, including embedded players
-  when the top-level site is disabled. Disabling globally or for a site removes the canvas
-  and HUD and restores native playback.
-- **Quality** selects RTX VSR Low or Medium. Low is the default. The session always runs the
-  selected tier without automatic quality downgrade or frame-budget throttling. The previous Basic
-  setting migrates to Low.
-- **Model** selects the weight profile: **Streaming (VSR 1.3)** (default, tuned for compressed
-  YouTube/Bilibili streams), **High-Bitrate (VSR 1.3)** (tuned for clean/high-bitrate sources),
-  or **Standard (Classic)**.
-- **Sharpness** controls the learned residual. The default of 0.25 uses half the network's
-  residual. Use 0.5 for its native strength or 0 to keep only the source baseline.
-- **Fast FP16** (off by default) switches convolution accumulation and SR head math to native
-  FP16 (`±1 LSB`, `≥61 dB PSNR-Y` vs exact F32) for ~25–30% lower GPU frame time.
-- **Performance HUD** shows the resolution, active model, GPU time, frame rate and drops.
-  It stays hidden when processing is disabled globally, for the frame or top-level site,
-  or by the built-in site rule. The popup also lists videos in the current tab and their processing state.
+- **Master & per-site switches:** Enable or disable processing globally or for the current tab's
+  hostname (including embedded players when the top-level site is disabled). Disabling removes
+  the canvas and HUD immediately and restores native playback.
+- **Super Resolution (VSR)** (on by default):
+  - **Quality:** RTX VSR Low (default) or Medium. The session runs the selected tier without
+    automatic quality downgrade.
+  - **Model:** **Streaming (VSR 1.3)** (default, compressed streams), **High-Bitrate (VSR 1.3)**
+    (clean sources), or **Standard (Classic)**.
+  - **Sharpness:** Controls the learned residual (`0.25` default = half strength; `0.5` = native;
+    `0` = source baseline).
+  - **Fast FP16** (off by default): Native FP16 convolution accumulation and SR head (`±1 LSB`,
+    `≥61 dB PSNR-Y` vs exact F32) for ~25–30% lower GPU frame time.
+- **Auto HDR (TrueHDR)** (off by default; requires an HDR/XDR display):
+  - Live zero-rebuild sliders for **Peak Luminance** (`400–2000` nits, default `650`),
+    **Contrast** (`0–200`, default `100`), **Saturation** (`0–200`, default `100`),
+    **Middle Gray** (`10–100`, default `50`), **DL-Debanding** (on by default), and **Reset to
+    NVIDIA defaults**.
+  - Automatically suspends on SDR displays (`sdr-display`) and never alters native PQ/HLG HDR video.
+- **Frame Generation (VFG 2×)** (off by default):
+  - Doubles frame rate on `≤60 fps` SDR streams (with **Shot-cut detection** on by default) when
+    display refresh headroom is available (e.g., 24/30/60 fps on 120 Hz ProMotion, or 24/30 fps on
+    60 Hz displays). Automatically bypasses `>60.5 fps` sources, 60 fps on 60 Hz displays, and
+    playback speeds outside `0.25×–2.0×`.
+- **Performance HUD:** Displays resolution, active stages (`VFG`/`VSR`/`TrueHDR`), per-stage GPU
+  ms, effective/source FPS, dynamic range (`HDR-EDR` + peak nits vs `SDR`), shot-cut detections,
+  and drops. Stays hidden when processing is disabled globally, for the site, or by a site rule.
 
 Settings take effect immediately through `chrome.storage.local` change events; content scripts
 ignore settings broadcast payloads. After an extension reload or removal, periodic context
@@ -188,26 +201,29 @@ The toolbar badge reads `ON` when a video is active, `OFF` when disabled globall
 that site, and `ERR` when no video is active and a GPU session has failed. It is empty
 when no video is active or failed. It does not indicate an output resolution tier.
 
-Processing starts when the displayed picture is at least 1.15x larger than the source
-on both axes and the other eligibility checks pass. The target is the video's rendered
-region in CSS pixels multiplied by the browser's device pixel ratio, capped at 4K.
-The inactive HUD lists the source and player target separately. An active HUD reports
-the pipeline's actual output. A smaller player on a 4K display can still show
-`no-upscale-needed`; enlarging the player changes that target.
+Processing starts whenever at least one enabled feature applies: VSR requires the displayed
+picture to be at least 1.15× larger than the source on both axes; TrueHDR (on an HDR/XDR display)
+and VFG 2× also run at 1:1 source resolution when upscaling is not needed. The VSR target is the
+video's rendered region in CSS pixels multiplied by `devicePixelRatio`, capped at 4K.
 
 ## How it works
 
 1. Discovery tracks ordinary `<video>` elements, including dynamically inserted players.
-2. An 8-point gate checks DRM, presentation mode, DOM geometry, CORS / taint, upscale need,
-   HDR, user / site settings and WebGPU availability.
-3. `requestVideoFrameCallback` drives `VideoFrame` creation and `importExternalTexture`.
-   One compute pass records the network dispatches and optional resample into a canvas.
+2. An 8-point gate checks DRM, presentation mode, DOM geometry, CORS / taint, active feature need
+   (VSR upscale, TrueHDR on HDR display, or VFG), native HDR (PQ/HLG), user / site settings and
+   WebGPU availability.
+3. `requestVideoFrameCallback` drives `VideoFrame` creation, `importExternalTexture({ colorSpace: 'srgb' })`,
+   and immediate synchronous `frame.close()`. `ComposedPipeline` chains `VFG → VSR → TrueHDR → Canvas`
+   in FP16 without intermediate 8-bit quantization, writing to `bgra8unorm` (SDR) or `rgba16float`
+   `display-p3` `extended` (HDR). When VFG 2× is active, a 1-frame lookahead scheduler synthesizes
+   the midpoint frame on GPU and presents it on the midpoint `requestAnimationFrame`.
 4. The canvas sits immediately before and underneath the video. Once a frame is validated,
    `VideoPictureGuard` moves only the video picture out of view with `object-position`
    and clears its background. Controls and captions stay above the canvas; input reaches
    the video. Teardown restores the original presentation.
-5. The session stays on the user's selected quality tier and tracks GPU frame timing (mean and p95)
-   and dropped frames for telemetry and the HUD.
+5. VSR stays on the user's selected quality tier; when VFG 2× is overloaded (ring drops or missed
+   midpoints), an adaptive degrader steps down midpoint debanding first and then pauses VFG to keep
+   100% of real frames protected.
 
 The networks use FP16 weights and stored activations with f32 convolution accumulation
 and explicit half rounding. The internal network output is 2x the source; presentation
@@ -244,6 +260,27 @@ Playwright Chromium headless, macOS 27.2:
 Allocated MB counts pipeline buffers and the frame ring (MB = 10^6 bytes). All three model
 profiles (`streaming`, `highbitrate`, `standard`) share identical Low/Medium topologies and
 identical GPU timings.
+
+#### RTX Video Suite (TrueHDR, VFG 2×, and Full Composed Stack on M5 Max)
+
+Measured on 2026-12-02 in Chromium WebGPU (`apple metal-3`, `rgba16float` Display-P3 extended HDR
+canvas, GPU timestamps, 200 frames after 40 warm-up frames; `tests/e2e/gpu_bench.spec.ts`):
+
+| Pipeline | Source → output | Median / p95 (ms) | Allocated MB |
+|---|---|---:|---:|
+| TrueHDR (deband OFF) | 1920x1080 → 1920x1080 | 0.195 / — | — |
+| TrueHDR (deband ON) | 1920x1080 → 1920x1080 | 1.414 / 1.437 | 21.06 |
+| TrueHDR (deband OFF) | 3840x2160 → 3840x2160 | 0.376 / — | — |
+| TrueHDR (deband ON) | 3840x2160 → 3840x2160 | 1.720 / 1.761 | 21.06 |
+| VFG `FGX_Small` | 1280x720 → 1280x720 | 2.052 / — | — |
+| VFG `FGX_Small` | 1920x1080 → 1920x1080 | 2.153 / 2.165 | 23.64 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1280x720 → 1920x1080 | real 3.677 / interp 5.829 (p95 5.861) | 132.13 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1280x720 → 1920x1080 | real 3.073 / interp 5.218 (p95 5.251) | 132.13 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1920x1080 → 3840x2160 | real 6.127 / interp 8.370 (p95 8.622) | 235.35 |
+| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1920x1080 → 3840x2160 | real 5.014 / interp 7.368 (p95 7.503) | 235.35 |
+
+With Fast FP16, the full `VFG + VSR-low + TrueHDR` 1080p → 4K stack completes in 7.368 ms median
+(7.503 ms p95), fitting inside a 120 Hz (8.33 ms) frame budget.
 
 ### Apple M6 base (12-core GPU)
 
@@ -394,9 +431,10 @@ See [Native benchmark](docs/NATIVE_BENCHMARK.md) for its inputs and measured res
 
 ## Weights and legal notice
 
-The committed weight bundles contain byte-identical NVIDIA RTX Video SDK 1.1 (`low`, `medium`)
-and Maxine VideoFX SDK 1.3 (`streaming-low`, `streaming-medium`, `highbitrate-low`,
-`highbitrate-medium`) parameters. They remain NVIDIA's property, are excluded from this
+The committed weight bundles contain byte-identical NVIDIA RTX Video SDK 1.1 (`low`, `medium`),
+Maxine VideoFX SDK 1.3 VSR (`streaming-low`, `streaming-medium`, `highbitrate-low`,
+`highbitrate-medium`), TrueHDR 1.3 DL-Debander (`truehdr-deband`), and VideoFX SDK 1.3
+`FGX_Small` (`vfg-small`) parameters. They remain NVIDIA's property, are excluded from this
 project's license, and are included for the copyright holder's personal use only. Do not
 redistribute the weights.
 
@@ -405,13 +443,14 @@ To regenerate and verify them from the repository root:
 ```sh
 python3 tools/convert_weights.py && python3 tools/verify_weights.py
 python3 tools/extract_videofx_weights.py --lib /path/to/libnvidia-ngx-vsr.so.1.8.3
+python3 tools/extract_truehdr_weights.py --lib /path/to/libnvidia-ngx-truehdr.so.1.2.3
+python3 tools/extract_vfg_weights.py --lib /path/to/libnvVFXVideoFrameGeneration.so
 ```
 
-These scripts read the RTX VSR research dataset from the directory in the
-`RTX_VSR_RESEARCH_DIR` environment variable (for example
-`RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research python3 tools/convert_weights.py`). The dataset
-is not part of this repository; the generated low and medium bundles are already committed
-under `extension/public/weights/`.
+`convert_weights.py` and `verify_weights.py` read the RTX VSR research dataset from the directory
+in the `RTX_VSR_RESEARCH_DIR` environment variable; the `extract_*.py` scripts read the matching
+NVIDIA SDK shared libraries. Neither the dataset nor the SDK libraries are part of this
+repository; the generated bundles are already committed under `extension/public/weights/`.
 
 ## License
 

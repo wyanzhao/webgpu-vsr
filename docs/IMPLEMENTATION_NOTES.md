@@ -25,14 +25,17 @@ semantics/HIGH-CLOSURE.md, PIXEL-FOLD.md, PREPROCESS-SEMANTICS.md, RUNTIME-CONTR
 ## 2. Repository layout and ownership
 
 ```
-tools/convert_weights.py, tools/verify_weights.py           weight conversion and verification
-extension/public/weights/{low,medium}.bin + *_manifest.json  weight bundles and manifests
+tools/convert_weights.py, tools/verify_weights.py             classic VSR weight conversion & verification
+tools/extract_videofx_weights.py                              VSR 1.3 Streaming / HighBitrate extraction
+tools/extract_truehdr_weights.py                              TrueHDR 1.3 DL-Debander + LUT extraction
+tools/extract_vfg_weights.py                                  VideoFX 1.3 FGX_Small (VFG) extraction
+extension/public/weights/*.bin + *.json                       committed weight bundles and manifests
 extension/manifest.json, src/background, src/popup, src/shared, public/icons, public/sites
 extension/src/content/{index,discovery,eligibility,overlay,session,hud,site_rules}.ts
-extension/src/pipeline/{device,types,ring,timing,geometry,memory,resample_pipeline,vsr_pipeline,shader_source,cubic_weights}.ts
-extension/src/shaders/*.wgsl, extension/src/weights/{loader,types}.ts
+extension/src/pipeline/{device,types,ring,timing,cadence,geometry,memory,composed_pipeline,vsr_pipeline,truehdr_pipeline,vfg_pipeline,shader_source,truehdr_shader,vfg_shader,cubic_weights}.ts
+extension/src/shaders/*.wgsl, extension/src/weights/{loader,truehdr_loader,vfg_loader,types}.ts
 extension/tests/{unit,e2e,reference,harness,fixtures}
-native-benchmark/                                            Swift + MSL
+native-benchmark/                                             Swift + MSL
 ```
 
 ## 3. Network contract (low / medium, folded p4/r2 family)
@@ -574,3 +577,90 @@ HUD content without exposing it to document-level CSS selectors.
 Before its first inline-style write to a video, the overlay records whether a style attribute
 already existed. Once owned declarations are removed, it removes an empty attribute only if
 none existed originally, preserving page-owned empty attributes and any remaining declarations.
+
+## 7. Unified RTX Video Suite contracts (`VFG → VSR → TrueHDR → Canvas`)
+
+`ComposedPipeline` (`extension/src/pipeline/composed_pipeline.ts`) composes all 8 combinations of
+`(VSR × TrueHDR × VFG)` inside a single GPU command stream per submit with zero intermediate 8-bit
+quantization and zero CPU pixel readbacks.
+
+### 7.1 TrueHDR (Auto HDR) contract
+
+- **HDR canvas configuration:** When TrueHDR is active, the overlay canvas is configured with
+  `format: 'rgba16float'`, `colorSpace: 'display-p3'`, `toneMapping: { mode: 'extended' }`, and
+  `usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.RENDER_ATTACHMENT` (verified on both
+  Chromium 156 and WebKit 27.2; `display-p3-linear` is not used). Switching between SDR
+  (`bgra8unorm`) and HDR (`rgba16float`) flushes VFG, restores the native video via
+  `overlay.prepareCanvasModeChange()`, reconfigures the canvas, and re-validates the first HDR
+  frame before hiding the video again.
+- **Zero-quantization FP16 inter-stage handoff:** When VSR feeds TrueHDR, VSR writes its linear/sRGB
+  output directly into an `rgba16float` storage texture (`fp16-texture` mode), which TrueHDR
+  consumes without any 8-bit round-trip (`gpu_parity.spec.ts` `(j)` and `(m)`).
+- **Color space, OETF and clipping:** Video frames are imported with explicit
+  `importExternalTexture({ source: frame, colorSpace: 'srgb' })`. TrueHDR runs the 4-layer
+  `Flatten_DLDebander` CNN (640×360 internal debanding grid with `randR` / `randAngle` polar-jitter
+  uint8 LUTs) followed by analytic DRTM (Contrast, Saturation, Middle Gray, Max Luminance in nits),
+  clamps extended linear light to `clipMax = max(1.0, hdrMax)` (`hdrMax = maxLuminance / 203.0`),
+  converts Rec.709 linear RGB to Display-P3 linear RGB, and encodes with the **extended sRGB OETF**
+  (`sign(x) * srgb_oetf(|x|)`) so values above 1.0 expand smoothly into macOS EDR headroom.
+- **SDR display suspension & native HDR protection:** TrueHDR is gated on
+  `window.matchMedia('(dynamic-range: high)')` (re-evaluated live on display dynamic-range changes
+  and whenever `trueHdrEnabled` transitions `false → true`). On an SDR display, TrueHDR suspends
+  (`sdr-display` when TrueHDR is the only active feature, or cleanly degrades to VSR/VFG on an SDR
+  canvas). Native HDR video (`pq` / `hlg` transfer on `VideoFrame.colorSpace`) is latched as `hdr`
+  and never processed by TrueHDR (no double-HDR).
+- **Live zero-rebuild tuning:** Changes to `trueHdrLuminance` (400–2000, default 650),
+  `trueHdrContrast` (0–200, default 100), `trueHdrSaturation` (0–200, default 100),
+  `trueHdrMiddleGray` (10–100, default 50), and `trueHdrDebanding` (default true) update the
+  uniform buffer in place without rebuilding the pipeline.
+
+### 7.2 VFG (2× Video Frame Generation) contract
+
+- **Model & flow scale:** `VfgPipeline` (`extension/src/pipeline/vfg_pipeline.ts`) runs NVIDIA
+  VideoFX SDK 1.3 `FGX_Small` (`NoviNarwhaleFp16`, 130 tensors in `vfg-small.{bin,json}`) at a
+  540p-capped optical-flow grid (aligned to 16 px; bilinear down/upsample when source exceeds
+  540p), synthesizing `I_{N-0.5}` at `t = 0.5` into an `rgba16float` intermediate texture.
+- **Strict `VideoFrame` lifetime (`maxOpen === 0`):** Every `rVFC` callback creates a `VideoFrame`,
+  ingests it into GPU `rgba16float` slot `0` or `1` (`encodeIngest`), and closes the `VideoFrame`
+  synchronously in `finally` before returning. No `VideoFrame` is ever retained across callbacks.
+- **1-frame lookahead scheduler (`session.ts`):**
+  - States: `idle → primed → steady`. On the first frame (or any bypass/still frame), `I_N` is
+    ingested into `slot[0]` and presented directly (zero startup blank frame).
+  - In `primed` / `steady` states, each `rVFC` triggers **Submit A** (ingest `I_N` into `slot[curr]`
+    and present `slot[prev]` = `I_{N-1}` through VSR/TrueHDR immediately so real frames are never
+    delayed by interpolation) and **Submit B** (`encodeInterpolate(prev, curr, t=0.5)` into
+    `interpTex` with a 4-byte `shotCutBuffer` copy piggybacked onto the 3-stage `FrameRing`
+    readback buffer). Once Submit B completes and the midpoint `rAF` reaches `now + medianDtMs / 2`,
+    **Submit C** runs `encodePresentInterp` through VSR/TrueHDR to the canvas.
+- **GPU-side shot-cut fallback:** When `vfgShotCutDetection` is enabled (default true), the VFG
+  synthesis pass computes `uncertainty_p95` entirely on GPU; above threshold it sets `shotCutBuf[0] = 1`
+  and outputs `I_{N-1}` verbatim (`max |out − I0| == 0`), avoiding ghosted frames across hard cuts
+  with zero CPU pixel readback.
+- **Automatic bypasses & flush guarantees:** `CadenceEstimator` and `DisplayRefreshEstimator`
+  (probed exclusively via back-to-back `rAF`s so midpoint intervals cannot skew measured display Hz)
+  automatically bypass VFG for sources `> 60.5 fps` (`bypassed-high-fps`), displays without
+  refresh headroom such as 60 fps on 60 Hz (`bypassed-display-hz`), `playbackRate` outside
+  `[0.25, 2.0]` (`bypassed-rate`), rebuffer stalls (`> 120 ms`), or frame-index gaps. Armed
+  midpoints and lookahead state flush immediately (and any pending refresh probe `rAF` is
+  cancelled) on `pause`, `seeking`, `seeked`, `ended`, `ratechange`, `visibilitychange(hidden)`,
+  `detach`, `sourceChanged`, `onDeviceLost`, resize, canvas mode change, or VFG toggle.
+- **DVFS-safe adaptive degradation (`AdaptiveDegrader`):** Driven strictly by real overload
+  signals (`ringDrops >= 2`, `missedMidpoints >= 4`, or queue latency over budget — never raw
+  Apple Silicon DVFS-stretched GPU timestamps):
+  - Level 0: full requested pipeline on real and interpolated frames.
+  - Level 1: skips TrueHDR DL-Debander on interpolated midpoint frames (`skipDeband: true`) when
+    debanding is enabled.
+  - Level 2: pauses VFG midpoint generation (`vfg: 'degraded'`) so 100% of real frames stay
+    protected with VSR + TrueHDR.
+  - Recovery uses exponential cooldown hysteresis (`5 s → 10 s → 20 s`).
+
+### 7.3 1:1 native-resolution eligibility & telemetry
+
+- When VSR does not need upscaling (`< 1.15×`), `eligibility.ts` still activates the session at
+  1:1 source backing resolution (`overlay.setUpscaleActive(false)`) whenever TrueHDR (on an HDR
+  display) or VFG is enabled.
+- `FrameRing` supports 3 per-stage timestamp pairs (`STAGE_VFG = 0`, `STAGE_VSR = 1`,
+  `STAGE_TRUEHDR = 2`) plus the optional 4-byte `shotCutBuffer` piggyback while keeping the default
+  1-stage VSR-only footprint pinned at `19,300,320` bytes (`tests/unit/memory.test.ts`).
+- `SessionTelemetry` reports `sourceFps`, `activeStages`, `stageMs`, `dynamicRange`, `hdrPeakNits`,
+  `shotCuts`, and `lastShotCutAgoMs`, rendered by the 6-line shadow-DOM HUD.

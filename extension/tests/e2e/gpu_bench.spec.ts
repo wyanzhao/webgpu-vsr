@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import { chromium, test as base, webkit, type BrowserContext, type Page } from '@playwright/test';
 import { GPU_ARGS, GPU_BROWSER, TEST_ORIGIN, expect, serveStatic } from './fixtures';
 import { call, openHarness } from '../harness/client';
-import type { BenchArgs } from '../harness/harness';
+import type { BenchArgs, BenchSuiteCaseArgs } from '../harness/harness';
 import type { ModelId } from '../../src/pipeline/types';
 
 const test = base.extend<{ benchContext: BrowserContext; benchPage: Page }>({
@@ -271,6 +271,89 @@ test.describe('GPU benchmarks (timestamp queries)', () => {
       console.log(`[profile] ${cfg.label}: total=${total.toFixed(3)} ms`);
       const parts = r.labels.map((lbl, i) => `${lbl}=${meds[i].toFixed(3)}`);
       console.log(`  ${parts.join(' ')}`);
+    }
+  });
+
+  test('TrueHDR + VFG + Full Stack M5 Max roofline', async ({ benchPage }) => {
+    await openHarness(benchPage, TEST_ORIGIN);
+    const info = await call(benchPage, 'info');
+    console.log(
+      `[bench-suite] adapter=${info.vendor} ${info.architecture} hdrCanvas=${info.supportsHdrCanvas} timestamps=${info.hasTimestamps}`,
+    );
+
+    const cases: { name: string; args: BenchSuiteCaseArgs }[] = [
+      {
+        name: 'TrueHDR (deband OFF) 1920x1080',
+        args: { kind: 'truehdr', width: 1920, height: 1080, outWidth: 1920, outHeight: 1080, debanding: false, frames: 200, warmup: 40 },
+      },
+      {
+        name: 'TrueHDR (deband ON)  1920x1080',
+        args: { kind: 'truehdr', width: 1920, height: 1080, outWidth: 1920, outHeight: 1080, debanding: true, frames: 200, warmup: 40 },
+      },
+      {
+        name: 'TrueHDR (deband OFF) 3840x2160',
+        args: { kind: 'truehdr', width: 3840, height: 2160, outWidth: 3840, outHeight: 2160, debanding: false, frames: 200, warmup: 40 },
+      },
+      {
+        name: 'TrueHDR (deband ON)  3840x2160',
+        args: { kind: 'truehdr', width: 3840, height: 2160, outWidth: 3840, outHeight: 2160, debanding: true, frames: 200, warmup: 40 },
+      },
+      {
+        name: 'VFG FGX_Small 1280x720',
+        args: { kind: 'vfg', width: 1280, height: 720, outWidth: 1280, outHeight: 720, frames: 200, warmup: 40 },
+      },
+      {
+        name: 'VFG FGX_Small 1920x1080',
+        args: { kind: 'vfg', width: 1920, height: 1080, outWidth: 1920, outHeight: 1080, frames: 200, warmup: 40 },
+      },
+      {
+        name: 'Full Stack (VFG+VSR-low+TrueHDR) 720p->1080p Exact F32',
+        args: {
+          kind: 'composed', vsr: true, trueHdr: true, vfg: true, vsrModel: 'low', vsrFastFp16: false,
+          width: 1280, height: 720, outWidth: 1920, outHeight: 1080, debanding: true, frames: 200, warmup: 40,
+        },
+      },
+      {
+        name: 'Full Stack (VFG+VSR-low+TrueHDR) 720p->1080p Fast FP16',
+        args: {
+          kind: 'composed', vsr: true, trueHdr: true, vfg: true, vsrModel: 'low', vsrFastFp16: true,
+          width: 1280, height: 720, outWidth: 1920, outHeight: 1080, debanding: true, frames: 200, warmup: 40,
+        },
+      },
+      {
+        name: 'Full Stack (VFG+VSR-low+TrueHDR) 1080p->4K Exact F32',
+        args: {
+          kind: 'composed', vsr: true, trueHdr: true, vfg: true, vsrModel: 'low', vsrFastFp16: false,
+          width: 1920, height: 1080, outWidth: 3840, outHeight: 2160, debanding: true, frames: 200, warmup: 40,
+        },
+      },
+      {
+        name: 'Full Stack (VFG+VSR-low+TrueHDR) 1080p->4K Fast FP16',
+        args: {
+          kind: 'composed', vsr: true, trueHdr: true, vfg: true, vsrModel: 'low', vsrFastFp16: true,
+          width: 1920, height: 1080, outWidth: 3840, outHeight: 2160, debanding: true, frames: 200, warmup: 40,
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const r = await call(benchPage, 'benchSuiteCase', c.args);
+      expect(r.times).toHaveLength(c.args.frames);
+      expect(r.timingSources).toEqual(['timestamp']);
+      const all = stats(r.times);
+      const stageParts: string[] = [];
+      if (r.stageVfg.length > 0) stageParts.push(`vfg=${stats(r.stageVfg).median.toFixed(3)}`);
+      if (r.stageVsr.length > 0) stageParts.push(`vsr=${stats(r.stageVsr).median.toFixed(3)}`);
+      if (r.stageTrueHdr.length > 0) stageParts.push(`hdr=${stats(r.stageTrueHdr).median.toFixed(3)}`);
+      const splitInfo =
+        r.realTimes.length > 0 && r.interpTimes.length > 0
+          ? ` [real=${stats(r.realTimes).median.toFixed(3)} interp=${stats(r.interpTimes).median.toFixed(3)}]`
+          : '';
+      console.log(
+        `[bench-suite] ${c.name}: median ${all.median.toFixed(3)} ms, p95 ${all.p95.toFixed(3)} ms, min ${all.min.toFixed(3)} ms` +
+          `${splitInfo} (${stageParts.join(' ')} ms, mem ${(r.memoryBytes / 1e6).toFixed(2)} MB, fmt=${r.canvasFormat})`,
+      );
+      for (const t of r.times) expect(t).toBeGreaterThan(0);
     }
   });
 });

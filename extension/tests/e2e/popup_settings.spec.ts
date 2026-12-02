@@ -38,16 +38,49 @@ async function storedSettings(worker: Worker): Promise<unknown> {
   return worker.evaluate(async () => (await chrome.storage.local.get('settings')).settings);
 }
 
-const EXPECTED = { enabled: false, qualityLevel: 2, modelProfile: 'highbitrate', sharpness: 0.8, hudEnabled: true, fastFp16: true, siteOverrides: { localhost: false } };
+const EXPECTED = {
+  enabled: false,
+  vsrEnabled: true,
+  qualityLevel: 2,
+  modelProfile: 'highbitrate',
+  sharpness: 0.8,
+  hudEnabled: true,
+  fastFp16: true,
+  trueHdrEnabled: true,
+  trueHdrLuminance: 1200,
+  trueHdrContrast: 140,
+  trueHdrSaturation: 125,
+  trueHdrMiddleGray: 65,
+  trueHdrDebanding: false,
+  vfgEnabled: true,
+  vfgShotCutDetection: false,
+  siteOverrides: { localhost: false },
+};
 
 async function expectPopupShows(page: Page): Promise<void> {
   await expect(page.locator('#enabled')).not.toBeChecked();
+  await expect(page.locator('#vsr-enabled')).toBeChecked();
+  await expect(page.locator('#vsr-body')).toBeVisible();
   await expect(page.locator('#quality')).toHaveValue('2');
   await expect(page.locator('#model-profile')).toHaveValue('highbitrate');
   await expect(page.locator('#sharpness')).toHaveValue('0.8');
   await expect(page.locator('#sharpness-value')).toHaveText('0.80');
   await expect(page.locator('#hud')).toBeChecked();
   await expect(page.locator('#fast-fp16')).toBeChecked();
+  await expect(page.locator('#truehdr-enabled')).toBeChecked();
+  await expect(page.locator('#truehdr-body')).toBeVisible();
+  await expect(page.locator('#truehdr-luminance')).toHaveValue('1200');
+  await expect(page.locator('#truehdr-luminance-value')).toHaveText('1200 nits');
+  await expect(page.locator('#truehdr-debanding')).not.toBeChecked();
+  await expect(page.locator('#truehdr-contrast')).toHaveValue('140');
+  await expect(page.locator('#truehdr-contrast-value')).toHaveText('140');
+  await expect(page.locator('#truehdr-saturation')).toHaveValue('125');
+  await expect(page.locator('#truehdr-saturation-value')).toHaveText('125');
+  await expect(page.locator('#truehdr-middle-gray')).toHaveValue('65');
+  await expect(page.locator('#truehdr-middle-gray-value')).toHaveText('65');
+  await expect(page.locator('#vfg-enabled')).toBeChecked();
+  await expect(page.locator('#vfg-body')).toBeVisible();
+  await expect(page.locator('#vfg-shot-cut')).not.toBeChecked();
   await expect(page.locator('#status')).toHaveText('Off');
 }
 
@@ -67,6 +100,14 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     await expect(popup.locator('#site-enabled')).toBeEnabled();
     await expect(popup.locator('#site-enabled')).toBeChecked();
 
+    // Default card visibility: VSR expanded, TrueHDR & VFG collapsed
+    await expect(popup.locator('#vsr-enabled')).toBeChecked();
+    await expect(popup.locator('#vsr-body')).toBeVisible();
+    await expect(popup.locator('#truehdr-enabled')).not.toBeChecked();
+    await expect(popup.locator('#truehdr-body')).toBeHidden();
+    await expect(popup.locator('#vfg-enabled')).not.toBeChecked();
+    await expect(popup.locator('#vfg-body')).toBeHidden();
+
     // Each control round-trips through the service worker into storage.
     await popup.locator('#quality').selectOption('2');
     await expect.poll(async () => ((await storedSettings(worker)) as { qualityLevel: number }).qualityLevel).toBe(2);
@@ -78,6 +119,54 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     await expect.poll(async () => ((await storedSettings(worker)) as { hudEnabled: boolean }).hudEnabled).toBe(true);
     await popup.locator('#fast-fp16').click();
     await expect.poll(async () => ((await storedSettings(worker)) as { fastFp16: boolean }).fastFp16).toBe(true);
+
+    // TrueHDR card: enable, expand tuning, test sliders + Reset to NVIDIA defaults, then set target values
+    await popup.locator('#truehdr-enabled').click();
+    await expect(popup.locator('#truehdr-body')).toBeVisible();
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrEnabled: boolean }).trueHdrEnabled).toBe(true);
+    await popup.locator('#truehdr-luminance').fill('1500');
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrLuminance: number }).trueHdrLuminance).toBe(1500);
+    await popup.locator('summary.tuning-summary').click();
+    await popup.locator('#truehdr-contrast').fill('160');
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrContrast: number }).trueHdrContrast).toBe(160);
+    await popup.locator('#truehdr-debanding').click();
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrDebanding: boolean }).trueHdrDebanding).toBe(false);
+    // Reset button restores NVIDIA 1.3 defaults (650 nits, 100/100/50, debanding ON)
+    await popup.locator('#truehdr-reset').click();
+    await expect.poll(async () => {
+      const s = (await storedSettings(worker)) as Record<string, unknown>;
+      return [s.trueHdrLuminance, s.trueHdrContrast, s.trueHdrSaturation, s.trueHdrMiddleGray, s.trueHdrDebanding];
+    }).toEqual([650, 100, 100, 50, true]);
+    await expect(popup.locator('#truehdr-luminance-value')).toHaveText('650 nits');
+    await expect(popup.locator('#truehdr-debanding')).toBeChecked();
+
+    // Now set the persisted target TrueHDR + VFG values
+    await popup.locator('#truehdr-luminance').fill('1200');
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrLuminance: number }).trueHdrLuminance).toBe(1200);
+    await popup.locator('#truehdr-contrast').fill('140');
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrContrast: number }).trueHdrContrast).toBe(140);
+    await popup.locator('#truehdr-saturation').fill('125');
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrSaturation: number }).trueHdrSaturation).toBe(125);
+    await popup.locator('#truehdr-middle-gray').fill('65');
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrMiddleGray: number }).trueHdrMiddleGray).toBe(65);
+    await popup.locator('#truehdr-debanding').click();
+    await expect.poll(async () => ((await storedSettings(worker)) as { trueHdrDebanding: boolean }).trueHdrDebanding).toBe(false);
+
+    // VFG card: enable & toggle shot-cut detection
+    await popup.locator('#vfg-enabled').click();
+    await expect(popup.locator('#vfg-body')).toBeVisible();
+    await expect.poll(async () => ((await storedSettings(worker)) as { vfgEnabled: boolean }).vfgEnabled).toBe(true);
+    await popup.locator('#vfg-shot-cut').click();
+    await expect.poll(async () => ((await storedSettings(worker)) as { vfgShotCutDetection: boolean }).vfgShotCutDetection).toBe(false);
+
+    // VSR toggle collapse/expand check
+    await popup.locator('#vsr-enabled').click();
+    await expect(popup.locator('#vsr-body')).toBeHidden();
+    await expect.poll(async () => ((await storedSettings(worker)) as { vsrEnabled: boolean }).vsrEnabled).toBe(false);
+    await popup.locator('#vsr-enabled').click();
+    await expect(popup.locator('#vsr-body')).toBeVisible();
+    await expect.poll(async () => ((await storedSettings(worker)) as { vsrEnabled: boolean }).vsrEnabled).toBe(true);
+
     await popup.locator('#site-enabled').click();
     await expect.poll(async () => ((await storedSettings(worker)) as { siteOverrides: object }).siteOverrides).toEqual({ localhost: false });
     await expect.poll(() => worker.evaluate((id) => chrome.action.getBadgeText({ tabId: id }), tabId)).toBe('OFF');

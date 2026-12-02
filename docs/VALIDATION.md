@@ -163,11 +163,15 @@ The controller steps down automatically when needed and does not automatically u
 Checked on 2026-12-02 on the M5 Max, macOS 27.2, with Playwright WebKit 27.2 and the system
 WebKit of Safari 27.2. Commands are in the [project README](../README.md#development).
 
-- `npm run test:e2e:safari`: the 16 GPU parity tests pass on WebKit with the Chrome
-  tolerances unchanged (per-layer differing halves at most 0.24 %, SR head 37 / 184,320),
-  and [webkit_content.spec.ts](../extension/tests/e2e/webkit_content.spec.ts) passes: the
-  built `dist-safari` background and content scripts, joined by a `chrome.*` shim, upscale a
-  VP9 clip with low and medium, hide and restore the picture, and match the source frame.
+- `npm run test:e2e:safari`: **23/23 PASS** on Playwright WebKit 27.2 — all **21/21** GPU parity
+  tests (`gpu_parity.spec.ts`, including VSR exact/Fast-FP16/VSR 1.3, VSR FP16 texture handoff `(j)`,
+  TrueHDR on `rgba16float` `display-p3` `extended` canvas `(k)`, VFG `FGX_Small` + shot-cut `(l)`,
+  and `ComposedPipeline` `(m)`) match Chromium parity results, and
+  [webkit_content.spec.ts](../extension/tests/e2e/webkit_content.spec.ts) (**2/2**) verifies the
+  built `dist-safari` background and content scripts across VSR, 1:1 TrueHDR/VFG bypass, live
+  sliders, picture hiding and exact rollback.
+- `zsh safari/build.sh`: builds and signs `safari/build/WebGPU VSR.app` bundling `dist-safari`
+  (including `truehdr-deband.{bin,json}`, `vfg-small.{bin,json}`, and all 6 VSR weight bundles).
 - `PW_BROWSER=webkit npx playwright test tests/e2e/gpu_bench.spec.ts -g "production path"`:
   WebKit and Chromium measured back to back within the same range (low 960x540 -> 1920x1080
   median 1.69 ms on WebKit, 1.56 ms on Chromium; medium 1920x1080 -> 3840x2160 25.5 ms and
@@ -220,17 +224,31 @@ and videos that do not need upscaling. Pure 2D translations on ancestors are all
 
 ## Automated validation map
 
-- [gpu_parity.spec.ts](../extension/tests/e2e/gpu_parity.spec.ts): exact reconstructed
-  stages, full-network reference comparison, per-layer numerical policy and negative controls.
-- [video_overlay.spec.ts](../extension/tests/e2e/video_overlay.spec.ts): presentation,
-  controls / captions, teardown and device-loss handling.
-- [playback_stability.spec.ts](../extension/tests/e2e/playback_stability.spec.ts): paced playback,
-  main-thread stalls and 60 fps VideoFrame lifetime checks.
-- [webkit_content.spec.ts](../extension/tests/e2e/webkit_content.spec.ts): the Safari build's
-  session, overlay and off switch on WebKit (see *Safari build*).
-- [Native Benchmark](NATIVE_BENCHMARK.md): independent CPU reference checks for the native
-  float-model path; it does not exercise browser decode or presentation.
+Run on 2026-12-02 on Apple M5 Max (macOS 27.2, Playwright Chromium 156 and WebKit 27.2):
 
-These checks establish agreement with the reconstructed contract. NVIDIA hardware output
+- `npm run test:unit`: **30/30 files, 666/666 tests PASS** (including Dawn/Metal GPU tests for VSR,
+  TrueHDR, VFG, `ComposedPipeline`, 3-stage `FrameRing`, `CadenceEstimator`, `AdaptiveDegrader`,
+  and session/overlay/eligibility/HUD/settings contracts).
+- `npm run test:e2e` (Chromium): **43/43 non-benchmark tests PASS** (2 WebKit-only skipped):
+  - [gpu_parity.spec.ts](../extension/tests/e2e/gpu_parity.spec.ts) (**21/21**): exact VSR stages,
+    full-network reference, per-layer numerical policy, Fast FP16, VSR 1.3 profiles, FP16 texture
+    handoff `(j)`, TrueHDR `rgba16float` HDR canvas `(k)`, VFG `FGX_Small` + shot-cut `(l)`, and
+    `ComposedPipeline` `(m)`.
+  - [truehdr_vfg.spec.ts](../extension/tests/e2e/truehdr_vfg.spec.ts) (**5/5**): all 8
+    `(VSR × TrueHDR × VFG)` combinations including 1:1 bypass and zero-rebuild live TrueHDR
+    sliders; `VideoFrame` lifetime (`created=51, closed=51, maxOpen=0, presented=57, vfg=active`);
+    6-line telemetry HUD; SDR-display fallback (`sdr-display`) and native HDR PQ rejection (`hdr`);
+    seek spam, pause/resume, resize and off-switch exact style restoration.
+  - [popup_settings.spec.ts](../extension/tests/e2e/popup_settings.spec.ts) (**1/1**): VSR,
+    TrueHDR, VFG controls and Reset to NVIDIA defaults across service-worker and browser restarts.
+  - [extension_load.spec.ts](../extension/tests/e2e/extension_load.spec.ts) (**3/3**),
+    [video_overlay.spec.ts](../extension/tests/e2e/video_overlay.spec.ts) (**10/10**),
+    [playback_stability.spec.ts](../extension/tests/e2e/playback_stability.spec.ts) (**3/3**).
+- `npm run test:e2e:safari` (WebKit): **23/23 PASS** (`gpu_parity.spec.ts` **21/21** +
+  [webkit_content.spec.ts](../extension/tests/e2e/webkit_content.spec.ts) **2/2**).
+- [Native Benchmark](NATIVE_BENCHMARK.md): independent CPU reference checks for the native
+  VSR float-model path; it does not exercise browser decode or presentation.
+
+These checks establish agreement with the reconstructed contracts. NVIDIA hardware output
 was not available, so no bit-exact NVIDIA-device parity claim is made. Run commands are in
 the [project README](../README.md#development).

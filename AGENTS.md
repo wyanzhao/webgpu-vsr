@@ -4,31 +4,32 @@ Guidance for coding agents and contributors working in this repository.
 
 ## Project
 
-WebGPU VSR is a Manifest V3 extension for Chrome and Safari on Apple Silicon Macs. It upscales web video in
-real time by running a reconstruction of the RTX Video Super Resolution low and medium networks
-as WebGPU compute shaders, and draws the result on a canvas placed under the page's own
-`<video>`. The Safari build is the same source with a derived manifest (`npm run build:safari`),
+WebGPU VSR is a Manifest V3 extension for Chrome and Safari on Apple Silicon Macs. It runs the
+RTX Video Suite in real time as WebGPU compute shaders — **Video Super Resolution (VSR)** low and
+medium networks, **Auto HDR (TrueHDR)** SDR-to-HDR expansion with DL-Debanding, and **2× Video
+Frame Generation (VFG)** (`FGX_Small`) — and draws the result on a canvas placed under the page's
+own `<video>`. The Safari build is the same source with a derived manifest (`npm run build:safari`),
 wrapped in the container app in `safari/`. `native-benchmark/` is a separate Swift/Metal tool that validates and benchmarks the
-same networks (plus high and ultra) natively. The project is for personal use; see `README.md`.
+VSR networks (plus high and ultra) natively. The project is for personal use; see `README.md`.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | `extension/src/background/` | MV3 service worker: settings, per-tab reports, badge |
-| `extension/src/content/` | Content script: discovery, eligibility gate, session loop, overlay, HUD, insertion invariance |
-| `extension/src/pipeline/` | WebGPU device manager, VSR and resample pipelines, memory plan, frame ring, timing stats |
-| `extension/src/shaders/` | WGSL kernels (fold, conv, SR head, resample), specialised by `shader_source.ts` |
-| `extension/src/weights/` | Weight bundle loader and types |
-| `extension/src/popup/`, `extension/src/shared/` | Popup UI; settings and messages shared by all contexts |
+| `extension/src/content/` | Content script: discovery, eligibility gate, session loop & VFG scheduler, overlay, HUD, insertion invariance |
+| `extension/src/pipeline/` | WebGPU device manager, `ComposedPipeline`, VSR, TrueHDR, VFG, resample, cadence/refresh estimators, memory plan, 3-stage frame ring, timing stats |
+| `extension/src/shaders/` | WGSL kernels (VSR fold/conv/head/resample, TrueHDR DL-Debander + DRTM, VFG `FGX_Small` optical flow + synthesis + shot-cut), specialised by `*_shader.ts` / `shader_source.ts` |
+| `extension/src/weights/` | Weight bundle loaders and types (VSR, TrueHDR, VFG) |
+| `extension/src/popup/`, `extension/src/shared/` | Popup UI (VSR, Auto HDR, Frame Gen cards); settings and messages shared by all contexts |
 | `extension/public/` | Icons, site rules, committed weight bundles (`weights/*.bin` + manifests) |
 | `extension/tests/unit/` | Vitest unit tests (fake DOM, fake GPU devices, Dawn-backed GPU tests) |
-| `extension/tests/e2e/` | Playwright tests in Chromium with WebGPU (overlay, playback stability, parity, benchmark) |
-| `extension/tests/reference/`, `extension/tests/harness/` | CPU reference network and the GPU test harness |
+| `extension/tests/e2e/` | Playwright tests in Chromium and WebKit with WebGPU (overlay, playback stability, TrueHDR/VFG integration, parity, benchmark) |
+| `extension/tests/reference/`, `extension/tests/harness/` | CPU reference networks (VSR, TrueHDR, VFG) and the GPU test harness |
 | `extension/scripts/` | `real_site_check.mjs`: loads the build into installed Chrome and prints per-video reports from real sites |
 | `safari/` | Xcode project of the Safari container app (references `extension/dist-safari`), `build.sh` |
 | `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile |
-| `tools/` | Weight conversion/verification and fixture generation (need the research dataset); `make_quality_set.sh` for `vsr-bench --quality` |
+| `tools/` | Weight conversion/extraction (`convert_weights.py`, `verify_weights.py`, `extract_videofx_weights.py`, `extract_truehdr_weights.py`, `extract_vfg_weights.py`) and fixture generation; `make_quality_set.sh` for `vsr-bench --quality` |
 | `docs/` | `IMPLEMENTATION_NOTES.md` (binding contracts), `BENCHMARKS.md`, `NATIVE_BENCHMARK.md`, `VALIDATION.md` |
 
 ## Commands
@@ -62,11 +63,14 @@ export RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research   # used to export the hig
 make && make validate && make bench
 ```
 
-Weight bundles (from the repository root; the research dataset is not part of the repository):
+Weight bundles (from the repository root; the research dataset and NVIDIA SDK binaries are not part of the repository):
 
 ```sh
 RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research python3 tools/convert_weights.py
 RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research python3 tools/verify_weights.py
+python3 tools/extract_videofx_weights.py --lib /path/to/libnvidia-ngx-vsr.so.1.8.3
+python3 tools/extract_truehdr_weights.py --lib /path/to/libnvidia-ngx-truehdr.so.1.2.3
+python3 tools/extract_vfg_weights.py --lib /path/to/libnvVFXVideoFrameGeneration.so
 ```
 
 ## Before you finish a change
@@ -89,9 +93,18 @@ RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research python3 tools/verify_weights.py
 The full contracts are in `docs/IMPLEMENTATION_NOTES.md`; read the relevant section before
 editing. The most important ones:
 
-- **Numerics:** shader math runs in f32 with explicit binary16 rounding (`hr4`) at the points the
-  contract names; convolutions accumulate in f32. Do not switch to native f16 arithmetic: Metal
-  does not honour f16 rounding. Per-layer parity tests enforce this.
+- **Numerics:** VSR exact mode runs shader math in f32 with explicit binary16 rounding (`hr4`) at
+  the points the contract names and accumulates convolutions in f32 (opt-in `fastFp16` keeps a
+  separate native-f16 path). Per-layer and cross-stage parity tests enforce this.
+- **TrueHDR (Auto HDR):** renders to `rgba16float` with `colorSpace: 'display-p3'` and
+  `toneMapping: { mode: 'extended' }` using extended sRGB OETF and `clipMax = max(1.0, hdrMax)`.
+  VSR hands off FP16 directly to TrueHDR without 8-bit quantization. TrueHDR suspends on SDR
+  displays (`(dynamic-range: high)` false) and never processes native HDR (PQ/HLG) video.
+- **VFG (2× Frame Generation):** `FGX_Small` evaluates optical flow at 540p scale, runs a 1-frame
+  lookahead scheduler with midpoint `rAF` and GPU-side `uncertainty_p95` shot-cut fallback (4-byte
+  ring piggyback, zero CPU pixel readback), auto-bypasses `>60.5 fps` / 60 Hz-on-60 fps / extreme
+  `playbackRate`, flushes on pause/seek/hide/resize/device-loss, and degrades adaptively only on
+  real overload signals (`ringDrops`, `missedMidpoints`, queue latency) — never raw DVFS timestamps.
 - **Overlay:** the native picture is hidden only after a validated frame is presented, only by
   shifting `object-position` (never opacity, visibility or filters on the video), and is restored
   synchronously on every exit path with the page's own inline styles restored exactly. The canvas
@@ -99,8 +112,9 @@ editing. The most important ones:
 - **Fail closed:** layouts, styles or DOM reactions the canvas cannot reproduce exactly are
   rejected as `unsupported-layout`, and insertion of any extension node is rolled back if it
   changes the computed style or geometry of the video, its siblings or its ancestors.
-- **Lifecycle:** every `VideoFrame` is closed; GPU resources are released on destroy; device
-  loss follows the bounded recovery state machine in `pipeline/device.ts`.
+- **Lifecycle:** every `VideoFrame` is closed synchronously (`maxOpen === 0`, even with VFG 2×);
+  GPU resources are released on destroy; device loss follows the bounded recovery state machine in
+  `pipeline/device.ts`.
 - **Performance:** no per-frame layout reads or style writes; geometry is re-synchronised at
   most every 500 ms or on events.
 

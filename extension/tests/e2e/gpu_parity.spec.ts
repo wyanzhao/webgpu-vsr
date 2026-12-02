@@ -6,8 +6,20 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { gpuTest as test, expect, TEST_ORIGIN, FIXTURES_DIR } from './fixtures';
-import { bytesFromHalves, call, diffStats, halvesFromBytes, loadBundle, openHarness, refWeights } from '../harness/client';
+import {
+  bytesFromHalves,
+  call,
+  diffStats,
+  halvesFromBytes,
+  loadBundle,
+  loadTrueHdrBundleNode,
+  loadVfgBundleNode,
+  openHarness,
+  refWeights,
+} from '../harness/client';
 import { fromBase64, makeRgba8, toBase64 } from '../reference/patterns';
+import { makeTrueHdrTestImage, runTrueHdrRef } from '../reference/truehdr';
+import { runVfgCpuReference } from '../reference/vfg';
 import {
   addHalf,
   conv1x1,
@@ -621,5 +633,427 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     expect(r.hasF16).toBe(true);
     expect(r.refs).toBe(0);
     expect(r.current).toBe(false);
+  });
+
+  test('(j) VSR texture2d -> fp16-texture preserves unquantized FP16 precision and matches reference', async ({ gpuPage }) => {
+    const [w, h] = [96, 64];
+    const rgba = makeRgba8(w, h, 31415);
+    const f32 = new Float32Array(w * h * 4);
+    for (let i = 0; i < rgba.length; i++) f32[i] = Math.f16round(rgba[i]! / 255);
+    const rgbaF16 = toBase64(bytesFromHalves(f32));
+
+    // Direct 2x path (sharpness = 0.5 -> residual gain 1.0, matches full network output clamped to [0, 1])
+    const directRes = await call(gpuPage, 'runVsrFp16', {
+      model: 'low',
+      width: w,
+      height: h,
+      outWidth: 2 * w,
+      outHeight: 2 * h,
+      rgbaF16,
+      sharpness: 0.5,
+    });
+    expect(directRes.direct).toBe(true);
+    const gotDirect = halvesFromBytes(fromBase64(directRes.outputF16));
+    expect(gotDirect.length).toBe(2 * w * 2 * h * 4);
+    let nonFiniteDirect = 0;
+    for (let i = 0; i < gotDirect.length; i++) {
+      if (!Number.isFinite(gotDirect[i]!)) nonFiniteDirect++;
+    }
+    expect(nonFiniteDirect).toBe(0);
+
+    // Compare against CPU reference (planar CHW -> interleaved RGBA clamped to [0, 1])
+    const bundle = await loadBundle('low');
+    const refPlanar = runNetwork('low', refWeights(bundle), halfImage(rgba, w, h)).output;
+    const plane = (2 * w) * (2 * h);
+    const expectedRgb = new Float32Array(plane * 3);
+    const gotRgb = new Float32Array(plane * 3);
+    let off8BitGrid = 0;
+    let badAlpha = 0;
+    for (let p = 0; p < plane; p++) {
+      for (let c = 0; c < 3; c++) {
+        const refVal = Math.max(0, Math.min(1, refPlanar[c * plane + p]!));
+        const gpuVal = gotDirect[p * 4 + c]!;
+        expectedRgb[p * 3 + c] = refVal;
+        gotRgb[p * 3 + c] = gpuVal;
+        // Distance from nearest 1/255 step (> 0.1 LSB proves unquantized FP16 output)
+        const dist8 = Math.abs(gpuVal * 255 - Math.round(gpuVal * 255));
+        if (dist8 > 0.1) off8BitGrid++;
+      }
+      if (Math.abs(gotDirect[p * 4 + 3]! - 1) > 1e-3) badAlpha++;
+    }
+    expect(badAlpha).toBe(0);
+    const d = diffStats(gotRgb, expectedRgb);
+    console.log(`[vsr-fp16] direct 96x64->192x128: max=${d.maxAbs.toExponential(2)} mean=${d.meanAbs.toExponential(2)} off8bit=${((100 * off8BitGrid) / gotRgb.length).toFixed(1)}%`);
+    expect(d.maxAbs).toBeLessThanOrEqual(TOL.maxAbs * 2);
+    expect(d.meanAbs).toBeLessThanOrEqual(TOL.meanAbs * 2);
+    expect(off8BitGrid / gotRgb.length).toBeGreaterThan(0.5);
+
+    // Resampled path (1.5x) also preserves unquantized FP16 with zero NaN/Inf
+    const resRes = await call(gpuPage, 'runVsrFp16', {
+      model: 'low',
+      width: w,
+      height: h,
+      outWidth: 144,
+      outHeight: 96,
+      rgbaF16,
+      sharpness: 0.25,
+    });
+    expect(resRes.direct).toBe(false);
+    const gotRes = halvesFromBytes(fromBase64(resRes.outputF16));
+    let resOffGrid = 0;
+    let nonFiniteRes = 0;
+    for (let i = 0; i < gotRes.length; i++) {
+      if (!Number.isFinite(gotRes[i]!)) nonFiniteRes++;
+      if ((i & 3) !== 3 && Math.abs(gotRes[i]! * 255 - Math.round(gotRes[i]! * 255)) > 0.1) resOffGrid++;
+    }
+    expect(nonFiniteRes).toBe(0);
+    expect(resOffGrid / (144 * 96 * 3)).toBeGreaterThan(0.5);
+  });
+
+  test('(k) TrueHDR standalone on real rgba16float Display-P3 extended canvas matches CPU reference', async ({ gpuPage }) => {
+    const devInfo = await call(gpuPage, 'info');
+    expect(devInfo.supportsHdrCanvas, 'browser must support rgba16float display-p3 extended canvas').toBe(true);
+
+    const bundle = await loadTrueHdrBundleNode();
+    const [w, h] = [96, 96];
+    const img = makeTrueHdrTestImage(w, h);
+    const rgbaF16 = toBase64(bytesFromHalves(img));
+
+    // 1. Default 650-nit DRTM + DL-Debander ON
+    const gpuOn = await call(gpuPage, 'runTrueHdr', {
+      width: w,
+      height: h,
+      rgbaF16,
+      params: { maxLuminance: 650, contrast: 100, saturation: 100, middleGray: 50, debanding: true },
+      netSizeOverride: { netW: w, netH: h },
+      readMask: true,
+    });
+    expect(gpuOn.canvasFormat).toBe('rgba16float');
+    expect(gpuOn.canvasColorSpace).toBe('display-p3');
+    const outOn = halvesFromBytes(fromBase64(gpuOn.outputF16));
+    const refOn = runTrueHdrRef(img, w, h, bundle, { maxLuminance: 650, contrast: 100, saturation: 100, middleGray: 50, debanding: true }, { netW: w, netH: h });
+    const dOn = diffStats(outOn, refOn.output);
+    console.log(`[truehdr] 650nit deband=ON canvas: max=${dOn.maxAbs.toExponential(2)} mean=${dOn.meanAbs.toExponential(2)} p999=${dOn.p999.toExponential(2)}`);
+    expect(dOn.maxAbs).toBeLessThanOrEqual(3e-3);
+    expect(dOn.meanAbs).toBeLessThanOrEqual(5e-4);
+
+    // Verify mask separation (banded dark sky > sharp checkerboard) and mask parity
+    expect(gpuOn.maskF32).not.toBeNull();
+    const maskRaw = fromBase64(gpuOn.maskF32!).slice(0);
+    const gpuMask = new Float32Array(maskRaw.buffer, 0, w * h * 2);
+    const dMask = diffStats(gpuMask, refOn.mask!);
+    expect(dMask.maxAbs).toBeLessThanOrEqual(2e-2);
+    let skyWeight = 0;
+    let checkWeight = 0;
+    for (let y = 4; y < h / 2 - 4; y++) {
+      for (let x = 4; x < w / 2 - 4; x++) skyWeight += gpuMask[(y * w + x) * 2 + 1]!;
+    }
+    for (let y = h / 2 + 4; y < h - 4; y++) {
+      for (let x = 4; x < w / 2 - 4; x++) checkWeight += gpuMask[(y * w + x) * 2 + 1]!;
+    }
+    expect(skyWeight).toBeGreaterThan(checkWeight * 2);
+
+    // Specular highlights exceed 1.0 (EDR headroom), pure black stays 0
+    const peakPixel = (y: number, x: number) => outOn[(y * w + x) * 4]!;
+    expect(peakPixel(h / 2 + 2, w / 2 + 2)).toBeCloseTo(0, 4); // pure black patch
+    expect(peakPixel(h / 2 + 2, w - 2)).toBeGreaterThan(1.55); // peak white @ 650 nits (~1.66)
+
+    // 2. 1600-nit DRTM + skipDeband: true (verifies clipMax = max(1.0, hdrMax) > 1000 nits)
+    const gpu1600 = await call(gpuPage, 'runTrueHdr', {
+      width: w,
+      height: h,
+      rgbaF16,
+      params: { maxLuminance: 1600, contrast: 120, saturation: 110, middleGray: 50, debanding: true },
+      netSizeOverride: { netW: w, netH: h },
+      skipDeband: true,
+    });
+    const out1600 = halvesFromBytes(fromBase64(gpu1600.outputF16));
+    const ref1600 = runTrueHdrRef(img, w, h, bundle, { maxLuminance: 1600, contrast: 120, saturation: 110, middleGray: 50, debanding: false }, { netW: w, netH: h });
+    const d1600 = diffStats(out1600, ref1600.output);
+    console.log(`[truehdr] 1600nit skipDeband: max=${d1600.maxAbs.toExponential(2)} mean=${d1600.meanAbs.toExponential(2)} peak=${out1600[((h / 2 + 2) * w + (w - 2)) * 4]!.toFixed(3)}`);
+    expect(d1600.maxAbs).toBeLessThanOrEqual(4e-3);
+    expect(out1600[((h / 2 + 2) * w + (w - 2)) * 4]!).toBeGreaterThan(2.3); // ~2.44 @ 1600 nits
+  });
+
+  test('(l) VFG FGX_Small standalone matches CPU reference and enforces GPU shot-cut fallback', async ({ gpuPage }) => {
+    test.setTimeout(120000);
+    const vfgBundle = await loadVfgBundleNode();
+
+    const makeSquareScene = (w: number, h: number, shiftX: number) => {
+      const chw = new Float32Array(3 * w * h);
+      const rgba = new Float32Array(w * h * 4);
+      const plane = w * h;
+      const boxW = Math.floor(w * 0.28);
+      const boxH = Math.floor(h * 0.28);
+      const bx = Math.floor(w * 0.32) + shiftX;
+      const by = Math.floor(h * 0.34);
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          let r = 0.14 + 0.22 * (x / w) + 0.08 * Math.sin(x * 0.07) * Math.cos(y * 0.07);
+          let g = 0.18 + 0.20 * (y / h) + 0.06 * Math.cos(x * 0.05 + y * 0.06);
+          let b = 0.26 + 0.14 * ((x + y) / (w + h));
+          if (x >= bx && x < bx + boxW && y >= by && y < by + boxH) {
+            const lx = (x - bx) / boxW;
+            const ly = (y - by) / boxH;
+            r = 0.78 + 0.15 * Math.sin(lx * 18);
+            g = 0.32 + 0.35 * ly;
+            b = 0.18 + 0.25 * Math.cos(ly * 14);
+          }
+          r = Math.f16round(Math.max(0, Math.min(1, r)));
+          g = Math.f16round(Math.max(0, Math.min(1, g)));
+          b = Math.f16round(Math.max(0, Math.min(1, b)));
+          const p = y * w + x;
+          chw[p] = r;
+          chw[plane + p] = g;
+          chw[2 * plane + p] = b;
+          rgba[p * 4] = r;
+          rgba[p * 4 + 1] = g;
+          rgba[p * 4 + 2] = b;
+          rgba[p * 4 + 3] = 1;
+        }
+      }
+      return { chw, rgba };
+    };
+
+    const psnrRgbaVsChw = (rgba: Float32Array, chw: Float32Array, w: number, h: number) => {
+      const plane = w * h;
+      let mse = 0;
+      for (let p = 0; p < plane; p++) {
+        for (let c = 0; c < 3; c++) {
+          const e = rgba[p * 4 + c]! - chw[c * plane + p]!;
+          mse += e * e;
+        }
+      }
+      mse /= plane * 3;
+      return mse === 0 ? 99 : 10 * Math.log10(1 / mse);
+    };
+
+    // 1. Smooth motion 256x256 (shift +8px, t=0.5) -> GPU vs ground-truth midpoint
+    const [w, h] = [256, 256];
+    const s0 = makeSquareScene(w, h, 0);
+    const sMid = makeSquareScene(w, h, 4);
+    const s1 = makeSquareScene(w, h, 8);
+    const gpuMotion = await call(gpuPage, 'runVfg', {
+      width: w,
+      height: h,
+      prevF16: toBase64(bytesFromHalves(s0.rgba)),
+      currF16: toBase64(bytesFromHalves(s1.rgba)),
+      t: 0.5,
+      shotCutDetection: true,
+    });
+    const outMotion = halvesFromBytes(fromBase64(gpuMotion.outputF16));
+    let nonFiniteMotion = 0;
+    for (let i = 0; i < outMotion.length; i++) if (!Number.isFinite(outMotion[i]!)) nonFiniteMotion++;
+    expect(nonFiniteMotion).toBe(0);
+    expect(gpuMotion.shotCut).toBe(false);
+    const psnrGt = psnrRgbaVsChw(outMotion, sMid.chw, w, h);
+    console.log(`[vfg] 256x256 motion: PSNR(GT)=${psnrGt.toFixed(2)} dB, p95=${gpuMotion.p95.toFixed(2)}`);
+    expect(psnrGt).toBeGreaterThanOrEqual(34);
+
+    // 2. Non-16-aligned dimensions (140x84 -> pad 144x96, padLeft=2, padTop=6) -> GPU vs exact CPU reference
+    const [nw, nh] = [140, 84];
+    const ns0 = makeSquareScene(nw, nh, 0);
+    const ns1 = makeSquareScene(nw, nh, 6);
+    const gpuNon16 = await call(gpuPage, 'runVfg', {
+      width: nw,
+      height: nh,
+      prevF16: toBase64(bytesFromHalves(ns0.rgba)),
+      currF16: toBase64(bytesFromHalves(ns1.rgba)),
+      t: 0.5,
+    });
+    const outNon16 = halvesFromBytes(fromBase64(gpuNon16.outputF16));
+    let nonFiniteNon16 = 0;
+    for (let i = 0; i < outNon16.length; i++) if (!Number.isFinite(outNon16[i]!)) nonFiniteNon16++;
+    expect(nonFiniteNon16).toBe(0);
+    expect(gpuNon16.shotCut).toBe(false);
+    const refNon16 = runVfgCpuReference(ns0.chw, ns1.chw, nw, nh, 0.5, vfgBundle);
+    const psnrNon16 = psnrRgbaVsChw(outNon16, refNon16.finalRgb, nw, nh);
+    console.log(`[vfg] 140x84 non-16-aligned (pad ${gpuNon16.geom.padW}x${gpuNon16.geom.padH}): PSNR(CPU)=${psnrNon16.toFixed(2)} dB`);
+    expect(psnrNon16).toBeGreaterThanOrEqual(42);
+
+    // 3. Hard scene cut (384x384 two distinct macroscopic scenes -> high bidirectional flow uncertainty p95 > 8.8)
+    const [cw, ch] = [384, 384];
+    const cutA = new Float32Array(cw * ch * 4);
+    const cutB = new Float32Array(cw * ch * 4);
+    for (let y = 0; y < ch; y++) {
+      for (let x = 0; x < cw; x++) {
+        const i = (y * cw + x) * 4;
+        let r0 = y < ch * 0.45 ? 0.25 : 0.35;
+        let g0 = y < ch * 0.45 ? 0.55 : 0.45;
+        let b0 = y < ch * 0.45 ? 0.92 : 0.20;
+        if (x > cw * 0.08 && x < cw * 0.43 && y > ch * 0.16 && y < ch * 0.78) {
+          r0 = 0.85; g0 = 0.20; b0 = 0.15;
+        }
+        if (Math.hypot(x - cw * 0.74, y - ch * 0.23) < Math.min(cw, ch) * 0.13) {
+          r0 = 0.98; g0 = 0.95; b0 = 0.25;
+        }
+        cutA[i] = Math.f16round(r0);
+        cutA[i + 1] = Math.f16round(g0);
+        cutA[i + 2] = Math.f16round(b0);
+        cutA[i + 3] = 1;
+
+        let r1 = 0.05;
+        let g1 = 0.05;
+        let b1 = 0.10;
+        if (x > cw * 0.51 && x < cw * 0.92 && y > ch * 0.27 && y < ch * 0.90) {
+          r1 = 0.92; g1 = 0.88; b1 = 0.82;
+        }
+        if (Math.hypot(x - cw * 0.23, y - ch * 0.74) < Math.min(cw, ch) * 0.16) {
+          r1 = 0.15; g1 = 0.92; b1 = 0.35;
+        }
+        if (x > cw * 0.12 && x < cw * 0.70 && y > ch * 0.08 && y < ch * 0.22) {
+          r1 = 0.90; g1 = 0.15; b1 = 0.80;
+        }
+        cutB[i] = Math.f16round(r1);
+        cutB[i + 1] = Math.f16round(g1);
+        cutB[i + 2] = Math.f16round(b1);
+        cutB[i + 3] = 1;
+      }
+    }
+    const prevCutB64 = toBase64(bytesFromHalves(cutA));
+    const currCutB64 = toBase64(bytesFromHalves(cutB));
+    const gpuCut = await call(gpuPage, 'runVfg', {
+      width: cw,
+      height: ch,
+      prevF16: prevCutB64,
+      currF16: currCutB64,
+      t: 0.5,
+      shotCutDetection: true,
+      targetHeight: 128,
+    });
+    const outCut = halvesFromBytes(fromBase64(gpuCut.outputF16));
+    const cutDiff = diffStats(outCut, cutA);
+    console.log(`[vfg] 384x384 scene cut: flag=${gpuCut.shotCutFlag} p95=${gpuCut.p95.toFixed(2)} max|out-I0|=${cutDiff.maxAbs.toExponential(2)}`);
+    expect(gpuCut.shotCut).toBe(true);
+    expect(gpuCut.p95).toBeGreaterThan(8.8);
+    expect(cutDiff.maxAbs).toBeLessThanOrEqual(1e-3);
+
+    // With shotCutDetection disabled, warp runs normally and output differs from I0
+    const gpuCutOff = await call(gpuPage, 'runVfg', {
+      width: cw,
+      height: ch,
+      prevF16: prevCutB64,
+      currF16: currCutB64,
+      t: 0.5,
+      shotCutDetection: false,
+      targetHeight: 128,
+    });
+    const outCutOff = halvesFromBytes(fromBase64(gpuCutOff.outputF16));
+    expect(gpuCutOff.shotCut).toBe(false);
+    expect(diffStats(outCutOff, cutA).meanAbs).toBeGreaterThan(0.05);
+  });
+
+  test('(m) ComposedPipeline Combo #4 (VSR+TrueHDR) and Combo #7 (VFG+VSR+TrueHDR) on real HDR canvas', async ({ gpuPage }) => {
+    test.setTimeout(120000);
+    // 1. Combo #4: VSR (low) -> unquantized fp16 -> TrueHDR -> rgba16float Display-P3 extended canvas
+    const [w4, h4] = [64, 64];
+    const [ow4, oh4] = [128, 128];
+    const img4 = makeTrueHdrTestImage(w4, h4);
+    const img4B64 = toBase64(bytesFromHalves(img4));
+    const thParams = { maxLuminance: 1000, contrast: 100, saturation: 100, middleGray: 50, debanding: true };
+
+    const composed4 = await call(gpuPage, 'runComposed', {
+      vsr: true,
+      trueHdr: true,
+      vfg: false,
+      vsrModel: 'low',
+      vsrSharpness: 0.25,
+      trueHdrParams: thParams,
+      trueHdrNetSizeOverride: { netW: ow4, netH: oh4 },
+      width: w4,
+      height: h4,
+      outWidth: ow4,
+      outHeight: oh4,
+      prevF16: img4B64,
+    });
+    expect(composed4.canvasMode).toBe('hdr');
+    expect(composed4.canvasFormat).toBe('rgba16float');
+    const out4 = halvesFromBytes(fromBase64(composed4.output));
+
+    // Must match chaining standalone runVsrFp16 -> runTrueHdr
+    const stepVsr = await call(gpuPage, 'runVsrFp16', {
+      model: 'low',
+      width: w4,
+      height: h4,
+      outWidth: ow4,
+      outHeight: oh4,
+      rgbaF16: img4B64,
+      sharpness: 0.25,
+    });
+    const stepTh = await call(gpuPage, 'runTrueHdr', {
+      width: ow4,
+      height: oh4,
+      rgbaF16: stepVsr.outputF16,
+      params: thParams,
+      netSizeOverride: { netW: ow4, netH: oh4 },
+    });
+    const expected4 = halvesFromBytes(fromBase64(stepTh.outputF16));
+    const d4 = diffStats(out4, expected4);
+    let max4 = 0;
+    let nonFinite4 = 0;
+    for (let i = 0; i < out4.length; i++) {
+      if (!Number.isFinite(out4[i]!)) nonFinite4++;
+      if (out4[i]! > max4) max4 = out4[i]!;
+    }
+    expect(nonFinite4).toBe(0);
+    console.log(`[composed #4] VSR+TrueHDR 64->128: max|Δ|=${d4.maxAbs.toExponential(2)} peak=${max4.toFixed(3)}`);
+    expect(d4.maxAbs).toBeLessThanOrEqual(2e-3);
+    expect(max4).toBeGreaterThan(1.8); // 1000-nit EDR headroom (~1.99)
+
+    // 2. Combo #7: VFG -> VSR -> TrueHDR -> rgba16float HDR canvas (smooth motion)
+    const [w7, h7] = [128, 128];
+    const [ow7, oh7] = [256, 256];
+    const f0 = new Float32Array(w7 * h7 * 4);
+    const f1 = new Float32Array(w7 * h7 * 4);
+    for (let y = 0; y < h7; y++) {
+      for (let x = 0; x < w7; x++) {
+        const i = (y * w7 + x) * 4;
+        const b0 = x >= 36 && x < 76 && y >= 40 && y < 88;
+        const b1 = x >= 44 && x < 84 && y >= 40 && y < 88;
+        f0[i] = Math.f16round(b0 ? 0.98 : 0.15 + 0.2 * (x / w7));
+        f0[i + 1] = Math.f16round(b0 ? 0.96 : 0.2 + 0.15 * (y / h7));
+        f0[i + 2] = Math.f16round(b0 ? 0.92 : 0.3);
+        f0[i + 3] = 1;
+        f1[i] = Math.f16round(b1 ? 0.98 : 0.15 + 0.2 * (x / w7));
+        f1[i + 1] = Math.f16round(b1 ? 0.96 : 0.2 + 0.15 * (y / h7));
+        f1[i + 2] = Math.f16round(b1 ? 0.92 : 0.3);
+        f1[i + 3] = 1;
+      }
+    }
+    const composed7 = await call(gpuPage, 'runComposed', {
+      vsr: true,
+      trueHdr: true,
+      vfg: true,
+      vsrModel: 'low',
+      trueHdrParams: { maxLuminance: 650, debanding: true },
+      trueHdrNetSizeOverride: { netW: 128, netH: 128 },
+      width: w7,
+      height: h7,
+      outWidth: ow7,
+      outHeight: oh7,
+      prevF16: toBase64(bytesFromHalves(f0)),
+      currF16: toBase64(bytesFromHalves(f1)),
+      t: 0.5,
+    });
+    expect(composed7.canvasMode).toBe('hdr');
+    expect(composed7.canvasFormat).toBe('rgba16float');
+    expect(composed7.shotCut).toBe(false);
+    expect(composed7.slotOutput).not.toBeNull();
+    const interp7 = halvesFromBytes(fromBase64(composed7.output));
+    const slot7 = halvesFromBytes(fromBase64(composed7.slotOutput!));
+    let peakInterp = 0;
+    let peakSlot = 0;
+    let nonFinite7 = 0;
+    for (let i = 0; i < interp7.length; i++) {
+      if (!Number.isFinite(interp7[i]!) || !Number.isFinite(slot7[i]!)) nonFinite7++;
+      if (interp7[i]! > peakInterp) peakInterp = interp7[i]!;
+      if (slot7[i]! > peakSlot) peakSlot = slot7[i]!;
+    }
+    expect(nonFinite7).toBe(0);
+    const deltaInterpVsSlot = diffStats(interp7, slot7);
+    console.log(`[composed #7] VFG+VSR+TrueHDR 128->256: peakInterp=${peakInterp.toFixed(3)} peakSlot=${peakSlot.toFixed(3)} meanΔ=${deltaInterpVsSlot.meanAbs.toFixed(4)} mem=${(composed7.memoryBytes / 1e6).toFixed(2)} MB`);
+    expect(peakInterp).toBeGreaterThan(1.4);
+    expect(peakSlot).toBeGreaterThan(1.4);
+    expect(deltaInterpVsSlot.meanAbs).toBeGreaterThan(0.005); // interpolated midpoint differs from slot 1
   });
 });
