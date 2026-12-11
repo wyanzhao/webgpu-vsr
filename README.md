@@ -1,10 +1,10 @@
 # WebGPU VSR
 
 WebGPU VSR is a personal Manifest V3 extension for Chrome and Safari on Apple Silicon Macs. It runs a
-reconstruction of the NVIDIA RTX Video Suite in WebGPU compute shaders — **Video Super Resolution
-(VSR)** low and medium networks, **Auto HDR (TrueHDR)** SDR-to-HDR expansion with DL-Debanding,
-and **2× Video Frame Generation (VFG)** (`FGX_Small`) — and draws the processed picture under the
-page's own video controls.
+reconstruction of the NVIDIA RTX Video Suite in WebGPU compute shaders (with optional Chrome WebNN
+Apple Neural Engine offloading for VSR) — **Video Super Resolution (VSR)** low, medium, and high
+networks, **Auto HDR (TrueHDR)** SDR-to-HDR expansion with DL-Debanding, and **2× Video Frame
+Generation (VFG)** (`FGX_Small`) — and draws the processed picture under the page's own video controls.
 This is an independent personal project, not affiliated with or endorsed by NVIDIA.
 
 ![YouTube fullscreen playback with medium SR and the site's controls visible](docs/images/youtube_fullscreen_medium.jpg)
@@ -25,7 +25,7 @@ source; otherwise the page's own picture is left as is.
 
 ## Features
 
-- **RTX Video Super Resolution (VSR):** Low and Medium networks across three model profiles: **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)**, with roofline-optimized WebGPU compute shaders and opt-in **Fast FP16**.
+- **RTX Video Super Resolution (VSR):** Low, Medium, and High networks across **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)** (including the unfolded `high` model), with roofline-optimized WebGPU compute shaders, opt-in **Fast FP16**, and optional **Apple Neural Engine (WebNN)** offloading in Chrome (runs VSR on ANE while VFG and Auto HDR stay on GPU).
 - **RTX Video Auto HDR (TrueHDR):** Real-time SDR-to-HDR expansion targeting extended-dynamic-range `rgba16float` Display-P3 canvases (`toneMapping: 'extended'`), with NVIDIA's 4-layer **DL-Debander**, polar-jitter debanding LUTs, and live Peak Luminance / Contrast / Saturation / Middle Gray tuning. Receives VSR output in FP16 with zero 8-bit quantization round-trip, suspends cleanly on SDR displays, and never touches native HDR (PQ/HLG) video.
 - **2× Video Frame Generation (VFG):** Optical-flow midpoint interpolation (`FGX_Small`) with a 1-frame lookahead `rAF` scheduler, GPU-side `uncertainty_p95` shot-cut fallback, automatic bypass for `>60 fps` / 60 Hz-on-60 fps / extreme playback speeds, and DVFS-safe adaptive degradation that protects real frames.
 - **Unified `VFG → VSR → TrueHDR → Canvas` composition:** All 8 feature combinations work seamlessly, including 1:1 native-resolution TrueHDR and/or VFG when upscaling is not needed.
@@ -56,14 +56,14 @@ so every release ships a zip that you unpack and load.
 ### Option A: Chrome — install from a GitHub release (recommended)
 
 1. Open the repository's **Releases** page and download `webgpu-vsr-<version>.zip` from the
-   latest release (for example `webgpu-vsr-1.5.1.zip`).
+   latest release (for example `webgpu-vsr-1.6.0.zip`).
 2. Unzip it into a folder that will stay where it is, for example
    `~/Applications/webgpu-vsr`. Chrome loads the extension from this folder every time it
    starts, so do not delete or move it afterwards.
 
    ```sh
    mkdir -p ~/Applications/webgpu-vsr
-   unzip -o ~/Downloads/webgpu-vsr-1.5.1.zip -d ~/Applications/webgpu-vsr
+   unzip -o ~/Downloads/webgpu-vsr-1.6.0.zip -d ~/Applications/webgpu-vsr
    ```
 
    The folder must contain `manifest.json` directly (not inside another subfolder).
@@ -98,7 +98,7 @@ extension wrapped in a small container app (`safari/`).
 
 **From a GitHub release (`.dmg`):**
 
-1. Download `WebGPU-VSR-<version>-macOS-Safari.dmg` (for example `WebGPU-VSR-1.5.1-macOS-Safari.dmg`)
+1. Download `WebGPU-VSR-<version>-macOS-Safari.dmg` (for example `WebGPU-VSR-1.6.0-macOS-Safari.dmg`)
    from the **Releases** page, open it, and drag **WebGPU VSR.app** into **Applications**.
 2. Because the app is personally signed (not notarized through the Mac App Store), clear the
    download quarantine attribute and launch it once to register the extension with Safari:
@@ -190,14 +190,19 @@ Open a video page and click the extension icon:
   hostname (including embedded players when the top-level site is disabled). Disabling removes
   the canvas and HUD immediately and restores native playback.
 - **Super Resolution (VSR)** (on by default):
-  - **Quality:** RTX VSR Low (default) or Medium. The session runs the selected tier without
-    automatic quality downgrade.
+  - **Quality:** RTX VSR Low (default), Medium, or High (unfolded classic network). The session runs
+    the selected tier without automatic quality downgrade.
   - **Model:** **Streaming (VSR 1.3)** (default, compressed streams), **High-Bitrate (VSR 1.3)**
     (clean sources), or **Standard (Classic)**.
   - **Sharpness:** Controls the learned residual (`0.25` default = half strength; `0.5` = native;
     `0` = source baseline).
   - **Fast FP16** (off by default): Native FP16 convolution accumulation and SR head (`±1 LSB`,
     `≥61 dB PSNR-Y` vs exact F32) for ~25–30% lower GPU frame time.
+  - **Run VSR on Neural Engine** (Chrome, off by default): Offloads the VSR U-Net body (and unfolded
+    `high` head) to the Apple Neural Engine via WebNN with a depth-3 zero-copy staging pipeline,
+    leaving GPU headroom for VFG 2× and Auto HDR. Requires Chrome flags
+    `chrome://flags/#webmachinelearning-neural-network` and
+    `chrome://flags/#webnn-coreml-explicit-gpu-or-npu` enabled.
 - **Auto HDR (TrueHDR)** (off by default; requires an HDR/XDR display):
   - Live zero-rebuild sliders for **Peak Luminance** (`400–2000` nits, default `650`),
     **Contrast** (`0–200`, default `100`), **Saturation** (`0–200`, default `100`),
