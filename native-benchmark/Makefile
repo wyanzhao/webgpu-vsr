@@ -5,6 +5,8 @@
 #   make bench      build, then run the full benchmark table (--all)
 #   make validate   build, then run every correctness check (exit status != 0 on failure)
 #   make clean      remove build/
+#   make coreml     ANE experiment: export low/medium U-Net bodies to Core ML and compile them into
+#                   build/coreml (needs uv; coremltools runs in an isolated environment)
 
 BUILD    := build
 SDK      := macosx
@@ -23,7 +25,7 @@ LIB      := $(BUILD)/vsr_kernels.metallib
 SPECS    := $(BUILD)/models/low.json $(BUILD)/models/medium.json $(BUILD)/models/high.json $(BUILD)/models/ultra.json
 PACKED   := $(BUILD)/weights/high.bin $(BUILD)/weights/high_manifest.json $(BUILD)/weights/ultra.bin $(BUILD)/weights/ultra_manifest.json
 
-.PHONY: all metallib bench validate clean
+.PHONY: all metallib bench validate clean coreml
 
 all: $(SPECS) $(PACKED) $(LIB) $(BIN)
 
@@ -45,7 +47,8 @@ $(LIB): $(BUILD)/vsr_kernels.air
 
 $(BIN): $(SOURCES)
 	@mkdir -p $(BUILD)
-	$(SWIFTC) $(SWIFT_FLAGS) $(SOURCES) -o $@ -framework Metal -framework ImageIO -framework CoreGraphics
+	$(SWIFTC) $(SWIFT_FLAGS) $(SOURCES) -o $@ -framework Metal -framework ImageIO -framework CoreGraphics \
+		-framework CoreML -framework CoreVideo -framework IOSurface
 
 bench: all
 	./$(BIN) --all
@@ -55,3 +58,12 @@ validate: all
 
 clean:
 	rm -rf $(BUILD)
+
+# Not part of `all`: coremltools is not a dependency of the regular build.
+COREML_PY    := uv run --python 3.12 --with coremltools==9.0 --with numpy
+COREML_SIZES := 960x540,1280x720,1920x1080
+
+coreml: all
+	$(COREML_PY) tools/export_coreml.py $(BUILD) --models low,medium --sizes $(COREML_SIZES) --cut d3
+	$(COREML_PY) tools/export_coreml.py $(BUILD) --models low,medium --sizes $(COREML_SIZES) --cut logits
+	for p in $(BUILD)/coreml/*.mlpackage; do xcrun coremlcompiler compile "$$p" $(BUILD)/coreml > /dev/null || exit 1; done

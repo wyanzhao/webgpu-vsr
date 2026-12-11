@@ -510,10 +510,13 @@ final class VSREngine {
         read(TensorRef(buffer: b4, channelOffset: 0, stride: model.widths[4], channels: model.widths[4], level: 4))
     }
 
-    func readDecoded() -> Tensor {
+    /// Where d_3 lives (the head's input).
+    var decodedRef: TensorRef {
         guard let d = decoded else { fatalError("decoder output location not built") }
-        return read(d)
+        return d
     }
+
+    func readDecoded() -> Tensor { read(decodedRef) }
 
     func readOutputHalf() -> [Float16] {
         precondition(format == .half)

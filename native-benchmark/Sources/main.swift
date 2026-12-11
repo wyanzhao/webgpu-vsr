@@ -23,6 +23,22 @@ usage: vsr-bench [options]
   --metallib PATH                 compiled kernels (default <exe dir>/vsr_kernels.metallib)
   --head-fixtures DIR             research head fixtures for --validate
                                   (default <exe dir>/../../extension/tests/fixtures/head)
+  --coreml d3|logits              ANE experiment: run the U-Net body of --model (low, medium) with
+                                  Core ML (models from `make coreml`), prep and head on Metal;
+                                  with --all: low and medium at the three sizes
+  --compute-units ane|gpu|all|cpu Core ML compute units for --coreml (default ane)
+  --coreml-dir DIR                compiled Core ML models (default <exe dir>/coreml)
+  --coreml-accuracy               with --coreml d3: compare d3 and the output with the Metal engine
+                                  on synthetic frames (low, medium, three sizes); with --quality,
+                                  score the Core ML hybrid next to the Metal engine instead
+  --coreml-concurrency            with --coreml d3: GPU load (Metal low 1920x1080, own queue) alone,
+                                  with --model at --input on the ANE, and with it on Metal
+  --vsr-fps F                     pace the VSR frames of --coreml-concurrency (default 30; 0 = back to back)
+  --seconds S                     duration of each --coreml-concurrency phase (default 10)
+  --coreml-sustain ane|metal      with --coreml d3: run --model at --input paced at --vsr-fps for
+                                  --seconds on the Core ML hybrid or on Metal (for powermetrics)
+  --coreml-dump DIR               with --coreml d3: write x0, the Metal d3 and the Core ML d3 of one
+                                  synthetic frame at --input as raw FP16 NCHW (WebNN experiment)
   --verbose                       extra diagnostics
   --help
 """
@@ -43,6 +59,15 @@ struct Options {
     var metallib: URL?
     var headFixtures: URL?
     var verbose = false
+    var coreml: CoreMLCut?
+    var computeUnits = ComputeUnitsOption.ane
+    var coremlDir: URL?
+    var coremlAccuracy = false
+    var coremlConcurrency = false
+    var vsrFps = 30.0
+    var seconds = 10.0
+    var coremlSustain: String?
+    var coremlDump: URL?
 }
 
 func parseSize(_ s: String) throws -> (Int, Int) {
@@ -87,6 +112,26 @@ func parseOptions(_ args: [String]) throws -> Options {
         case "--metallib": o.metallib = URL(fileURLWithPath: try value())
         case "--head-fixtures": o.headFixtures = URL(fileURLWithPath: try value())
         case "--verbose": o.verbose = true
+        case "--coreml":
+            guard let c = CoreMLCut(rawValue: try value()) else { throw BenchError("--coreml must be d3 or logits") }
+            o.coreml = c
+        case "--compute-units":
+            guard let u = ComputeUnitsOption(rawValue: try value()) else { throw BenchError("--compute-units must be ane, gpu, all or cpu") }
+            o.computeUnits = u
+        case "--coreml-dir": o.coremlDir = URL(fileURLWithPath: try value())
+        case "--coreml-accuracy": o.coremlAccuracy = true
+        case "--coreml-concurrency": o.coremlConcurrency = true
+        case "--vsr-fps":
+            guard let f = Double(try value()), f >= 0 else { throw BenchError("--vsr-fps needs a non-negative number") }
+            o.vsrFps = f
+        case "--coreml-sustain":
+            let v = try value()
+            guard v == "ane" || v == "metal" else { throw BenchError("--coreml-sustain must be ane or metal") }
+            o.coremlSustain = v
+        case "--coreml-dump": o.coremlDump = URL(fileURLWithPath: try value())
+        case "--seconds":
+            guard let s = Double(try value()), s > 0 else { throw BenchError("--seconds needs a positive number") }
+            o.seconds = s
         case "--help", "-h":
             print(usage)
             exit(0)
@@ -113,6 +158,9 @@ struct Report: Codable {
     let benchmarks: [BenchResult]?
     let profile: ProfileResult?
     let quality: [QualityRow]?
+    let coreml: [CoreMLTiming]?
+    let coremlAccuracy: [CoreMLAccuracy]?
+    let coremlConcurrency: ConcurrencyResult?
 }
 
 func main() -> Int32 {
@@ -147,6 +195,32 @@ func main() -> Int32 {
         var bench: [BenchResult]?
         var profile: ProfileResult?
         var quality: [QualityRow]?
+        var coreml: [CoreMLTiming]?
+        var coremlAccuracy: [CoreMLAccuracy]?
+        var coremlConcurrency: ConcurrencyResult?
+        let coremlDir = o.coremlDir ?? exeDir.appendingPathComponent("coreml")
+        if let dir = o.coremlDump {
+            guard o.coreml == .d3 else { throw BenchError("--coreml-dump needs --coreml d3") }
+            try dumpCoreMLReference(ctx: ctx, model: try LoadedModel.load(id: o.model, modelsDir: modelsDir), width: o.input.0,
+                                    height: o.input.1, coremlDir: coremlDir, units: o.computeUnits, dir: dir)
+            return 0
+        }
+        if let path = o.coremlSustain {
+            guard o.coreml == .d3 else { throw BenchError("--coreml-sustain needs --coreml d3") }
+            try runCoreMLSustain(ctx: ctx, model: try LoadedModel.load(id: o.model, modelsDir: modelsDir), width: o.input.0,
+                                 height: o.input.1, coremlDir: coremlDir, path: path, units: o.computeUnits,
+                                 seconds: o.seconds, fps: o.vsrFps)
+            return 0
+        }
+        if o.coremlConcurrency && o.coreml != .d3 { throw BenchError("--coreml-concurrency needs --coreml d3") }
+        if o.coremlConcurrency {
+            let r = try runCoreMLConcurrency(metallib: o.metallib ?? exeDir.appendingPathComponent("vsr_kernels.metallib"),
+                                             modelsDir: modelsDir, coremlDir: coremlDir, vsrModel: o.model, vsrSize: o.input,
+                                             loadModel: "low", loadSize: (1920, 1080), seconds: o.seconds, vsrFps: o.vsrFps,
+                                             units: o.computeUnits)
+            printConcurrency(r)
+            coremlConcurrency = r
+        }
 
         if o.validate {
             let models = try allModelIds.map { try LoadedModel.load(id: $0, modelsDir: modelsDir) }
@@ -166,12 +240,44 @@ func main() -> Int32 {
             profile = ProfileResult(model: m.id, input: "\(o.input.0)x\(o.input.1)", outputFormat: o.format.rawValue,
                                     repeats: o.frames ?? 20, rows: rows)
         }
-        if let dir = o.quality {
+        if let dir = o.quality, o.coremlAccuracy {
+            let rows = try runCoreMLQuality(ctx: ctx, modelsDir: modelsDir, dir: dir, coremlDir: coremlDir, units: o.computeUnits)
+            printQuality(rows)
+            quality = rows
+        } else if o.coremlAccuracy {
+            var rows: [CoreMLAccuracy] = []
+            for id in ["low", "medium"] {
+                let m = try LoadedModel.load(id: id, modelsDir: modelsDir)
+                for (w, h) in [(960, 540), (1280, 720), (1920, 1080)] {
+                    let imgs = (0..<3).map { syntheticFrame(width: w, height: h, seed: UInt32(100 + $0)) }
+                    rows.append(try runCoreMLAccuracy(ctx: ctx, model: m, width: w, height: h, frames: imgs,
+                                                      coremlDir: coremlDir, units: o.computeUnits))
+                }
+            }
+            printCoreMLAccuracy(rows)
+            coremlAccuracy = rows
+        } else if let dir = o.quality {
             let rows = try runQuality(ctx: ctx, modelsDir: modelsDir, dir: dir, outDir: o.qualityOut, models: allModelIds)
             printQuality(rows)
             quality = rows
         }
-        if o.all || !(o.validate || o.profile || o.quality != nil) {
+        if o.coremlAccuracy || o.coremlConcurrency {
+            // accuracy / concurrency only
+        } else if let cut = o.coreml {
+            let ids = o.all ? ["low", "medium"] : [o.model]
+            let sizes = o.all ? [(960, 540), (1280, 720), (1920, 1080)] : [o.input]
+            let dir = coremlDir
+            var rows: [CoreMLTiming] = []
+            for id in ids {
+                let m = try LoadedModel.load(id: id, modelsDir: modelsDir)
+                for (w, h) in sizes {
+                    rows.append(try runCoreMLBenchmark(ctx: ctx, model: m, width: w, height: h, frames: o.frames ?? (o.all ? 60 : 200),
+                                                       warmup: o.warmup, coremlDir: dir, cut: cut, units: o.computeUnits))
+                }
+            }
+            printCoreMLTable(rows)
+            coreml = rows
+        } else if o.all || !(o.validate || o.profile || o.quality != nil) {
             let ids = o.all ? allModelIds : [o.model]
             let sizes = o.all ? [(960, 540), (1280, 720), (1920, 1080)] : [o.input]
             let frames = o.frames ?? (o.all ? 60 : 200)
@@ -194,7 +300,8 @@ func main() -> Int32 {
             let enc = JSONEncoder()
             enc.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try enc.encode(Report(device: ctx.device.name, os: osVersion, validation: validation,
-                                             validationPassed: passed, benchmarks: bench, profile: profile, quality: quality))
+                                             validationPassed: passed, benchmarks: bench, profile: profile, quality: quality,
+                                             coreml: coreml, coremlAccuracy: coremlAccuracy, coremlConcurrency: coremlConcurrency))
             if path == "-" {
                 jsonOutput?.write(data)
                 jsonOutput?.write(Data([10]))

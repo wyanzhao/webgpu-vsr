@@ -27,6 +27,7 @@ make            # export model specs and weights, compile the kernels and the CL
 make validate   # run every correctness check; the exit status is non-zero on any failure
 make bench      # full benchmark table (same as ./build/vsr-bench --all)
 make clean      # remove build/
+make coreml     # optional ANE experiment (see "ANE experiment" below; needs uv)
 ```
 
 `make` (the `all` target) does three things:
@@ -66,6 +67,13 @@ vsr-bench [options]
   --metallib PATH                 compiled kernels (default <exe dir>/vsr_kernels.metallib)
   --head-fixtures DIR             research head fixtures for --validate
                                   (default <exe dir>/../../extension/tests/fixtures/head)
+  --coreml d3|logits              ANE experiment (see below): U-Net body of --model on Core ML
+  --compute-units ane|gpu|all|cpu Core ML compute units (default ane)
+  --coreml-dir DIR                compiled Core ML models (default <exe dir>/coreml)
+  --coreml-accuracy               compare with the Metal engine (or, with --quality, score it)
+  --coreml-concurrency            GPU load alone / with VSR on the ANE / with VSR on Metal
+  --coreml-sustain ane|metal      paced run for powermetrics (tools/coreml_power.sh)
+  --vsr-fps F, --seconds S        pacing and phase length for the two modes above (30, 10)
   --verbose
 ```
 
@@ -385,6 +393,94 @@ on this set, so the extension does not ship them. The set is small (short, corre
 frames from nine clips, one downscale kernel, one bitrate) and PSNR does not capture
 perceptual preference, so this does not show that high never helps; a blinded comparison of
 moving sequences would be the next step if that question comes back.
+
+## ANE experiment (`--coreml`)
+
+This is a feasibility experiment, not part of `make`, `make validate` or the extension. It
+asks whether the U-Net body of `low` and `medium` can run on the Apple Neural Engine through
+Core ML, how fast and how accurately, and whether doing so frees the GPU.
+
+`make coreml` exports one fixed-shape ML Program per model and source size with
+`tools/export_coreml.py` and compiles each into `build/coreml/*.mlmodelc`. The export uses the
+coremltools MIL builder in an isolated `uv` environment (Python 3.12, coremltools 9.0), so
+coremltools is not a dependency of the regular build. The model takes `x0` (the folded level-0
+input, `[1, 16, H0, W0]` FP16) and returns `d3` (`[1, K0, H0, W0]`), or the head logits with
+`--cut logits`. `vsr_prep` and `vsr_head` stay on Metal, so the fold, the baseline and the
+RGBA8 store keep their bit-exact contracts. The pool is a plain 2x2 average and the upsampling
+convolution is a nearest-2x upsample followed by a zero-padded 3x3 convolution, which is
+equivalent to the contract's `floor((out + tap - 1)/2)` taps.
+
+Data stays in IOSurface-backed `CVPixelBuffer`s (`OneComponent16Half`, one buffer row per
+channel row). Core ML sees them as `MLMultiArray`s, the outputs go through `outputBackings`,
+and Metal reaches the same pages through no-copy `MTLBuffer`s. Two Metal kernels convert
+between the engine's padded NHWC layout and NCHW.
+
+```sh
+make coreml
+uv run --python 3.12 --with coremltools==9.0 --with numpy \
+    tools/coreml_plan.py build/coreml/medium_1920x1080_d3.mlmodelc   # op placement
+./build/vsr-bench --coreml d3 --all [--compute-units ane|gpu|all|cpu]  # timing
+./build/vsr-bench --coreml d3 --coreml-accuracy                      # vs the Metal engine
+./build/vsr-bench --coreml d3 --coreml-accuracy --quality DIR        # quality set
+./build/vsr-bench --coreml d3 --coreml-concurrency --model medium --input 1920x1080
+zsh tools/coreml_power.sh medium 1920x1080 30 30                     # powermetrics, needs sudo
+```
+
+The rest of this section reports results measured 2026-12-10 on the M5 Max, macOS 27.3.
+
+**Placement.** With `.cpuAndNeuralEngine`, `MLComputePlan` places every operation of every
+exported model on the ANE: 75 operations for the `d3` cut (31 conv, 22 elu, 9 add, 4
+avg_pool, 4 upsample, 4 concat) and 78 for the `logits` cut, with no fallback to CPU or GPU.
+
+**ANE latency.** These are the medians of the Core ML prediction wall time, measured back to
+back after warm-up. They stayed within ±0.1 ms across runs with and without unrelated GPU work
+on the machine. Medium 1920x1080 was the exception: one run measured 17.3 ms.
+
+| model | source | `d3` cut | `logits` cut |
+|---|---|---:|---:|
+| low | 960x540 | 1.9 ms | 2.7 ms |
+| low | 1280x720 | 3.3 ms | 4.0 ms |
+| low | 1920x1080 | 7.4 ms | 9.0 ms |
+| medium | 960x540 | 4.5 ms | 4.3 ms |
+| medium | 1280x720 | 6.7 ms | 7.2 ms |
+| medium | 1920x1080 | 15.0 ms | 16.3 ms |
+
+The first load of each model takes 0.4-0.6 s, which includes the ANE compile; later loads
+take 20-60 ms. A full hybrid frame (prep, prediction, head, serial with CPU waits) adds the
+Metal head and the two layout conversions to this.
+
+**Accuracy against the Metal engine** (`--coreml-accuracy`, 3 synthetic frames per row, the
+half output clamped to [0, 1]; the Metal engine itself matches the CPU reference within
+2^-10):
+
+| units | model | d3 max abs | output max abs | output PSNR | RGBA8 bytes that differ (max 1-2) |
+|---|---|---:|---:|---:|---:|
+| ANE | low | 0.036-0.041 | 0.0029-0.0039 | 65.9 dB | 7.4 % |
+| ANE | medium | 0.083-0.109 | 0.0039-0.0054 | 67.1-67.2 dB | 5.7-5.8 % |
+| Core ML GPU | low | 0.0039 | 0.00098 | 75.8 dB | 0.88 % |
+| Core ML GPU | medium | 0.011-0.012 | 0.00098 | 76.6 dB | 0.74 % |
+
+The ANE output is not bit-exact. Its medium 1920x1080 max error of 0.0054 is outside this
+tool's end-to-end tolerance of 1/256. It differs from the Metal output by at most two RGBA8
+codes.
+
+**Quality set** (`--quality`, the 81 frames of the previous section, mean PSNR-Y / SSIM-Y /
+detail ratio):
+
+| set | low Metal | low ANE | medium Metal | medium ANE |
+|---|---|---|---|---|
+| clean | 35.583 / 0.9207 / 0.705 | 35.634 / 0.9213 / 0.703 | 35.645 / 0.9185 / 0.682 | 35.678 / 0.9189 / 0.679 |
+| h264 | 29.598 / 0.7523 / 0.568 | 29.616 / 0.7527 / 0.564 | 29.708 / 0.7542 / 0.501 | 29.731 / 0.7549 / 0.498 |
+
+Per clip, the ANE hybrid scores higher than the exact path in 35 of 36 clip, set and model
+combinations, by up to +0.25 dB. The exception is low on riverbed/h264, at -0.001 dB. Its per-layer half roundings are not visible, so it probably keeps more
+intermediate precision. That is an inference, not a measurement.
+
+**GPU-side comparisons are not reported yet.** During these runs, unrelated processes kept
+the GPU at up to 95 % utilisation in bursts. The Metal engine measured 33-35 ms for medium at
+1920x1080 instead of the 14.4 ms in the table above, so the Metal and Core ML GPU timings, the
+concurrency test and the power measurement have to be repeated on an idle machine. The ANE
+latencies above did not move under that load.
 
 ## Limitations
 
