@@ -1788,4 +1788,80 @@ describe('VideoSRSession ANE scheduler', () => {
     expect(FakeVideoFrame.live).toBe(0);
     r.session.destroy();
   });
+
+  it('drops out-of-order concurrent Case 1 real frames and invalidates pre-bypass Case 2 jobs (formal counterexample regression)', async () => {
+    // Sub-case A: Out-of-order concurrent Case 1 frames on d3[0] & d3[2] (e.g. high playbackRate bypass).
+    const r = aneSessionRig({
+      initial: { qualityLevel: 2, vfgEnabled: true, vsrOnAne: true },
+      manualAneRun: true,
+      aneMaxConcurrency: 3,
+    });
+    r.video.playbackRate = 4.0; // triggers bypass === 'rate' (Case 1 stayIdle)
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    // Resolve initial paused still frame so slot 0 is free.
+    pipe.pendingRuns.shift()!.resolve();
+    await flush();
+    const presented0 = pipe.presentedCalls.length;
+
+    // Frame 1 (Case 1 -> slot 1, d3[2]) and Frame 2 (Case 1 -> slot 0, d3[0]) run concurrently.
+    r.frame(33.3);
+    r.frame(33.3);
+    await flush();
+    expect(pipe.pendingRuns).toHaveLength(2);
+    const [run1, run2] = pipe.pendingRuns;
+    // Frame 2 finishes BEFORE Frame 1 -> Frame 2 presents, then Frame 1 MUST be dropped (no backward present).
+    run2!.resolve();
+    await flush();
+    expect(pipe.presentedCalls.slice(presented0)).toEqual([{ source: run2!.source, d3Slot: run2!.d3Slot }]);
+    run1!.resolve();
+    await flush();
+    expect(pipe.presentedCalls.slice(presented0)).toHaveLength(1);
+    r.session.destroy();
+
+    // Sub-case B: hardBypass (e.g. cadence gap) breaks out of Case 2 while a Case 2 real job is in flight.
+    const r2 = aneSessionRig({
+      initial: { qualityLevel: 2, vfgEnabled: true, vsrOnAne: true },
+      manualAneRun: true,
+      aneMaxConcurrency: 2,
+    });
+    r2.session.attach();
+    await flush();
+    const pipe2 = r2.created[0]!;
+    pipe2.pendingRuns.shift()!.resolve();
+    await flush();
+
+    // Frame 1 (idle -> primed on slot 1, d3[0]) finishes.
+    r2.frame(33.3);
+    await flush();
+    pipe2.pendingRuns.shift()!.resolve();
+    await flush();
+
+    // Frame 2 (Case 2 steady): launches real (slot 1, d3[0]) and interp0 (d3[1]) in flight.
+    r2.frame(33.3);
+    await flush();
+    expect(pipe2.pendingRuns).toHaveLength(2);
+    const [staleCase2Real, staleCase2Interp] = pipe2.pendingRuns;
+
+    // Frame 3 arrives after a huge cadence gap (hardBypass -> Case 1 on slot 0, d3[0] queued behind staleCase2Real).
+    const presentedBeforeBypass = pipe2.presentedCalls.length;
+    r2.frame(500);
+    await flush();
+
+    // Old pre-bypass Case 2 real & interp jobs complete: BOTH MUST be discarded (stale aneEpoch),
+    // and only the post-bypass Case 1 frame may present!
+    staleCase2Real!.resolve();
+    staleCase2Interp!.resolve();
+    await flush();
+    expect(pipe2.presentedCalls.slice(presentedBeforeBypass)).toEqual([]);
+    // Post-bypass Case 1 frame now runs and presents cleanly.
+    const postBypassRun = pipe2.pendingRuns[pipe2.pendingRuns.length - 1]!;
+    expect(postBypassRun).not.toBe(staleCase2Real);
+    expect(postBypassRun).not.toBe(staleCase2Interp);
+    postBypassRun.resolve();
+    await flush();
+    expect(pipe2.presentedCalls.slice(presentedBeforeBypass)).toHaveLength(1);
+    r2.session.destroy();
+  });
 });

@@ -1731,6 +1731,12 @@ export class VideoSRSession implements VideoSessionHandle {
     // Ingest to a free VFG slot and run VSR on ANE without interpolation.
     if (this.vfgPhase === 'idle' || hardBypass) {
       ring.abandon(slotA);
+      // Breaking out of lookahead (primed/steady -> Case 1) invalidates any pre-bypass Case 2 ANE jobs
+      // so they cannot present stale frames or re-arm pre-bypass midpoints once they complete.
+      if (this.vfgPhase !== 'idle') {
+        this.aneEpoch++;
+        this.aneVfgLastRealEpoch = 0;
+      }
       this.cancelMidpointRaf();
       this.aneVfgMidpoint = null;
       this.aneVfgReadyInterp = null;
@@ -2009,6 +2015,8 @@ export class VideoSRSession implements VideoSessionHandle {
     pairedInterp: AneVfgJob['pairedInterp'],
     maxInFlight: number,
   ): void {
+    // Enforce strict monotonic real-frame order (e.g. concurrent Case 1 frames on d3[0] & d3[2]).
+    if (vfgInterpEpoch <= this.aneVfgLastRealEpoch) return;
     // Enforce monotonic presentation order: never present an older midpoint after this real frame.
     if (this.aneVfgMidpoint && !this.aneVfgMidpoint.consumed && this.aneVfgMidpoint.interpEpoch < vfgInterpEpoch) {
       this.cancelMidpointRaf();
