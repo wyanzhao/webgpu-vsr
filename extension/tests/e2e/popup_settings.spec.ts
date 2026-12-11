@@ -46,6 +46,7 @@ const EXPECTED = {
   sharpness: 0.8,
   hudEnabled: true,
   fastFp16: true,
+  vsrOnAne: false,
   trueHdrEnabled: true,
   trueHdrLuminance: 1200,
   trueHdrContrast: 140,

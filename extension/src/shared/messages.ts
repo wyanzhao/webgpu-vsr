@@ -84,7 +84,15 @@ export interface SessionTelemetry {
   shotCuts?: number;
   /** Milliseconds since the last detected scene cut (for HUD flash indicator). */
   lastShotCutAgoMs?: number;
+  /** Where the VSR U-Net body runs ('ane' = Neural Engine through WebNN). */
+  vsrBackend?: VsrBackend;
+  /** Mean Neural Engine round trip per frame (GPU readback, network, upload) in milliseconds. */
+  aneMs?: number;
+  /** Why the requested Neural Engine backend fell back to WebGPU. */
+  aneFallback?: string;
 }
+
+export type VsrBackend = 'webgpu' | 'ane';
 
 /**
  * - `eligible`: passed the gate; the GPU session is starting and has not presented a frame yet
@@ -231,6 +239,7 @@ export function isUserSettings(v: unknown): v is UserSettings {
     typeof v.vsrEnabled !== 'boolean' ||
     typeof v.hudEnabled !== 'boolean' ||
     typeof v.fastFp16 !== 'boolean' ||
+    typeof v.vsrOnAne !== 'boolean' ||
     typeof v.trueHdrEnabled !== 'boolean' ||
     typeof v.trueHdrDebanding !== 'boolean' ||
     typeof v.vfgEnabled !== 'boolean' ||
@@ -277,6 +286,9 @@ export function isSessionTelemetry(v: unknown): v is SessionTelemetry {
   if (v.hdrPeakNits !== undefined && !(isFiniteNonNeg(v.hdrPeakNits) && v.hdrPeakNits <= 10000)) return false;
   if (v.shotCuts !== undefined && !isCount(v.shotCuts)) return false;
   if (v.lastShotCutAgoMs !== undefined && !isFiniteNonNeg(v.lastShotCutAgoMs)) return false;
+  if (v.vsrBackend !== undefined && v.vsrBackend !== 'webgpu' && v.vsrBackend !== 'ane') return false;
+  if (v.aneMs !== undefined && !isFiniteNonNeg(v.aneMs)) return false;
+  if (v.aneFallback !== undefined && !isShortString(v.aneFallback, 160)) return false;
   return true;
 }
 

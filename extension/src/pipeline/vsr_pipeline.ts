@@ -23,8 +23,17 @@ import {
   type ResampleSpec,
   type ShaderSpec,
 } from './shader_source';
-import { modelSizeOf, type FrameSource, type FrameTarget, type ModelId, type OutputKind, type SRComputePipeline, type SourceKind } from './types';
-import { FOLD_CHANNELS, MODEL_CHANNELS, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
+import {
+  isUnfoldedModel,
+  modelSizeOf,
+  type FrameSource,
+  type FrameTarget,
+  type ModelId,
+  type OutputKind,
+  type SRComputePipeline,
+  type SourceKind,
+} from './types';
+import { MODEL_CHANNELS, modelInputChannels, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
 import { getCachedWeightBuffer, loadWeightBundle, vec4Offset } from '../weights/loader';
 import { cubicProductTable, cubicWeightTable } from './cubic_weights';
 import { isDirectOutput } from './geometry';
@@ -64,6 +73,12 @@ export interface VsrPipelineOptions {
   fastFp16?: boolean;
   /** Use false for an A/B comparison against the unpacked KRSC dot-product kernels. */
   packedWeights?: boolean;
+  /** Compile and allocate only the SR head (+ optional resample), skipping the U-Net body (ANE mode). */
+  headOnly?: boolean;
+  /** Unfolded ANE mode: head reads planar [12, H0, W0] residual T directly instead of running head convs on cat0. */
+  precomputedResidual?: boolean;
+  /** Folded ANE mode: head reads planar [K0, H0, W0] d3 directly from residualBuffer (skips unpack and cat0). */
+  planarD3?: boolean;
 }
 
 /** Base URL of the bundled weights: the extension origin when running inside Chrome. */
@@ -165,7 +180,11 @@ export class VsrPipeline implements SRComputePipeline {
     const products = !direct && this.options.cubicProducts !== false
       ? cubicProductTable(2 * inWidth, 2 * inHeight, outWidth, outHeight)
       : null;
-    const next = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength);
+    const next = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength, {
+      headOnly: this.options.headOnly,
+      precomputedResidual: this.options.precomputedResidual,
+      planarD3: this.options.planarD3,
+    });
     return planFits(this.allocated, next);
   }
 
@@ -190,14 +209,21 @@ export class VsrPipeline implements SRComputePipeline {
       this.bundle = loaded;
     }
     const packedWeights = this.options.packedWeights !== false;
-    if (!this.weightBuffer) {
+    const headOnly = !!this.options.headOnly;
+    const precomputedResidual = !!this.options.precomputedResidual && isUnfoldedModel(this.model);
+    const planarD3 = !!this.options.planarD3 && !isUnfoldedModel(this.model);
+    if (!precomputedResidual && !this.weightBuffer) {
       this.weightBuffer = getCachedWeightBuffer(device, this.bundle, packedWeights);
     }
     const direct = isDirectOutput(inWidth, inHeight, outWidth, outHeight);
     const products = !direct && this.options.cubicProducts !== false
       ? cubicProductTable(2 * inWidth, 2 * inHeight, outWidth, outHeight)
       : null;
-    const plan = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength);
+    const plan = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength, {
+      headOnly,
+      precomputedResidual,
+      planarD3,
+    });
     if (!this.allocated || !planFits(this.allocated, plan)) {
       this.ledger.releaseAll();
       this.buffers.clear();
@@ -227,13 +253,18 @@ export class VsrPipeline implements SRComputePipeline {
       this.options.optimizedKernels,
       this.options.fastFp16,
       packedWeights,
+      headOnly,
+      precomputedResidual,
+      planarD3,
     );
     const headSlot = steps.length - (plan.direct ? 1 : 2);
     const head = steps[headSlot];
+    const unfolded = isUnfoldedModel(this.model);
     const baselineSpec: HeadSpec | null = this.options.bypassZeroGain !== false && head.spec.kind === 'head'
-      ? { ...head.spec, k0: 0, featStride: 0, htx: 8, hty: 8, baselineOnly: true }
+      ? { ...head.spec, k0: 0, featStride: 0, htx: 8, hty: 8, baselineOnly: true, precomputedT: undefined, planarD3: undefined }
       : null;
-    const baselineGroups: [number, number] = [Math.ceil(inWidth / 16), Math.ceil(inHeight / 16)];
+    const baselineTile = unfolded ? 8 : 16;
+    const baselineGroups: [number, number] = [Math.ceil(inWidth / baselineTile), Math.ceil(inHeight / baselineTile)];
     device.pushErrorScope('validation');
     let initialized = false;
     let scopeError: GPUError | null;
@@ -284,7 +315,8 @@ export class VsrPipeline implements SRComputePipeline {
   /**
    * Record the whole network into one compute pass. `stopAfter` ends the pass
    * after the named dispatch (see stepLabels) to inspect
-   * intermediate activations.
+   * intermediate activations; `startAt` begins it at the named dispatch (the Neural Engine
+   * backend runs 'fold' and, after the network, 'head' onwards).
    */
   encodeFrame(
     encoder: GPUCommandEncoder,
@@ -292,6 +324,8 @@ export class VsrPipeline implements SRComputePipeline {
     target: FrameTarget,
     timestampWrites?: GPUComputePassTimestampWrites,
     stopAfter?: string,
+    startAt?: string,
+    residualBuffer?: GPUBuffer,
   ): void {
     const device = this.device;
     if (!device || !this.plan || !this.steps.length) throw new Error('VsrPipeline.execute before initialize');
@@ -300,12 +334,14 @@ export class VsrPipeline implements SRComputePipeline {
     const frame = this.buffers.get('frame')!;
     const pass = encoder.beginComputePass(timestampWrites ? { label: this.id, timestampWrites } : { label: this.id });
     if (stopAfter !== undefined && !this.steps.some((s) => s.label === stopAfter)) throw new Error(`no dispatch named ${stopAfter}`);
+    const first = startAt === undefined ? 0 : this.steps.findIndex((s) => s.label === startAt);
+    if (first < 0) throw new Error(`no dispatch named ${startAt}`);
     // The head is the only consumer of the neural feature maps. Zero gain uses
     // the exact source baseline and, if needed, the same final resample dispatch.
     const baseline = this.sharpness === 0 && stopAfter === undefined ? this.baselineHead : null;
-    for (let i = baseline?.slot ?? 0; i < this.steps.length; i++) {
+    for (let i = Math.max(baseline?.slot ?? 0, first); i < this.steps.length; i++) {
       const step = i === baseline?.slot ? baseline : this.steps[i];
-      const bindGroup = step.bindGroup ?? this.frameBindGroup(step, source, target, frame);
+      const bindGroup = step.bindGroup ?? this.frameBindGroup(step, source, target, frame, residualBuffer);
       pass.setPipeline(step.pipeline);
       pass.setBindGroup(0, bindGroup);
       pass.dispatchWorkgroups(step.groups[0], step.groups[1]);
@@ -373,6 +409,36 @@ export class VsrPipeline implements SRComputePipeline {
     return this.buffers.get(name) ?? null;
   }
 
+  /** The loaded weight bundle (after initialize). */
+  weightBundle(): WeightBundle | null {
+    return this.bundle;
+  }
+
+  /**
+   * Neural Engine backend: the fold dispatch alone (source -> U-half of cat0), recorded in its own
+   * compute pass. The network then runs outside WebGPU and the frame resumes with
+   * encodeFrame(..., startAt 'head').
+   */
+  encodeFold(encoder: GPUCommandEncoder, source: FrameSource): void {
+    const device = this.device;
+    if (!device || !this.plan || !this.steps.length) throw new Error('VsrPipeline.encodeFold before initialize');
+    if (source.kind !== this.source) throw new Error(`pipeline expects a '${this.source}' source, got '${source.kind}'`);
+    const step = this.steps[0];
+    if (step.spec.kind !== 'fold') throw new Error('internal: the first dispatch is not the fold');
+    const frame = this.buffers.get('frame')!;
+    const bindGroup = step.bindGroup ?? this.frameBindGroup(step, source, { kind: 'buffer', buffer: this.buffer('cat0') }, frame);
+    const pass = encoder.beginComputePass({ label: `${this.id}-fold` });
+    pass.setPipeline(step.pipeline);
+    pass.setBindGroup(0, bindGroup);
+    pass.dispatchWorkgroups(step.groups[0], step.groups[1]);
+    pass.end();
+  }
+
+  /** True while zero gain bypasses the network (the head uses only the source baseline). */
+  get bypassesNetwork(): boolean {
+    return this.sharpness === 0 && this.baselineHead !== null;
+  }
+
   /** Read access to the shared cached weight buffer (testing and diagnostics). */
   weightGpuBuffer(): GPUBuffer | null {
     return this.weightBuffer;
@@ -429,13 +495,17 @@ export class VsrPipeline implements SRComputePipeline {
         }
         if (!plan.direct && head && head.spec.kind === 'head') {
           const dummyTarget: FrameTarget = { kind: 'buffer', buffer: this.buffer(INTERNAL_ALIAS) };
-          this.headViewCache.set(inView, this.buildBindGroup(head, src, dummyTarget, frame));
+          if (!head.spec.precomputedT && !head.spec.planarD3) {
+            this.headViewCache.set(inView, this.buildBindGroup(head, src, dummyTarget, frame));
+          }
           if (this.baselineHead) {
             this.baselineViewCache.set(inView, this.buildBindGroup(this.baselineHead, src, dummyTarget, frame));
           }
         } else if (plan.direct && this.output === 'fp16-texture' && outputView && head && head.spec.kind === 'head') {
           const dst: FrameTarget = { kind: 'fp16-texture', view: outputView };
-          this.setPairCache(this.headPairCache, inView, outputView, this.buildBindGroup(head, src, dst, frame));
+          if (!head.spec.precomputedT && !head.spec.planarD3) {
+            this.setPairCache(this.headPairCache, inView, outputView, this.buildBindGroup(head, src, dst, frame));
+          }
           if (this.baselineHead) {
             this.setPairCache(this.baselinePairCache, inView, outputView, this.buildBindGroup(this.baselineHead, src, dst, frame));
           }
@@ -468,7 +538,13 @@ export class VsrPipeline implements SRComputePipeline {
     return { binding: 0, resource: { buffer: this.buffer('params'), offset: slot * UNIFORM_SLOT_BYTES, size: UNIFORM_SLOT_BYTES } };
   }
 
-  private frameBindGroup(step: CompiledStep, source: FrameSource, target: FrameTarget, frame: GPUBuffer): GPUBindGroup {
+  private frameBindGroup(
+    step: CompiledStep,
+    source: FrameSource,
+    target: FrameTarget,
+    frame: GPUBuffer,
+    residualBuffer?: GPUBuffer,
+  ): GPUBindGroup {
     const kind = step.spec.kind;
     if (kind === 'fold' && source.kind === 'texture2d') {
       let bg = this.foldViewCache.get(source.view);
@@ -478,7 +554,7 @@ export class VsrPipeline implements SRComputePipeline {
       }
       return bg;
     }
-    if (kind === 'head' && source.kind === 'texture2d') {
+    if (kind === 'head' && source.kind === 'texture2d' && !step.spec.precomputedT && !step.spec.planarD3) {
       const isBase = !!step.spec.baselineOnly;
       if (!this.plan!.direct) {
         const cache = isBase ? this.baselineViewCache : this.headViewCache;
@@ -507,10 +583,16 @@ export class VsrPipeline implements SRComputePipeline {
       }
       return bg;
     }
-    return this.buildBindGroup(step, source, target, frame);
+    return this.buildBindGroup(step, source, target, frame, residualBuffer);
   }
 
-  private buildBindGroup(step: CompiledStep, source: FrameSource, target: FrameTarget, frame: GPUBuffer): GPUBindGroup {
+  private buildBindGroup(
+    step: CompiledStep,
+    source: FrameSource,
+    target: FrameTarget,
+    frame: GPUBuffer,
+    residualBuffer?: GPUBuffer,
+  ): GPUBindGroup {
     const device = this.device!;
     const entries: GPUBindGroupEntry[] = [this.paramsEntry(step.slot)];
     const kind = step.spec.kind;
@@ -519,11 +601,26 @@ export class VsrPipeline implements SRComputePipeline {
     } else if (kind === 'head') {
       const out: GPUBindingResource = this.plan!.direct ? targetResource(target) : { buffer: this.buffer(INTERNAL_ALIAS) };
       if (!step.spec.baselineOnly) {
-        entries.push(
-          { binding: 1, resource: { buffer: frame } },
-          { binding: 2, resource: { buffer: this.buffer('weights') } },
-          { binding: 3, resource: { buffer: this.buffer('cat0') } },
-        );
+        if (step.spec.precomputedT) {
+          if (!residualBuffer) throw new Error('VsrPipeline: precomputedT head requires a residualBuffer');
+          entries.push(
+            { binding: 1, resource: { buffer: frame } },
+            { binding: 3, resource: { buffer: residualBuffer } },
+          );
+        } else if (step.spec.planarD3) {
+          if (!residualBuffer) throw new Error('VsrPipeline: planarD3 head requires a residualBuffer');
+          entries.push(
+            { binding: 1, resource: { buffer: frame } },
+            { binding: 2, resource: { buffer: this.buffer('weights') } },
+            { binding: 3, resource: { buffer: residualBuffer } },
+          );
+        } else {
+          entries.push(
+            { binding: 1, resource: { buffer: frame } },
+            { binding: 2, resource: { buffer: this.buffer('weights') } },
+            { binding: 3, resource: { buffer: this.buffer('cat0') } },
+          );
+        }
       }
       entries.push({ binding: 4, resource: sourceResource(source) }, { binding: 5, resource: out });
     } else if (kind === 'resample') {
@@ -562,8 +659,12 @@ export function buildVsrProgram(
   optimizedKernels = true,
   fastFp16 = false,
   packedWeights = true,
+  headOnly = false,
+  precomputedResidual = false,
+  planarD3 = false,
 ): VsrStep[] {
   const K = MODEL_CHANNELS[model];
+  const unfolded = isUnfoldedModel(model);
   const L = plan.levels;
   const cs = plan.catStride;
   const xs = plan.x4b4Stride;
@@ -610,100 +711,107 @@ export function buildVsrProgram(
     });
   };
 
-  // The diagnostic half4 source can supply all four lanes.
-  const foldedRgb = optimizedKernels && source !== 'half4';
-  const fold: FoldSpec = { kind: 'fold', source, catStride: cs[0] };
-  steps.push({
-    label: 'fold',
-    spec: fold,
-    params: { outW: L[0].width, outH: L[0].height, srcW: W, srcH: H },
-    groups: [Math.ceil(L[0].width / 16), Math.ceil(L[0].height / 16)],
-  });
+  if (!headOnly) {
+    // The diagnostic half4 source can supply all four lanes; unfolded high has 8 input channels (RGB + 5 zeros).
+    const foldedRgb = !unfolded && optimizedKernels && source !== 'half4';
+    const fold: FoldSpec = { kind: 'fold', source, catStride: cs[0], unfolded: unfolded || undefined };
+    steps.push({
+      label: 'fold',
+      spec: fold,
+      params: { outW: L[0].width, outH: L[0].height, srcW: W, srcH: H },
+      groups: [Math.ceil(L[0].width / 16), Math.ceil(L[0].height / 16)],
+    });
 
-  for (let i = 0; i < 4; i++) {
-    const layer = `rb${i}` as LayerName;
-    const cin = i === 0 ? FOLD_CHANNELS : K[i - 1];
-    conv(`${layer}A`, { cin, inStride: cs[i], inOffset: 0, k: K[i], outStride: K[i], outOffset: 0, upsample: false, foldedRgb: i === 0 && foldedRgb ? 'input' : undefined }, i, i, layer, '3x3_0', [
-      catName(i),
-      'mid',
-    ]);
-    const poolStride = i < 3 ? cs[i + 1] : xs;
-    conv(
-      `${layer}B`,
-      {
-        cin: K[i],
-        inStride: K[i],
-        inOffset: 0,
-        k: K[i],
-        outStride: cs[i],
-        outOffset: K[i],
-        upsample: false,
-        proj: { cin, offset: 0 },
-        foldedRgb: i === 0 && foldedRgb ? 'projection' : undefined,
-        pool: { stride: poolStride, offset: 0 },
-      },
-      i,
-      i,
-      layer,
-      '3x3_1',
-      ['mid', catName(i), i < 3 ? catName(i + 1) : 'x4b4'],
-    );
-  }
-  conv('rb4A', { cin: K[3], inStride: xs, inOffset: 0, k: K[4], outStride: K[4], outOffset: 0, upsample: false }, 4, 4, 'rb4', '3x3_0', [
-    'x4b4',
-    'mid',
-  ]);
-  conv(
-    'rb4B',
-    { cin: K[4], inStride: K[4], inOffset: 0, k: K[4], outStride: xs, outOffset: K[3], upsample: false, proj: { cin: K[3], offset: 0 } },
-    4,
-    4,
-    'rb4',
-    '3x3_1',
-    ['mid', 'x4b4'],
-  );
-  for (let j = 0; j < 4; j++) {
-    const lv = 3 - j;
-    const layer = `tb${j}` as LayerName;
-    const prev = j === 0 ? { buf: 'x4b4' as VsrBufferName, stride: xs, off: K[3], ch: K[4] } : { buf: catName(lv + 1), stride: cs[lv + 1], off: 0, ch: K[lv + 1] };
-    conv(
-      `${layer}U`,
-      { cin: prev.ch, inStride: prev.stride, inOffset: prev.off, k: K[lv], outStride: cs[lv], outOffset: 0, upsample: true },
-      lv + 1,
-      lv,
-      layer,
-      '3x3_u',
-      [prev.buf, catName(lv)],
-    );
-    conv(`${layer}A`, { cin: 2 * K[lv], inStride: cs[lv], inOffset: 0, k: K[lv], outStride: K[lv], outOffset: 0, upsample: false }, lv, lv, layer, '3x3_0', [
-      catName(lv),
+    for (let i = 0; i < 4; i++) {
+      const layer = `rb${i}` as LayerName;
+      const cin = i === 0 ? modelInputChannels(model) : K[i - 1];
+      conv(`${layer}A`, { cin, inStride: cs[i], inOffset: 0, k: K[i], outStride: K[i], outOffset: 0, upsample: false, foldedRgb: i === 0 && foldedRgb ? 'input' : undefined }, i, i, layer, '3x3_0', [
+        catName(i),
+        'mid',
+      ]);
+      const poolStride = i < 3 ? cs[i + 1] : xs;
+      conv(
+        `${layer}B`,
+        {
+          cin: K[i],
+          inStride: K[i],
+          inOffset: 0,
+          k: K[i],
+          outStride: cs[i],
+          outOffset: K[i],
+          upsample: false,
+          proj: { cin, offset: 0 },
+          foldedRgb: i === 0 && foldedRgb ? 'projection' : undefined,
+          pool: { stride: poolStride, offset: 0 },
+        },
+        i,
+        i,
+        layer,
+        '3x3_1',
+        ['mid', catName(i), i < 3 ? catName(i + 1) : 'x4b4'],
+      );
+    }
+    conv('rb4A', { cin: K[3], inStride: xs, inOffset: 0, k: K[4], outStride: K[4], outOffset: 0, upsample: false }, 4, 4, 'rb4', '3x3_0', [
+      'x4b4',
       'mid',
     ]);
     conv(
-      `${layer}B`,
-      { cin: K[lv], inStride: K[lv], inOffset: 0, k: K[lv], outStride: cs[lv], outOffset: 0, upsample: false, proj: { cin: 2 * K[lv], offset: 0 } },
-      lv,
-      lv,
-      layer,
+      'rb4B',
+      { cin: K[4], inStride: K[4], inOffset: 0, k: K[4], outStride: xs, outOffset: K[3], upsample: false, proj: { cin: K[3], offset: 0 } },
+      4,
+      4,
+      'rb4',
       '3x3_1',
-      ['mid', catName(lv)],
+      ['mid', 'x4b4'],
     );
+    for (let j = 0; j < 4; j++) {
+      const lv = 3 - j;
+      const layer = `tb${j}` as LayerName;
+      const prev = j === 0 ? { buf: 'x4b4' as VsrBufferName, stride: xs, off: K[3], ch: K[4] } : { buf: catName(lv + 1), stride: cs[lv + 1], off: 0, ch: K[lv + 1] };
+      conv(
+        `${layer}U`,
+        { cin: prev.ch, inStride: prev.stride, inOffset: prev.off, k: K[lv], outStride: cs[lv], outOffset: 0, upsample: true },
+        lv + 1,
+        lv,
+        layer,
+        '3x3_u',
+        [prev.buf, catName(lv)],
+      );
+      conv(`${layer}A`, { cin: 2 * K[lv], inStride: cs[lv], inOffset: 0, k: K[lv], outStride: K[lv], outOffset: 0, upsample: false }, lv, lv, layer, '3x3_0', [
+        catName(lv),
+        'mid',
+      ]);
+      conv(
+        `${layer}B`,
+        { cin: K[lv], inStride: K[lv], inOffset: 0, k: K[lv], outStride: cs[lv], outOffset: 0, upsample: false, proj: { cin: 2 * K[lv], offset: 0 } },
+        lv,
+        lv,
+        layer,
+        '3x3_1',
+        ['mid', catName(lv)],
+      );
+    }
   }
   const headOutput: OutputKind = plan.direct ? output : 'buffer';
-  const headHtx = optimizedKernels ? (packedWeights || modelSizeOf(model) === 'low' ? 8 : 4) : 8;
-  const headHty = optimizedKernels ? 4 : 8;
+  const usePrecomputedT = unfolded && precomputedResidual;
+  const usePlanarD3 = !unfolded && planarD3;
+  const headHtx = unfolded ? 8 : optimizedKernels ? (packedWeights || modelSizeOf(model) === 'low' ? 8 : 4) : 8;
+  const headHty = unfolded ? 8 : optimizedKernels ? 4 : 8;
   const head: HeadSpec = {
     kind: 'head',
-    k0: K[0],
-    featStride: cs[0],
+    k0: usePrecomputedT ? 0 : K[0],
+    featStride: usePrecomputedT ? 0 : cs[0],
     htx: headHtx,
     hty: headHty,
+    unfolded: unfolded || undefined,
+    precomputedT: usePrecomputedT || undefined,
+    planarD3: usePlanarD3 || undefined,
     source,
     output: headOutput,
     storageFormat,
-    optimized: optimizedKernels,
+    optimized: unfolded ? undefined : optimizedKernels,
     fastFp16: fastFp16 || undefined,
-    packedWeights: packedWeights || undefined,
+    packedWeights: usePrecomputedT ? undefined : packedWeights || undefined,
   };
   steps.push({
     label: 'head',
@@ -713,18 +821,18 @@ export function buildVsrProgram(
       inH: L[0].height,
       outW: 2 * W,
       outH: 2 * H,
-      w3: offsetOf('sr', 'weight', '3x3'),
-      b3: offsetOf('sr', 'bias', '3x3'),
-      w1: offsetOf('sr', 'weight', '1x1'),
-      b1: offsetOf('sr', 'bias', '1x1'),
+      w3: usePrecomputedT ? 0 : offsetOf('sr', 'weight', '3x3'),
+      b3: usePrecomputedT ? 0 : offsetOf('sr', 'bias', '3x3'),
+      w1: usePrecomputedT ? 0 : offsetOf('sr', 'weight', '1x1'),
+      b1: usePrecomputedT ? 0 : offsetOf('sr', 'bias', '1x1'),
       srcW: W,
       srcH: H,
     },
-    // Each HTX x HTY feature tile covers (2*HTX) x (2*HTY) source pixels. Whole tiles beyond
-    // the picture have no writes. The head still reads the padded feature extent.
-    groups: optimizedKernels
-      ? [Math.ceil(W / (2 * headHtx)), Math.ceil(H / (2 * headHty))]
-      : [L[0].width / 8, L[0].height / 8],
+    groups: unfolded
+      ? [Math.ceil(W / headHtx), Math.ceil(H / headHty)]
+      : optimizedKernels
+        ? [Math.ceil(W / (2 * headHtx)), Math.ceil(H / (2 * headHty))]
+        : [L[0].width / 8, L[0].height / 8],
   });
   if (!plan.direct) {
     const spec: ResampleSpec = { kind: 'resample', output, storageFormat, cubicProducts: cubicProducts || undefined };
@@ -732,7 +840,8 @@ export function buildVsrProgram(
     const oh = plan.output.height;
     steps.push({ label: 'resample', spec, params: resampleParams(2 * W, 2 * H, ow, oh), groups: [Math.ceil(ow / 32), Math.ceil(oh / 8)] });
   }
-  if (steps.length !== vsrDispatchCount(plan.direct)) {
+  const expectedCount = headOnly ? (plan.direct ? 1 : 2) : vsrDispatchCount(plan.direct);
+  if (steps.length !== expectedCount) {
     throw new Error(`internal: unexpected dispatch count ${steps.length}`);
   }
   return steps;

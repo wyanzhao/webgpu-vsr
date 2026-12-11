@@ -46,7 +46,11 @@ const HID_N: u32 = HTX * HTY * 16u;
 #if !BASELINE_ONLY
 @group(0) @binding(1) var<uniform> FR: FrameParams;
 @group(0) @binding(2) var<storage, read> WT: array<vec4<f16>>;
+#if PLANAR_D3
+@group(0) @binding(3) var<storage, read> FEAT: array<f16>;
+#else
 @group(0) @binding(3) var<storage, read> FEAT: array<vec4<f16>>;
+#endif
 
 #if PACKED_WEIGHTS
 const SCRATCH_N: u32 = max(DTILE_N, HROW_N);
@@ -163,7 +167,19 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     let y = i32(fy0) - 1 + i32(p / DW);
     var v = vec4<f16>(0.0h);
     if (x >= 0 && x < in_w && y >= 0 && y < in_h) {
+#if PLANAR_D3
+      let px = u32(y) * P.in_w + u32(x);
+      let plane = P.in_w * P.in_h;
+      let c0 = c * 4u;
+      v = vec4<f16>(
+        FEAT[(c0 + 0u) * plane + px],
+        FEAT[(c0 + 1u) * plane + px],
+        FEAT[(c0 + 2u) * plane + px],
+        FEAT[(c0 + 3u) * plane + px],
+      );
+#else
       v = FEAT[(u32(y) * P.in_w + u32(x)) * FEAT_STRIDE4 + c];
+#endif
     }
 #if PACKED_WEIGHTS
     scratch[i] = v;

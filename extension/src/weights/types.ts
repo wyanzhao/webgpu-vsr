@@ -2,7 +2,7 @@
  * Weight bundle format written by tools/convert_weights.py and the expected low/medium
  * topology (docs/IMPLEMENTATION_NOTES.md section 3).
  */
-import type { ModelId } from '../pipeline/types';
+import { isUnfoldedModel, type ModelId } from '../pipeline/types';
 
 export type TensorDType = 'float16' | 'opaque8';
 export type LayerName = 'rb0' | 'rb1' | 'rb2' | 'rb3' | 'rb4' | 'tb0' | 'tb1' | 'tb2' | 'tb3' | 'sr';
@@ -37,10 +37,11 @@ export interface WeightManifest {
   tensors: Record<string, ManifestTensor>;
 }
 
-/** Encoder widths K0..K4 (notes 3: low [16,32,32,64,64], medium [32,64,64,64,64]). */
+/** Encoder widths K0..K4 (low [16,32,32,64,64], medium [32,64,64,64,64], high [32,32,64,64,64]). */
 export const MODEL_CHANNELS: Record<ModelId, readonly number[]> = {
   low: [16, 32, 32, 64, 64],
   medium: [32, 64, 64, 64, 64],
+  high: [32, 32, 64, 64, 64],
   'streaming-low': [16, 32, 32, 64, 64],
   'streaming-medium': [32, 64, 64, 64, 64],
   'highbitrate-low': [16, 32, 32, 64, 64],
@@ -51,6 +52,7 @@ export const MODEL_CHANNELS: Record<ModelId, readonly number[]> = {
 export const MODEL_TENSOR_PREFIX: Record<ModelId, string> = {
   low: 'Flatten_DLPP_low_2x',
   medium: 'Flatten_DLPP_medium_2x',
+  high: 'Flatten_DLPP_high_2_3_4x',
   'streaming-low': 'Flatten_DLPP_broadcast_low_2x',
   'streaming-medium': 'Flatten_DLPP_broadcast_medium_2x',
   'highbitrate-low': 'Flatten_DLPP_lossless_low_2x',
@@ -59,12 +61,38 @@ export const MODEL_TENSOR_PREFIX: Record<ModelId, string> = {
 
 /** Channels of the folded input F (2x2 space-to-depth of half4). */
 export const FOLD_CHANNELS = 16;
-/** SR head hidden width and learned output channels (3 colours x 16 shuffle phases). */
+/** Channels of the unfolded input (half4 RGB0 + 4 zero padding channels). */
+export const UNFOLDED_INPUT_CHANNELS = 8;
+/** SR head hidden width and learned output channels for folded models (3 colours x 16 shuffle phases). */
 export const HEAD_HIDDEN = 64;
 export const HEAD_OUT = 48;
+/** SR head hidden width and learned output channels for unfolded high (3 colours x 4 shuffle phases). */
+export const UNFOLDED_HEAD_HIDDEN = 16;
+export const UNFOLDED_HEAD_OUT = 12;
+
+export function modelFoldFactor(model: ModelId): 1 | 2 {
+  return isUnfoldedModel(model) ? 1 : 2;
+}
+
+export function modelInputAlignment(model: ModelId): 16 | 32 {
+  return isUnfoldedModel(model) ? 16 : 32;
+}
+
+export function modelInputChannels(model: ModelId): number {
+  return isUnfoldedModel(model) ? UNFOLDED_INPUT_CHANNELS : FOLD_CHANNELS;
+}
+
+export function modelHeadHidden(model: ModelId): number {
+  return isUnfoldedModel(model) ? UNFOLDED_HEAD_HIDDEN : HEAD_HIDDEN;
+}
+
+export function modelHeadOut(model: ModelId): number {
+  return isUnfoldedModel(model) ? UNFOLDED_HEAD_OUT : HEAD_OUT;
+}
 
 export function tensorName(model: ModelId, layer: LayerName, kind: TensorKind, op: TensorOp): string {
-  return `${MODEL_TENSOR_PREFIX[model]}_${layer}_${kind}_${op}`;
+  const layerTag = layer === 'sr' && isUnfoldedModel(model) ? 'sr_2x' : layer;
+  return `${MODEL_TENSOR_PREFIX[model]}_${layerTag}_${kind}_${op}`;
 }
 
 export interface ExpectedTensor {
@@ -77,10 +105,10 @@ export interface ExpectedTensor {
   physicalShape: number[] | null;
 }
 
-/** Input channels of encoder block i (rb0 consumes the 16-channel fold). */
+/** Input channels of encoder block i (rb0 consumes 16-ch fold or 8-ch unfolded input). */
 export function encoderInputChannels(model: ModelId, i: number): number {
   const K = MODEL_CHANNELS[model];
-  return i === 0 ? FOLD_CHANNELS : K[i - 1];
+  return i === 0 ? modelInputChannels(model) : K[i - 1];
 }
 
 /** Decoder block j (0..3) works at level L = 3 - j. */
@@ -94,9 +122,12 @@ export function decoderPrevChannels(model: ModelId, j: number): number {
   return j === 0 ? K[4] : K[decoderLevel(j) + 1];
 }
 
-/** Complete expected tensor list (99 entries) for a model. */
+/** Complete expected tensor list (99 entries for folded models, 66 FP16 entries for unfolded high). */
 export function expectedTensors(model: ModelId): ExpectedTensor[] {
   const K = MODEL_CHANNELS[model];
+  const includeAmax = !isUnfoldedModel(model);
+  const headHidden = modelHeadHidden(model);
+  const headOut = modelHeadOut(model);
   const out: ExpectedTensor[] = [];
   const add = (layer: LayerName, kind: TensorKind, op: TensorOp, shape: number[] | null) =>
     out.push({ name: tensorName(model, layer, kind, op), layer, kind, op, dtype: shape ? 'float16' : 'opaque8', physicalShape: shape });
@@ -107,7 +138,9 @@ export function expectedTensors(model: ModelId): ExpectedTensor[] {
     add(layer, 'bias', '3x3_1', [k]);
     add(layer, 'weight', '1x1', [k, 1, 1, cin]);
     add(layer, 'bias', '1x1', [k]);
-    for (const op of ['3x3_0', '3x3_1', '1x1'] as const) add(layer, 'amax_output', op, null);
+    if (includeAmax) {
+      for (const op of ['3x3_0', '3x3_1', '1x1'] as const) add(layer, 'amax_output', op, null);
+    }
   };
   for (let i = 0; i < 5; i++) block(`rb${i}` as LayerName, K[i], encoderInputChannels(model, i), K[i]);
   for (let j = 0; j < 4; j++) {
@@ -116,14 +149,16 @@ export function expectedTensors(model: ModelId): ExpectedTensor[] {
     block(layer, kl, 2 * kl, kl);
     add(layer, 'weight', '3x3_u', [kl, 3, 3, decoderPrevChannels(model, j)]);
     add(layer, 'bias', '3x3_u', [kl]);
-    add(layer, 'amax_output', '3x3_u', null);
+    if (includeAmax) add(layer, 'amax_output', '3x3_u', null);
   }
-  add('sr', 'weight', '3x3', [HEAD_HIDDEN, 3, 3, K[0]]);
-  add('sr', 'bias', '3x3', [HEAD_HIDDEN]);
-  add('sr', 'weight', '1x1', [HEAD_OUT, 1, 1, HEAD_HIDDEN]);
-  add('sr', 'bias', '1x1', [HEAD_OUT]);
-  add('sr', 'amax_output', '3x3', null);
-  add('sr', 'amax_output', '1x1', null);
+  add('sr', 'weight', '3x3', [headHidden, 3, 3, K[0]]);
+  add('sr', 'bias', '3x3', [headHidden]);
+  add('sr', 'weight', '1x1', [headOut, 1, 1, headHidden]);
+  add('sr', 'bias', '1x1', [headOut]);
+  if (includeAmax) {
+    add('sr', 'amax_output', '3x3', null);
+    add('sr', 'amax_output', '1x1', null);
+  }
   return out;
 }
 

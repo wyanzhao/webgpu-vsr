@@ -125,6 +125,7 @@ test.describe('extension load', () => {
         sharpness: 0.25,
         hudEnabled: false,
         fastFp16: false,
+        vsrOnAne: false,
         trueHdrEnabled: false,
         trueHdrLuminance: 650,
         trueHdrContrast: 100,
@@ -254,7 +255,7 @@ test.describe('extension load', () => {
     await expect(page.locator('#hud')).not.toBeChecked();
     await expect(page.locator('#fast-fp16')).not.toBeChecked();
     await expect(page.locator('#quality')).toHaveValue('1');
-    await expect(page.locator('#quality option')).toHaveText(['Medium', 'Low']);
+    await expect(page.locator('#quality option')).toHaveText(['High', 'Medium', 'Low']);
     await expect(page.locator('#sharpness')).toHaveValue('0.25');
     await expect(page.locator('#status')).not.toHaveText('…');
     const logo = await page.locator('.logo').evaluate((img: HTMLImageElement) => img.naturalWidth);

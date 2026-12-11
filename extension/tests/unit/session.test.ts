@@ -34,8 +34,8 @@ afterEach(() => {
 
 describe('tier selection', () => {
   it('maps quality levels to tiers and pipeline ids', () => {
-    expect(QUALITY_TIERS).toEqual({ 1: 'low', 2: 'medium' });
-    for (const level of [1, 2] as QualityLevel[]) {
+    expect(QUALITY_TIERS).toEqual({ 1: 'low', 2: 'medium', 3: 'high' });
+    for (const level of [1, 2, 3] as QualityLevel[]) {
       const tier = requestedTier({ qualityLevel: level });
       expect(pipelineIdForTier(tier)).toBe(QUALITY_PIPELINE_IDS[level]);
     }
@@ -43,7 +43,7 @@ describe('tier selection', () => {
 
   it('creates the pipeline class of each tier with the matching id', () => {
     const gpu = { storageFormat: 'bgra8unorm' } as GpuContext;
-    for (const tier of ['low', 'medium'] as QualityTier[]) {
+    for (const tier of ['low', 'medium', 'high'] as QualityTier[]) {
       const p = createPipeline(tier, gpu);
       expect(p.id).toBe(pipelineIdForTier(tier));
       expect(typeof p.execute).toBe('function');

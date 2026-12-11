@@ -67,6 +67,7 @@
             <div class="row-head">
               <label class="row-title" for="quality">Quality</label>
               <select id="quality" class="select">
+                <option value="3">High</option>
                 <option value="2">Medium</option>
                 <option value="1">Low</option>
               </select>
@@ -79,6 +80,16 @@
               <span class="row-sub">Faster native FP16 compute</span>
             </label>
             <input id="fast-fp16" class="switch" type="checkbox" role="switch" />
+          </div>
+          <div id="ane-row" class="row" hidden>
+            <label class="row-label" for="vsr-on-ane">
+              <span class="row-title">Neural Engine</span>
+              <span id="ane-sub" class="row-sub">Experimental: VSR on the ANE via WebNN</span>
+            </label>
+            <input id="vsr-on-ane" class="switch" type="checkbox" role="switch" />
+          </div>
+          <div id="ane-flags-row" class="row reset-row" hidden>
+            <button id="ane-flags" class="btn-secondary" type="button">Open WebNN flags</button>
           </div>
           <div class="row column">
             <div class="slider-head">

@@ -664,3 +664,78 @@ quantization and zero CPU pixel readbacks.
   1-stage VSR-only footprint pinned at `19,300,320` bytes (`tests/unit/memory.test.ts`).
 - `SessionTelemetry` reports `sourceFps`, `activeStages`, `stageMs`, `dynamicRange`, `hdrPeakNits`,
   `shotCuts`, and `lastShotCutAgoMs`, rendered by the 6-line shadow-DOM HUD.
+
+### 7.4 Experimental Apple Neural Engine VSR backend (Chrome WebNN)
+
+- **Opt-in, Chrome-only (`vsrOnAne`, default `false`):** Offloads the VSR neural network onto the
+  Apple Neural Engine through WebNN (`pipeline/ane_backend.ts`) for all three extension VSR models
+  — `low` (`QualityLevel = 1`), `medium` (`QualityLevel = 2`), and unfolded `high`
+  (`QualityLevel = 3`, `Flatten_DLPP_high_2_3_4x`, `fold_factor = 1`, alignment 16,
+  `K = [32, 32, 64, 64, 64]`, 2× pixel-shuffle `sr_2x` head) — while keeping `fold_pack`, final
+  residual blend / pixel shuffle (`sr_head` / `sr_head_unfolded`), `resample`, `TrueHDR` (Auto
+  HDR), and `VFG` (2× Frame Generation) on WebGPU so their bit-exact and GPU-resident contracts
+  remain unchanged. Safari has no `navigator.ml`; the popup hides the ANE toggle outside Chromium,
+  while `high` works on WebGPU in both Chrome and Safari.
+- **Browser flags & runtime probe:** Chrome requires two one-time `chrome://flags` switches
+  (`#web-machine-learning-neural-network` and `#webnn-coreml-explicit-gpu-or-npu`). On first use
+  per content-script lifetime, `probeNeuralEngine()` compares a small FP16 conv+ELU graph on
+  `deviceType: 'npu'` (`powerPreference: 'high-performance'`) vs `'gpu'`; if their outputs are
+  bit-identical, Core ML did not route to the Neural Engine and the session falls back cleanly to
+  WebGPU with `aneFallback` explaining which flag to enable.
+- **ANE cut points & throughput optimizations:**
+  - **Zero-channel stripping (bit-exact):** Strips the constant-zero alpha/padding channels before
+    crossing into WebNN — folded `low`/`medium` pack `[12, H/2, W/2]` instead of 16 channels (25%
+    less upload), and unfolded `high` packs `[3, H, W]` RGB instead of 8 channels (62.5% less
+    upload), slicing the first `3×3` conv weights via `krscToOihwSliced`.
+  - **Fused GPU `fold_pack` (`ane_bridge.wgsl`):** Samples the `rgba16float` source texture
+    directly into the stripped planar NCHW FP16 staging buffer (`fold_pack_folded` /
+    `fold_pack_unfolded`), bypassing `fold.wgsl` and `cat0` on the input path. `ComposedPipeline.aneEncodeFoldPack`
+    fuses `fold_pack + copyBufferToBuffer` directly into the caller's ingest / VFG command encoder
+    whenever the target pipeline slot is free, eliminating the extra command-buffer submission stall.
+  - **Zero-`unpack`, zero-`cat0` output paths for all models:**
+    - For `high` (`outputKind: 'residual'`), ANE fuses the `sr_2x` head (`32 → 16 → 12`) and
+      `sigmoid(2 * z)` onto the NPU, returning `[12, H, W]` FP16 residuals `T` (62.5% smaller
+      readback than 32-channel `d3`). `VsrPipeline` runs with `headOnly: true, precomputedResidual: true`
+      (`PRECOMPUTED_T` in `sr_head_unfolded.wgsl`), cutting GPU VSR activation scratch to < 8 KB.
+    - For folded `low`/`medium` (`outputKind: 'd3'`), `VsrPipeline` runs with `headOnly: true,
+      planarD3: true` (`PLANAR_D3` in `sr_head.wgsl`), reading planar `[K0, H0, W0]` FP16 directly
+      from `d3[slot]` without an `unpack` compute pass or `cat0` allocation (< 8 KB GPU VSR
+      activation scratch).
+  - **Depth-3 tensor ring & zero-copy BYOB `MAP_WRITE` bridge (`ANE_PIPELINE_DEPTH = 3`):**
+    `AneVsrNetwork` allocates three independent WebNN input/output tensor pairs (`in[0..2]`,
+    `out[0..2]`) per `MLContext`, paired with depth-3 GPU staging buffers (`x0[0..2]`,
+    `readback[0..2]`, `d3[0..2]`, and pre-mapped `MAP_WRITE | COPY_SRC` upload buffers
+    `upload[0..2]`) in `ComposedPipeline`. `writeTensor` reads the mapped `readback` view directly
+    (zero-copy when synchronous), and `readTensor` writes BYOB directly into
+    `upload[slot].getMappedRange()`, unmaps, copies `upload[slot] → d3[slot]` on the GPU queue,
+    and re-maps asynchronously in the background (eliminating the 33–50 MB/frame JS→WebGPU CPU
+    copy; falls back to `queue.writeBuffer` if BYOB is unsupported).
+- **Data path & scheduling (`maxOpen === 0`):** Every `rVFC` ingests the frame into a persistent
+  `rgba16float` source texture and closes `VideoFrame` synchronously in `finally`.
+  - **VFG OFF (depth-3 pipelined, 4 source slots):** `ComposedPipeline` allocates 4 persistent
+    source slots (`0 | 1 | 2 | 3`) so up to 3 ANE jobs can run concurrently
+    (`aneMaxConcurrency() === 3`) without overwriting the frame being ingested. `VideoSRSession`
+    tags each job with a monotonic sequence number and presents completions strictly in FIFO order,
+    recording amortized per-frame ANE time (`finishedAt - max(startedAt, aneLastCompleteAtMs)`) so
+    overlapped queue waits are not double-counted.
+  - **Hybrid VFG (GPU) + VSR (ANE) [+ TrueHDR (GPU)] (depth-3 with real-frame prefetch):**
+    `ComposedPipeline` reuses VFG's `slot[0/1]` textures, allocates two interpolated textures
+    (`interp0`, `interp1`) and three `d3`/residual buffers (`slot 0 ↔ d3[0]`, `slot 1 ↔ d3[2]`,
+    `interp ↔ d3[1]`). Each steady `rVFC` ingests `I_N`, runs GPU VFG (`I_{N-1}, I_N -> interp[k]`),
+    and fuses `fold_pack` for `interp[k]` and `I_N` in a single command buffer. Because `I_{N-1}`
+    was already prefetched on ANE during the prior frame, it presents immediately on `rVFC` with
+    zero ANE wait while ANE runs `interp[k]` (`d3[1]`) and prefetches `I_N` (`d3[0|2]`)
+    back-to-back. Midpoint presentation is paced by `rAF`; `d3[1]` and `interp[k]` are guarded
+    while a ready midpoint awaits presentation, and `aneVfgLastRealEpoch` discards any late stale
+    `interp` completion after a newer real frame presents.
+- **Numerics:** Like `fastFp16`, the ANE path is an opt-in tolerance-validated mode (native ANE vs
+  exact Metal: 66–67 dB PSNR, ≤ 2 RGBA8 codes; `ane_bridge.wgsl` `fold_pack`, `PLANAR_D3` reads,
+  and zero-channel stripping are bit-exact). Exact WebGPU parity tests remain unchanged.
+- **Fail-closed fallback (hard unavailability only):**
+  - Zero sharpness skips `aneRunNetwork` (`aneNeedsNetwork() === false`).
+  - Only genuine WebNN unavailability or hard build/runtime/context-loss failure latches WebGPU for
+    the session and reports `aneFallback` in telemetry, HUD, and popup without interrupting
+    playback. Slow ANE execution, dropped frames, or missed midpoints NEVER fall back to WebGPU
+    (they are counted in `droppedFrames` only). Toggling `vsrOnAne` clears the latch and retries.
+  - `seeked`, `pause`, `visibilitychange(hidden)`, `detach`, `sourceChanged`, canvas mode switch,
+    pipeline rebuild, and `onDeviceLost` bump `aneEpoch` and discard any in-flight/waiting ANE job.

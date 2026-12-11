@@ -316,6 +316,7 @@ export class ContentController {
       next.qualityLevel !== previous.qualityLevel ||
       next.modelProfile !== previous.modelProfile ||
       next.fastFp16 !== previous.fastFp16 ||
+      next.vsrOnAne !== previous.vsrOnAne ||
       next.vsrEnabled !== previous.vsrEnabled ||
       next.trueHdrEnabled !== previous.trueHdrEnabled ||
       next.vfgEnabled !== previous.vfgEnabled ||

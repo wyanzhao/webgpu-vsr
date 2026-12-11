@@ -9,8 +9,8 @@
 
 import type { ModelId } from '../pipeline/types';
 
-/** 1 = RTX VSR Low, 2 = RTX VSR Medium. Stored quality 0 migrates to Low. */
-export type QualityLevel = 1 | 2;
+/** 1 = RTX VSR Low, 2 = RTX VSR Medium, 3 = RTX VSR High (unfolded). Stored quality 0 migrates to Low. */
+export type QualityLevel = 1 | 2 | 3;
 
 /**
  * NVIDIA VideoFX 1.3 VSR model profile:
@@ -41,6 +41,7 @@ export const SETTINGS_PATCH_KEYS = [
   'sharpness',
   'hudEnabled',
   'fastFp16',
+  'vsrOnAne',
   'trueHdrEnabled',
   'trueHdrLuminance',
   'trueHdrContrast',
@@ -63,6 +64,12 @@ export interface UserSettings {
   hudEnabled: boolean;
   /** Optional native FP16 kernel mode (faster, visually identical; exact f32 when false). */
   fastFp16: boolean;
+  /**
+   * Experimental (Chrome): run the VSR U-Net body on the Apple Neural Engine through WebNN when
+   * frame generation is off. Needs chrome://flags/#web-machine-learning-neural-network and
+   * #webnn-coreml-explicit-gpu-or-npu; falls back to WebGPU otherwise.
+   */
+  vsrOnAne: boolean;
   /** Enable RTX Video Auto HDR (TrueHDR SDR-to-HDR). */
   trueHdrEnabled: boolean;
   /** Target HDR display peak luminance in nits (400..2000, default 650). */
@@ -95,6 +102,7 @@ export interface SettingsPatch {
   sharpness?: number;
   hudEnabled?: boolean;
   fastFp16?: boolean;
+  vsrOnAne?: boolean;
   trueHdrEnabled?: boolean;
   trueHdrLuminance?: number;
   trueHdrContrast?: number;
@@ -116,6 +124,7 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   sharpness: 0.25,
   hudEnabled: false,
   fastFp16: false,
+  vsrOnAne: false,
   trueHdrEnabled: false,
   trueHdrLuminance: 650,
   trueHdrContrast: 100,
@@ -133,6 +142,7 @@ export const MAX_SITE_OVERRIDES = 2000;
 export const QUALITY_LABELS: Readonly<Record<QualityLevel, string>> = Object.freeze({
   1: 'RTX VSR Low',
   2: 'RTX VSR Medium',
+  3: 'RTX VSR High',
 });
 
 export const MODEL_PROFILE_LABELS: Readonly<Record<ModelProfile, string>> = Object.freeze({
@@ -145,9 +155,11 @@ export const MODEL_PROFILE_LABELS: Readonly<Record<ModelProfile, string>> = Obje
 export const QUALITY_PIPELINE_IDS: Readonly<Record<QualityLevel, string>> = Object.freeze({
   1: 'rtx-vsr-low',
   2: 'rtx-vsr-medium',
+  3: 'rtx-vsr-high',
 });
 
 export function modelIdForSettings(qualityLevel: QualityLevel, profile: ModelProfile): ModelId {
+  if (qualityLevel === 3) return 'high';
   const size = qualityLevel === 2 ? 'medium' : 'low';
   if (profile === 'standard') return size;
   return `${profile}-${size}` as ModelId;
@@ -178,7 +190,7 @@ export function normalizeHostname(host: unknown): string | null {
 /** Coerces a quality value; non-integers are rounded, out-of-range values clamped, junk -> null. */
 export function coerceQualityLevel(value: unknown): QualityLevel | null {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
-  const q = Math.min(2, Math.max(1, Math.round(value)));
+  const q = Math.min(3, Math.max(1, Math.round(value)));
   return q as QualityLevel;
 }
 
@@ -242,6 +254,7 @@ export function sanitizeSettings(raw: unknown): UserSettings {
     sharpness: coerceSharpness(raw.sharpness) ?? base.sharpness,
     hudEnabled: typeof raw.hudEnabled === 'boolean' ? raw.hudEnabled : base.hudEnabled,
     fastFp16: typeof raw.fastFp16 === 'boolean' ? raw.fastFp16 : base.fastFp16,
+    vsrOnAne: typeof raw.vsrOnAne === 'boolean' ? raw.vsrOnAne : base.vsrOnAne,
     trueHdrEnabled: typeof raw.trueHdrEnabled === 'boolean' ? raw.trueHdrEnabled : base.trueHdrEnabled,
     trueHdrLuminance: coerceTrueHdrLuminance(raw.trueHdrLuminance) ?? base.trueHdrLuminance,
     trueHdrContrast: coerceTrueHdrContrast(raw.trueHdrContrast) ?? base.trueHdrContrast,
@@ -271,6 +284,7 @@ export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
   if (s !== null) patch.sharpness = s;
   if (typeof raw.hudEnabled === 'boolean') patch.hudEnabled = raw.hudEnabled;
   if (typeof raw.fastFp16 === 'boolean') patch.fastFp16 = raw.fastFp16;
+  if (typeof raw.vsrOnAne === 'boolean') patch.vsrOnAne = raw.vsrOnAne;
   if (typeof raw.trueHdrEnabled === 'boolean') patch.trueHdrEnabled = raw.trueHdrEnabled;
   const lum = coerceTrueHdrLuminance(raw.trueHdrLuminance);
   if (lum !== null) patch.trueHdrLuminance = lum;
@@ -323,6 +337,7 @@ export function settingsEqual(a: UserSettings, b: UserSettings): boolean {
     a.sharpness !== b.sharpness ||
     a.hudEnabled !== b.hudEnabled ||
     a.fastFp16 !== b.fastFp16 ||
+    a.vsrOnAne !== b.vsrOnAne ||
     a.trueHdrEnabled !== b.trueHdrEnabled ||
     a.trueHdrLuminance !== b.trueHdrLuminance ||
     a.trueHdrContrast !== b.trueHdrContrast ||

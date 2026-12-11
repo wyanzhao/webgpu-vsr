@@ -5,19 +5,26 @@
  * extra members below are additive.
  */
 
-export type ModelSize = 'low' | 'medium';
+export type ModelSize = 'low' | 'medium' | 'high';
 
 export type ModelId =
   | 'low'
   | 'medium'
+  | 'high'
   | 'streaming-low'
   | 'streaming-medium'
   | 'highbitrate-low'
   | 'highbitrate-medium';
 
-/** Architectural size family of a folded model (low: 16..64 ch, medium: 32..64 ch). */
+/** Architectural size family of a model (low: 16..64 ch, medium: 32..64 ch folded, high: 32..64 ch unfolded). */
 export function modelSizeOf(model: ModelId): ModelSize {
+  if (model === 'high') return 'high';
   return model.endsWith('medium') ? 'medium' : 'low';
+}
+
+/** True for full-resolution unfolded VSR networks (high: fold_factor=1, alignment=16, sr_2x head). */
+export function isUnfoldedModel(model: ModelId): boolean {
+  return model === 'high';
 }
 
 /**

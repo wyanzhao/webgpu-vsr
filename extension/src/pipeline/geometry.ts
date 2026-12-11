@@ -27,20 +27,26 @@ export function alignUp(x: number, alignment = MODEL_ALIGNMENT): number {
 }
 
 /** Aligned inference size TW x TH (area beyond the source is edge-replicated). */
-export function alignedSize(width: number, height: number): Size {
-  return { width: alignUp(width), height: alignUp(height) };
+export function alignedSize(width: number, height: number, alignment = MODEL_ALIGNMENT): Size {
+  return { width: alignUp(width, alignment), height: alignUp(height, alignment) };
 }
 
 /**
- * Feature-map size of every level: level 0 is the folded grid (TW/2 x TH/2),
- * level l is level 0 / 2^l. Because TW, TH are multiples of 32, levels 0..3 have even
- * sizes (the 2x2 pool never straddles an edge) and level 4 is an integer.
+ * Feature-map size of every level: level 0 is TW/foldFactor x TH/foldFactor (TW/2 x TH/2 for
+ * folded low/medium with alignment 32, TW x TH for unfolded high with alignment 16), and level l
+ * is level 0 / 2^l. Because level 0 is always a multiple of 16, levels 0..3 have even sizes and
+ * level 4 is an integer.
  */
-export function levelSizes(width: number, height: number): Size[] {
-  const a = alignedSize(width, height);
+export function levelSizes(
+  width: number,
+  height: number,
+  foldFactor: 1 | 2 = 2,
+  alignment = foldFactor === 1 ? 16 : MODEL_ALIGNMENT,
+): Size[] {
+  const a = alignedSize(width, height, alignment);
   const out: Size[] = [];
   for (let l = 0; l < LEVEL_COUNT; l++) {
-    out.push({ width: a.width / 2 / (1 << l), height: a.height / 2 / (1 << l) });
+    out.push({ width: a.width / foldFactor / (1 << l), height: a.height / foldFactor / (1 << l) });
   }
   return out;
 }

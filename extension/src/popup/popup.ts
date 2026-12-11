@@ -48,6 +48,11 @@ const ui = {
   quality: $<HTMLSelectElement>('quality'),
   qualitySub: $<HTMLSpanElement>('quality-sub'),
   fastFp16: $<HTMLInputElement>('fast-fp16'),
+  aneRow: $<HTMLDivElement>('ane-row'),
+  aneSub: $<HTMLSpanElement>('ane-sub'),
+  vsrOnAne: $<HTMLInputElement>('vsr-on-ane'),
+  aneFlagsRow: $<HTMLDivElement>('ane-flags-row'),
+  aneFlags: $<HTMLButtonElement>('ane-flags'),
   sharpness: $<HTMLInputElement>('sharpness'),
   sharpnessValue: $<HTMLOutputElement>('sharpness-value'),
   trueHdrEnabled: $<HTMLInputElement>('truehdr-enabled'),
@@ -73,6 +78,7 @@ const ui = {
 const QUALITY_SUBTITLES: Record<UserSettings['qualityLevel'], string> = {
   1: 'Folded U-Net (16-64 ch), 2x internal',
   2: 'Folded U-Net (32-64 ch), 2x internal',
+  3: 'Unfolded U-Net (32-64 ch), full-res 2x',
 };
 
 const MODEL_PROFILE_SUBTITLES: Record<ModelProfile, string> = {
@@ -106,7 +112,7 @@ function formatActiveTitle(t: SessionTelemetry | null): string {
   const stages = t?.activeStages;
   if (!stages) return 'Super-resolving';
   const tags: string[] = [];
-  if (stages.vsr) tags.push('VSR');
+  if (stages.vsr) tags.push(t?.vsrBackend === 'ane' ? 'VSR (ANE)' : 'VSR');
   if (stages.trueHdr) tags.push('HDR');
   if (stages.vfg === 'active') tags.push('2×');
   return tags.length > 0 ? `Active · ${tags.join(' + ')}` : 'Active';
@@ -128,9 +134,10 @@ function describeVideo(v: VideoReport): { title: string; detail: string } {
           ? `${t.sourceFps.toFixed(1)} → ${t.fps.toFixed(1)} fps`
           : `${t.fps.toFixed(1)} fps`;
       const timing = t.timingSource === 'timestamp' ? 'GPU timestamps' : 'CPU cadence';
+      const aneText = t.vsrBackend === 'ane' && typeof t.aneMs === 'number' ? ` · ANE ${t.aneMs.toFixed(2)} ms` : '';
       const detail =
         `${dims(t.inputWidth, t.inputHeight)} → ${dims(t.outputWidth, t.outputHeight)} · ${t.activeModel}${range}\n` +
-        `GPU ${t.gpuTimeMeanMs.toFixed(2)} ms (p95 ${t.gpuTimeP95Ms.toFixed(2)}) · ${fpsText} · ${t.droppedFrames} dropped · ${timing}`;
+        `GPU ${t.gpuTimeMeanMs.toFixed(2)} ms (p95 ${t.gpuTimeP95Ms.toFixed(2)})${aneText} · ${fpsText} · ${t.droppedFrames} dropped · ${timing}`;
       return { title: formatActiveTitle(t), detail };
     }
     case 'eligible':
@@ -190,6 +197,43 @@ function syncRange(input: HTMLInputElement, output: HTMLOutputElement, value: nu
   output.value = format(Number(input.value));
 }
 
+/** Both flags are needed: WebNN itself, and Core ML honouring deviceType 'npu'. */
+const WEBNN_FLAG_URL = 'chrome://flags/#web-machine-learning-neural-network';
+const ANE_FLAG_URL = 'chrome://flags/#webnn-coreml-explicit-gpu-or-npu';
+
+/** Chrome/Chromium builds only: Safari has no WebNN and runs the same popup. */
+function isChromium(): boolean {
+  return typeof navigator !== 'undefined' && /(?:Headless)?Chrome\//.test(navigator.userAgent) && typeof chrome?.tabs?.create === 'function';
+}
+
+function renderAne(s: UserSettings, videos: VideoReport[]): void {
+  const chromium = isChromium();
+  ui.aneRow.hidden = !chromium;
+  if (!chromium) {
+    ui.aneFlagsRow.hidden = true;
+    return;
+  }
+  const webnn = 'ml' in navigator;
+  ui.vsrOnAne.checked = s.vsrOnAne;
+  // Without WebNN the switch can still be turned off, never on.
+  ui.vsrOnAne.disabled = !webnn && !s.vsrOnAne;
+  const fallback = videos.map((v) => v.telemetry?.aneFallback).find((r): r is string => typeof r === 'string');
+  const running = videos.some((v) => v.telemetry?.vsrBackend === 'ane');
+  const runningWithVfg = videos.some((v) => v.telemetry?.vsrBackend === 'ane' && v.telemetry?.activeStages?.vfg === 'active');
+  if (!webnn) {
+    ui.aneSub.textContent = 'Needs WebNN: enable #web-machine-learning-neural-network and #webnn-coreml-explicit-gpu-or-npu';
+  } else if (fallback) {
+    ui.aneSub.textContent = `Using WebGPU: ${fallback}`;
+  } else if (runningWithVfg) {
+    ui.aneSub.textContent = 'Running on the Neural Engine (with GPU Frame Gen)';
+  } else if (running) {
+    ui.aneSub.textContent = 'Running on the Neural Engine (1 frame latency)';
+  } else {
+    ui.aneSub.textContent = 'Experimental: VSR on the ANE via WebNN';
+  }
+  ui.aneFlagsRow.hidden = webnn && !(fallback && /flags/.test(fallback));
+}
+
 function render(): void {
   const videos = tabState ? tabState.frames.flatMap((f) => f.videos) : [];
   renderStatus(videos);
@@ -206,9 +250,13 @@ function render(): void {
     ui.vsrEnabled.checked = settings.vsrEnabled;
     ui.vsrBody.hidden = !settings.vsrEnabled;
     ui.fastFp16.checked = settings.fastFp16;
+    renderAne(settings, videos);
     ui.modelProfile.value = settings.modelProfile;
     ui.modelProfile.title = MODEL_PROFILE_LABELS[settings.modelProfile];
-    ui.modelProfileSub.textContent = MODEL_PROFILE_SUBTITLES[settings.modelProfile];
+    ui.modelProfileSub.textContent =
+      settings.qualityLevel === 3 && settings.modelProfile !== 'standard'
+        ? 'High uses classic RTX VSR unfolded weights'
+        : MODEL_PROFILE_SUBTITLES[settings.modelProfile];
     ui.quality.value = String(settings.qualityLevel);
     ui.quality.title = QUALITY_LABELS[settings.qualityLevel];
     ui.qualitySub.textContent = QUALITY_SUBTITLES[settings.qualityLevel];
@@ -317,6 +365,13 @@ function bind(): void {
   // VSR controls
   ui.vsrEnabled.addEventListener('change', () => void update({ vsrEnabled: ui.vsrEnabled.checked }));
   ui.fastFp16.addEventListener('change', () => void update({ fastFp16: ui.fastFp16.checked }));
+  ui.vsrOnAne.addEventListener('change', () => void update({ vsrOnAne: ui.vsrOnAne.checked }));
+  ui.aneFlags.addEventListener('click', () => {
+    const url = 'ml' in navigator ? ANE_FLAG_URL : WEBNN_FLAG_URL;
+    chrome.tabs.create({ url }).catch((err: unknown) => {
+      ui.aneSub.textContent = `Open ${url} manually (${err instanceof Error ? err.message : String(err)})`;
+    });
+  });
   ui.modelProfile.addEventListener('change', () => {
     const p = coerceModelProfile(ui.modelProfile.value);
     if (p !== null) void update({ modelProfile: p });

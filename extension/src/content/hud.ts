@@ -46,7 +46,7 @@ function formatActiveHeader(t: SessionTelemetry | null): string {
   const tags: string[] = [];
   const vfg = vfgBadge(stages.vfg);
   if (vfg) tags.push(vfg);
-  if (stages.vsr) tags.push('VSR');
+  if (stages.vsr) tags.push(t?.vsrBackend === 'ane' ? 'VSR on ANE' : 'VSR');
   if (stages.trueHdr) tags.push('HDR');
   return tags.length > 0 ? `WebGPU VSR · ACTIVE · [${tags.join(' · ')}]` : 'WebGPU VSR · ACTIVE';
 }
@@ -57,6 +57,9 @@ function formatStageLine(t: SessionTelemetry): string {
   const stages = t.activeStages;
   if (stages ? stages.vfg === 'active' || t.stageMs.vfg > 0 : t.stageMs.vfg > 0) {
     parts.push(`VFG ${t.stageMs.vfg.toFixed(2)}`);
+  }
+  if (t.vsrBackend === 'ane' && typeof t.aneMs === 'number') {
+    parts.push(`ANE ${t.aneMs.toFixed(2)}`);
   }
   if (stages ? stages.vsr || t.stageMs.vsr > 0 : t.stageMs.vsr > 0) {
     parts.push(`VSR ${t.stageMs.vsr.toFixed(2)}`);
@@ -95,7 +98,8 @@ export function formatHudLines(report: VideoReport): string[] {
           : '';
     lines.push(`Res   ${dims(t.inputWidth, t.inputHeight)} → ${dims(t.outputWidth, t.outputHeight)} (${scale.toFixed(2)}x)${rangeTag}`);
     const debandTag = t.activeStages?.trueHdr ? ` · DL-Deband ${t.activeStages.deband ? 'ON' : 'OFF'}` : '';
-    lines.push(`Model ${t.activeModel}${debandTag}`);
+    const aneTag = t.aneFallback ? ` · ANE off: ${t.aneFallback.length > 60 ? `${t.aneFallback.slice(0, 57)}...` : t.aneFallback}` : '';
+    lines.push(`Model ${t.activeModel}${debandTag}${aneTag}`);
     lines.push(`GPU   ${t.gpuTimeMeanMs.toFixed(2)} ms mean · ${t.gpuTimeP95Ms.toFixed(2)} ms p95 (${t.timingSource === 'timestamp' ? 'GPU timestamps' : 'CPU cadence'})`);
     lines.push(formatStageLine(t));
     const fpsText =

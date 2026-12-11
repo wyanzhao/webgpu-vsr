@@ -42,6 +42,22 @@ func runBenchmark(ctx: MetalContext, model: LoadedModel, width: Int, height: Int
                 activationBytes: 1048576, weightBufferBytes: 1048576, sourceBytes: 0,
                 peakAllocatedBufferBytes: 2097152, deviceAllocatedBytes: 2097152)
 }
+enum CoreMLCut: String { case d3, logits }
+enum ComputeUnitsOption: String { case ane, gpu, all, cpu }
+struct CoreMLTiming: Codable {}
+struct CoreMLAccuracy: Codable {}
+struct ConcurrencyResult: Codable {}
+struct RGBAImage {}
+func syntheticFrame(width: Int, height: Int, seed: UInt32) -> RGBAImage { RGBAImage() }
+func runCoreMLBenchmark(ctx: MetalContext, model: LoadedModel, width: Int, height: Int, frames: Int, warmup: Int, coremlDir: URL, cut: CoreMLCut, units: ComputeUnitsOption) throws -> CoreMLTiming { CoreMLTiming() }
+func printCoreMLTable(_ rows: [CoreMLTiming]) {}
+func runCoreMLAccuracy(ctx: MetalContext, model: LoadedModel, width: Int, height: Int, frames: [RGBAImage], coremlDir: URL, units: ComputeUnitsOption) throws -> CoreMLAccuracy { CoreMLAccuracy() }
+func printCoreMLAccuracy(_ rows: [CoreMLAccuracy]) {}
+func runCoreMLQuality(ctx: MetalContext, modelsDir: URL, dir: URL, coremlDir: URL, units: ComputeUnitsOption) throws -> [QualityRow] { [] }
+func runCoreMLConcurrency(metallib: URL, modelsDir: URL, coremlDir: URL, vsrModel: String, vsrSize: (Int, Int), loadModel: String, loadSize: (Int, Int), seconds: Double, vsrFps: Double, units: ComputeUnitsOption) throws -> ConcurrencyResult { ConcurrencyResult() }
+func printConcurrency(_ r: ConcurrencyResult) {}
+func runCoreMLSustain(ctx: MetalContext, model: LoadedModel, width: Int, height: Int, coremlDir: URL, path: String, units: ComputeUnitsOption, seconds: Double, fps: Double) throws {}
+func dumpCoreMLReference(ctx: MetalContext, model: LoadedModel, width: Int, height: Int, coremlDir: URL, units: ComputeUnitsOption, dir: URL) throws {}
 `;
 
 describe.skipIf(!hasSwift)('native CLI output', () => {

@@ -6,7 +6,7 @@
  */
 import type { ModelId } from './types';
 import { alignedSize, isDirectOutput, levelSizes, type Size } from './geometry';
-import { FOLD_CHANNELS, MODEL_CHANNELS } from '../weights/types';
+import { MODEL_CHANNELS, modelFoldFactor, modelInputAlignment, modelInputChannels } from '../weights/types';
 import { CUBIC_TABLE_BYTES } from './cubic_weights';
 
 /** One uniform slot per dispatch; 256 = WebGPU minUniformBufferOffsetAlignment. */
@@ -57,34 +57,70 @@ export function vsrDispatchCount(direct: boolean): number {
   return 1 + 8 + 2 + 12 + 1 + (direct ? 0 : 1);
 }
 
+export interface PlanVsrMemoryOptions {
+  /** Only allocate buffers needed for the SR head (+ optional resample), skipping U-Net body buffers (ANE mode). */
+  headOnly?: boolean;
+  /** Head consumes an external precomputed residual buffer instead of `cat0` (ANE unfolded high mode). */
+  precomputedResidual?: boolean;
+  /** Folded ANE head reads planar d3 directly from an external buffer instead of `cat0` (skips unpack). */
+  planarD3?: boolean;
+}
+
 export function planVsrMemory(
-  model: ModelId, inWidth: number, inHeight: number, outWidth: number, outHeight: number,
+  model: ModelId,
+  inWidth: number,
+  inHeight: number,
+  outWidth: number,
+  outHeight: number,
   cubicBytes = CUBIC_TABLE_BYTES,
+  options?: PlanVsrMemoryOptions,
 ): VsrMemoryPlan {
   const K = MODEL_CHANNELS[model];
-  const levels = levelSizes(inWidth, inHeight);
-  const aligned = alignedSize(inWidth, inHeight);
+  const foldFactor = modelFoldFactor(model);
+  const alignment = modelInputAlignment(model);
+  const inputCh = modelInputChannels(model);
+  const levels = levelSizes(inWidth, inHeight, foldFactor, alignment);
+  const aligned = alignedSize(inWidth, inHeight, alignment);
   const direct = isDirectOutput(inWidth, inHeight, outWidth, outHeight);
   const px = (l: number) => levels[l].width * levels[l].height;
   const catStride = [0, 1, 2, 3].map((l) => 2 * K[l]);
   const x4b4Stride = K[3] + K[4];
-  // mid holds ELU(C3_0(.)) of every block: K_l channels at level l (rb4 uses K4 at level 4).
-  let midElems = px(4) * K[4];
-  for (let l = 0; l < 4; l++) midElems = Math.max(midElems, px(l) * K[l]);
-  if (2 * K[0] < FOLD_CHANNELS) throw new Error('cat0 U-half cannot hold the 16-channel fold');
+  if (2 * K[0] < inputCh) throw new Error(`cat0 U-half cannot hold the ${inputCh}-channel input`);
   const internalBytes = direct ? 0 : 3 * 2 * inWidth * 2 * inHeight * F16;
-  const buffers: BufferPlan[] = [
-    { name: 'cat0', bytes: bufferSize(px(0) * catStride[0] * F16) },
-    { name: 'cat1', bytes: bufferSize(px(1) * catStride[1] * F16) },
-    { name: 'cat2', bytes: bufferSize(px(2) * catStride[2] * F16) },
-    { name: 'cat3', bytes: bufferSize(px(3) * catStride[3] * F16) },
-    { name: 'x4b4', bytes: bufferSize(px(4) * x4b4Stride * F16) },
-    { name: 'mid', bytes: bufferSize(Math.max(midElems * F16, internalBytes)) },
-  ];
-  buffers.push({ name: 'params', bytes: vsrDispatchCount(direct) * UNIFORM_SLOT_BYTES });
-  buffers.push({ name: 'frame', bytes: UNIFORM_SLOT_BYTES });
-  // exact Catmull-Rom weights of the internal -> target resample (cubic_weights.ts)
-  if (!direct) buffers.push({ name: 'cubic', bytes: cubicBytes });
+  const headOnly = !!options?.headOnly;
+  const precomputedResidual = !!options?.precomputedResidual;
+  const planarD3 = !!options?.planarD3;
+
+  let buffers: BufferPlan[];
+  if (headOnly) {
+    buffers = [];
+    if (!precomputedResidual && !planarD3) {
+      buffers.push({ name: 'cat0', bytes: bufferSize(px(0) * catStride[0] * F16) });
+    }
+    if (!direct) {
+      buffers.push({ name: 'mid', bytes: bufferSize(internalBytes) });
+    }
+    const headSlots = direct ? 1 : 2;
+    buffers.push({ name: 'params', bytes: headSlots * UNIFORM_SLOT_BYTES });
+    buffers.push({ name: 'frame', bytes: UNIFORM_SLOT_BYTES });
+    if (!direct) buffers.push({ name: 'cubic', bytes: cubicBytes });
+  } else {
+    // mid holds ELU(C3_0(.)) of every block: K_l channels at level l (rb4 uses K4 at level 4).
+    let midElems = px(4) * K[4];
+    for (let l = 0; l < 4; l++) midElems = Math.max(midElems, px(l) * K[l]);
+    buffers = [
+      { name: 'cat0', bytes: bufferSize(px(0) * catStride[0] * F16) },
+      { name: 'cat1', bytes: bufferSize(px(1) * catStride[1] * F16) },
+      { name: 'cat2', bytes: bufferSize(px(2) * catStride[2] * F16) },
+      { name: 'cat3', bytes: bufferSize(px(3) * catStride[3] * F16) },
+      { name: 'x4b4', bytes: bufferSize(px(4) * x4b4Stride * F16) },
+      { name: 'mid', bytes: bufferSize(Math.max(midElems * F16, internalBytes)) },
+    ];
+    buffers.push({ name: 'params', bytes: vsrDispatchCount(direct) * UNIFORM_SLOT_BYTES });
+    buffers.push({ name: 'frame', bytes: UNIFORM_SLOT_BYTES });
+    // exact Catmull-Rom weights of the internal -> target resample (cubic_weights.ts)
+    if (!direct) buffers.push({ name: 'cubic', bytes: cubicBytes });
+  }
   return {
     model,
     input: { width: inWidth, height: inHeight },

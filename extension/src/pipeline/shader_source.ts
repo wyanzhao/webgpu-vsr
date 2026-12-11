@@ -9,6 +9,7 @@ import commonWgsl from '../shaders/common.wgsl';
 import foldWgsl from '../shaders/fold.wgsl';
 import convWgsl from '../shaders/conv.wgsl';
 import headWgsl from '../shaders/sr_head.wgsl';
+import headUnfoldedWgsl from '../shaders/sr_head_unfolded.wgsl';
 import resampleWgsl from '../shaders/resample.wgsl';
 import { resampleScale } from './geometry';
 import { BASELINE_COEFFICIENTS, modelSizeOf, type ModelId, type OutputKind, type SourceKind } from './types';
@@ -115,6 +116,8 @@ export interface FoldSpec {
   source: SourceKind;
   /** cat0 pixel stride in channels (2*K0). */
   catStride: number;
+  /** Unfolded model (high): writes half4 + 4 zero channels per level-0 pixel without 2x2 folding. */
+  unfolded?: boolean;
 }
 
 export interface ConvSpec {
@@ -158,6 +161,12 @@ export interface HeadSpec {
   hty?: number;
   baselineOnly?: boolean;
   optimized?: boolean;
+  /** Unfolded model (high): sr_2x 2x2 pixel-shuffle head (16 hidden -> 12 outputs). */
+  unfolded?: boolean;
+  /** Unfolded ANE path: planar [12, H0, W0] residual T precomputed on ANE (no head convs on GPU). */
+  precomputedT?: boolean;
+  /** Folded ANE path: reads planar [K0, H0, W0] d3 directly from an external buffer (skips unpack/cat0). */
+  planarD3?: boolean;
   /** Optional native FP16 accumulation and baseline math (fast, visually identical mode). */
   fastFp16?: boolean;
   /** Weights packed as [K/4, C/4, R*S, 4_c, 4_k] for outer-product FMA kernels. */
@@ -271,7 +280,12 @@ function convProjChunk(projCin: number, tileW: number, tileH: number, tileSlots:
 export function buildShader(spec: ShaderSpec): string {
   switch (spec.kind) {
     case 'fold':
-      return assemble(foldWgsl, { CAT_STRIDE4: vec4Units('catStride', spec.catStride) }, {}, sourceSnippet(spec.source, 2));
+      return assemble(
+        foldWgsl,
+        { CAT_STRIDE4: vec4Units('catStride', spec.catStride) },
+        { UNFOLDED: !!spec.unfolded },
+        sourceSnippet(spec.source, 2),
+      );
     case 'conv': {
       const { kb, k } = spec;
       if (k % kb !== 0 || kb % 4 !== 0) throw new Error(`invalid channel blocking K=${k} KB=${kb}`);
@@ -352,6 +366,24 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
       const hty = spec.hty ?? 8;
       const consts = { K04: vec4Units('k0', spec.k0), FEAT_STRIDE4: vec4Units('featStride', spec.featStride), HTX: htx, HTY: hty };
       const baselineOnly = spec.baselineOnly ?? false;
+      if (spec.unfolded) {
+        const precomputedT = !!spec.precomputedT && !baselineOnly;
+        const packed = !!spec.packedWeights && !baselineOnly && !precomputedT;
+        const fastFp16 = !!spec.fastFp16;
+        return assemble(
+          headUnfoldedWgsl,
+          consts,
+          {
+            BASELINE_ONLY: baselineOnly,
+            PRECOMPUTED_T: precomputedT,
+            PACKED_WEIGHTS: packed,
+            FAST_FP16: fastFp16,
+            DIRECT_RGB: fastFp16 && spec.source !== 'half4',
+          },
+          `${sourceSnippet(spec.source, 4)}\n${out}`,
+          extra,
+        );
+      }
       const dxHalf = !!spec.optimized && !baselineOnly;
       const packed = !!spec.packedWeights && !baselineOnly;
       const fastFp16 = !!spec.fastFp16 && dxHalf;
@@ -363,6 +395,7 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
         PACKED_WEIGHTS: packed,
         FAST_FP16: fastFp16,
         DIRECT_RGB: fastFp16 && spec.source !== 'half4',
+        PLANAR_D3: !!spec.planarD3 && !baselineOnly,
       }, `${sourceSnippet(spec.source, 4)}\n${out}`, extra);
     }
     case 'resample': {

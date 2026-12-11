@@ -10,6 +10,7 @@ const MB = 1e6;
 const WEIGHT_BYTES: Record<ModelId, number> = {
   low: 884816,
   medium: 1687728,
+  high: 1297856,
   'streaming-low': 884816,
   'streaming-medium': 1687728,
   'highbitrate-low': 884816,
@@ -57,6 +58,26 @@ describe('allocation plan', () => {
     expect(planFits(big, planVsrMemory('low', 640, 360, 1280, 720))).toBe(false);
   });
 
+  it('plans unfolded high model (16-aligned, fold=1) and headOnly/precomputedResidual ANE savings', () => {
+    const full = planVsrMemory('high', 960, 540, 1920, 1080);
+    expect(full.direct).toBe(true);
+    expect(full.levels[0]).toEqual({ width: 960, height: 544 });
+    expect(full.catStride).toEqual([64, 64, 128, 128]);
+    expect(full.x4b4Stride).toBe(128);
+
+    const headOnly = planVsrMemory('high', 960, 540, 1920, 1080, undefined, { headOnly: true });
+    expect(headOnly.buffers.map((b) => b.name)).toEqual(['cat0', 'params', 'frame']);
+    expect(headOnly.activationBytes).toBeLessThan(full.activationBytes * 0.6);
+
+    const precomp = planVsrMemory('high', 960, 540, 1920, 1080, undefined, { headOnly: true, precomputedResidual: true });
+    expect(precomp.buffers.map((b) => b.name)).toEqual(['params', 'frame']);
+    expect(precomp.activationBytes).toBeLessThan(8192);
+
+    const planarD3 = planVsrMemory('medium', 960, 540, 1920, 1080, undefined, { headOnly: true, planarD3: true });
+    expect(planarD3.buffers.map((b) => b.name)).toEqual(['params', 'frame']);
+    expect(planarD3.activationBytes).toBeLessThan(8192);
+  });
+
   it('rounds buffer sizes to multiples of 4', () => {
     expect(bufferSize(1)).toBe(4);
     expect(bufferSize(6)).toBe(8);
@@ -83,9 +104,9 @@ describe('real pipeline allocations (Dawn)', () => {
   const pipes: VsrPipeline[] = [];
   afterAll(() => pipes.forEach((p) => p.destroy()));
 
-  it('memoryBytes() equals the plan plus the weight buffer, for both models and paths', async () => {
+  it('memoryBytes() equals the plan plus the weight buffer, for all models and paths', async () => {
     const ctx = await nodeGpuContext();
-    for (const model of ['low', 'medium'] as ModelId[]) {
+    for (const model of ['low', 'medium', 'high'] as ModelId[]) {
       for (const [w, h, ow, oh] of [
         [960, 540, 1920, 1080],
         [1280, 720, 1920, 1080],

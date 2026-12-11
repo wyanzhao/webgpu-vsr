@@ -54,6 +54,7 @@ describe('defaults', () => {
       sharpness: 0.25,
       hudEnabled: false,
       fastFp16: false,
+      vsrOnAne: false,
       trueHdrEnabled: false,
       trueHdrLuminance: 650,
       trueHdrContrast: 100,
@@ -75,12 +76,14 @@ describe('defaults', () => {
 });
 
 describe('field coercion', () => {
-  it('quality: rounds, clamps to 0..2, rejects non-numbers', () => {
+  it('quality: rounds, clamps to 1..3, rejects non-numbers', () => {
     expect(coerceQualityLevel(0)).toBe(1);
     expect(coerceQualityLevel(2)).toBe(2);
+    expect(coerceQualityLevel(3)).toBe(3);
     expect(coerceQualityLevel(1.4)).toBe(1);
     expect(coerceQualityLevel(1.6)).toBe(2);
-    expect(coerceQualityLevel(7)).toBe(2);
+    expect(coerceQualityLevel(2.6)).toBe(3);
+    expect(coerceQualityLevel(7)).toBe(3);
     expect(coerceQualityLevel(-3)).toBe(1);
     expect(coerceQualityLevel('2')).toBeNull();
     expect(coerceQualityLevel(Number.NaN)).toBeNull();
@@ -95,10 +98,13 @@ describe('field coercion', () => {
     expect(coerceModelProfile(1)).toBeNull();
     expect(modelIdForSettings(1, 'streaming')).toBe('streaming-low');
     expect(modelIdForSettings(2, 'streaming')).toBe('streaming-medium');
+    expect(modelIdForSettings(3, 'streaming')).toBe('high');
     expect(modelIdForSettings(1, 'highbitrate')).toBe('highbitrate-low');
     expect(modelIdForSettings(2, 'highbitrate')).toBe('highbitrate-medium');
+    expect(modelIdForSettings(3, 'highbitrate')).toBe('high');
     expect(modelIdForSettings(1, 'standard')).toBe('low');
     expect(modelIdForSettings(2, 'standard')).toBe('medium');
+    expect(modelIdForSettings(3, 'standard')).toBe('high');
   });
 
   it('sharpness: clamps to [0,1], rejects non-finite', () => {
@@ -155,6 +161,7 @@ describe('sanitizeSettings', () => {
       sharpness: 9,
       hudEnabled: 'yes',
       fastFp16: 1,
+      vsrOnAne: 'true',
       siteOverrides: { 'Example.COM': false, 'bad host': true, 'ok.org': 'true', 'b.net': true },
       contentMode: 'anime',
     });
@@ -230,6 +237,7 @@ describe('patches', () => {
     expect(settingsEqual(a, defaultSettings())).toBe(true);
     expect(settingsEqual(a, { ...a, sharpness: 0.55 })).toBe(false);
     expect(settingsEqual(a, { ...a, vsrEnabled: false })).toBe(false);
+    expect(settingsEqual(a, { ...a, vsrOnAne: true })).toBe(false);
     expect(settingsEqual(a, { ...a, trueHdrEnabled: true })).toBe(false);
     expect(settingsEqual(a, { ...a, trueHdrLuminance: 1000 })).toBe(false);
     expect(settingsEqual(a, { ...a, trueHdrContrast: 110 })).toBe(false);
@@ -255,7 +263,7 @@ describe('storage helpers', () => {
     const area = new MemoryArea();
     expect(await loadSettings(area)).toEqual(defaultSettings());
     area.data[SETTINGS_STORAGE_KEY] = { enabled: false, qualityLevel: 5, sharpness: -1 };
-    expect(await loadSettings(area)).toEqual({ ...defaultSettings(), enabled: false, qualityLevel: 2, sharpness: 0 });
+    expect(await loadSettings(area)).toEqual({ ...defaultSettings(), enabled: false, qualityLevel: 3, sharpness: 0 });
   });
 
   it('saveSettings performs read-modify-write and returns what was written', async () => {
