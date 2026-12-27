@@ -1461,7 +1461,10 @@ export class CanvasOverlay {
   }
 
   private setCanvasVisible(visible: boolean): void {
-    this.canvas.style.setProperty('visibility', visible ? 'visible' : 'hidden', 'important');
+    const style = this.canvas.style;
+    const value = visible ? 'visible' : 'hidden';
+    if (style.getPropertyValue('visibility') === value && style.getPropertyPriority('visibility') === 'important') return;
+    style.setProperty('visibility', value, 'important');
   }
 
   /** (Re)starts the window after which a fullscreen transition counts as settled. */

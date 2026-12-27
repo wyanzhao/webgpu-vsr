@@ -18,6 +18,7 @@
  *   `missedMidpoints`, queue latency) — never raw Apple Silicon DVFS-stretched GPU timestamps.
  */
 
+import { aneExecution } from '../shared/ane_execution';
 import { LOG_PREFIX, hasWebGpuApi } from '../shared/env';
 import type { DynamicRangeMode, SessionTelemetry, VfgStatus } from '../shared/messages';
 import { modelIdForSettings, type ModelProfile, type QualityLevel, type UserSettings } from '../shared/settings';
@@ -41,7 +42,8 @@ import { FrameRing, RING_SLOTS, type FrameSlot } from '../pipeline/ring';
 import { RollingWindow, TimingTracker } from '../pipeline/timing';
 import type { TrueHdrParams } from '../pipeline/truehdr_pipeline';
 import { defaultAneNetworkFactory, type AneNetworkFactory } from '../pipeline/ane_backend';
-import type { CanvasMode, FrameTiming, GpuContext, ModelId, QualityTier, SRComputePipeline } from '../pipeline/types';
+import { withNativeAne } from '../pipeline/native_ane';
+import { modelSizeOf, type CanvasMode, type FrameTiming, type GpuContext, type ModelId, type QualityTier, type SRComputePipeline } from '../pipeline/types';
 import { VsrPipeline, defaultWeightsBaseUrl } from '../pipeline/vsr_pipeline';
 import { loadWeightBundle } from '../weights/loader';
 import { loadTrueHdrBundle, type TrueHdrBundle } from '../weights/truehdr_loader';
@@ -379,6 +381,13 @@ export interface SessionAneStage {
     opts?: ComposedPresentOptions,
     d3Slot?: AnePipeSlot,
   ): void;
+  /** Release uploads only after ring.submit submits the presentation command buffer. */
+  presented?(slot: AnePipeSlot): void;
+  stagingTexture?(slot: AnePipeSlot): GPUTexture;
+  timings?(): {
+    mapMs: number; webnnMs: number; devices?: readonly string[]; native?: boolean;
+    samples?: number; lowerQuartileMs?: number;
+  };
   /** Number of concurrent runNetwork() slots supported (defaults to 1 when omitted). */
   maxConcurrency?(): number;
 }
@@ -408,7 +417,10 @@ function wrapComposedPipeline(pipe: ComposedPipeline): SessionPipeline {
           ingest: (enc, ext, slot) => pipe.aneIngest(enc, ext, slot),
           encodeFoldPack: (enc, source, d3Slot) => pipe.aneEncodeFoldPack(enc, source, d3Slot),
           needsNetwork: () => pipe.aneNeedsNetwork(),
-          runNetwork: (source, d3Slot, preEncoded) => pipe.aneRunNetwork(source, d3Slot, preEncoded),
+          runNetwork: (source, d3Slot, preEncoded) => pipe.aneRunNetwork(source, d3Slot, preEncoded, true),
+          stagingTexture: slot => pipe.aneStagingTexture(slot),
+          presented: (slot) => pipe.anePresented(slot),
+          timings: () => pipe.aneTimings(),
           encodePresent: (enc, source, view, opts, d3Slot) => pipe.aneEncodePresent(enc, source, view, opts, d3Slot),
           maxConcurrency: () => pipe.aneMaxConcurrency(),
         }
@@ -475,6 +487,7 @@ interface PipelineSpec {
   vfg: boolean;
   /** VSR U-Net body on the Neural Engine. */
   ane: boolean;
+  paceAne: boolean;
   tier: QualityTier;
   fastFp16: boolean;
   inWidth: number;
@@ -484,6 +497,7 @@ interface PipelineSpec {
 }
 
 interface CompletedFrame {
+  realStartedAt?: number;
   token: number;
   presentationEpoch: number;
   validated: boolean;
@@ -505,7 +519,22 @@ interface AneRunSlot {
   seq: number;
 }
 
+interface PreparedImage {
+  image: ImageBitmap;
+  epoch: number;
+  timing: Promise<FrameTiming | null>;
+}
+
+type PreparedOutput = PreparedImage | { texture: GPUTexture; ring: FrameRing; slot: FrameSlot };
+
+function discardOutput(output?: PreparedOutput): void {
+  if (!output) return;
+  if ('image' in output) output.image.close();
+  else output.ring.abandon(output.slot);
+}
+
 interface AneReadyEntry {
+  prepared?: PreparedOutput;
   seq: number;
   epoch: number;
   active: ActivePipeline;
@@ -582,7 +611,7 @@ function sameSpec(a: PipelineSpec, b: PipelineSpec): boolean {
     a.vsr === b.vsr &&
     a.trueHdr === b.trueHdr &&
     a.vfg === b.vfg &&
-    a.ane === b.ane &&
+    a.ane === b.ane && a.paceAne === b.paceAne &&
     a.tier === b.tier &&
     a.fastFp16 === b.fastFp16 &&
     a.inWidth === b.inWidth &&
@@ -593,7 +622,7 @@ function sameSpec(a: PipelineSpec, b: PipelineSpec): boolean {
 }
 
 function sameFeatureShape(a: PipelineSpec, b: PipelineSpec): boolean {
-  return a.vsr === b.vsr && a.trueHdr === b.trueHdr && a.vfg === b.vfg && a.ane === b.ane && a.tier === b.tier && a.fastFp16 === b.fastFp16;
+  return a.vsr === b.vsr && a.trueHdr === b.trueHdr && a.vfg === b.vfg && a.ane === b.ane && a.paceAne === b.paceAne && a.tier === b.tier && a.fastFp16 === b.fastFp16;
 }
 
 function errorMessage(err: unknown): string {
@@ -624,7 +653,15 @@ export class VideoSRSession implements VideoSessionHandle {
   private readonly presentation = new PresentationTracker();
   private readonly effectivePresentation = new PresentationTracker();
   private readonly cadence = new CadenceEstimator();
-  private readonly displayRefresh = new DisplayRefreshEstimator();
+  private displayRefresh = new DisplayRefreshEstimator();
+  private refreshCandidate = new DisplayRefreshEstimator();
+  private refreshDue = 0;
+  private comparing = false;
+  private split = false;
+  private readonly aneJobWindow = new RollingWindow(60);
+  private readonly sourceTimes: number[] = [];
+  private readonly latencyWindow = new RollingWindow(60);
+  private readonly queueWindow = new RollingWindow(60);
   private readonly degrader = new AdaptiveDegrader();
   private readonly telemetryLimiter = new RateLimiter(TELEMETRY_INTERVAL_MS);
 
@@ -642,6 +679,7 @@ export class VideoSRSession implements VideoSessionHandle {
   private gpuGeneration = 0;
   private overlay: CanvasOverlay | null = null;
   private canvasContext: GPUCanvasContext | null = null;
+  private imageSurface: { canvas: OffscreenCanvas; display: ImageBitmapRenderingContext } | null = null;
   private canvasMode: CanvasMode = 'sdr';
   private hdrCanvasRejected = false;
   private ring: FrameRing | null = null;
@@ -702,8 +740,24 @@ export class VideoSRSession implements VideoSessionHandle {
   private aneNextSlot: 0 | 1 | 2 | 3 = 0;
   private aneDisabledReason: string | null = null;
   private aneDrops = 0;
+  private aneSerial = false;
+  private aneStreak = 0;
+  private anePressure: { start: number; frames: number; drops: number; strikes: number } | null = null;
   private aneLastCompleteAtMs = 0;
   private readonly stageAneWindow = new RollingWindow(60);
+
+  // Display-paced ANE sampling (sampleAtRefresh)
+  private aneRaf: number | null = null;
+  private refreshTicks = 0;
+  private refreshSubmits = 0;
+  private refreshStart = 0;
+  private spareTick = false;
+  private doubleClock = false;
+  private lastOutputTick: number | null = null;
+  private lastSeenUs: number | null = null;
+  private denseSourceUntil = 0;
+  private refreshElapsed = 0;
+  private lastAneTimestamp: number | null = null;
 
   private readonly unsubscribers: Array<() => void> = [];
 
@@ -773,10 +827,28 @@ export class VideoSRSession implements VideoSessionHandle {
   onDisplayDynamicRangeChange(isHdr: boolean): void {
     if (this.destroyed || this.displayHdr === isHdr) return;
     this.displayHdr = isHdr;
+    this.cancelRefreshProbeRaf();
     this.displayRefresh.reset();
+    // Invalidating an in-flight job must also advance the ordered display queue.
     this.flushVfg(false);
+    this.flushAne();
     this.syncOverlayAndCanvasMode();
     if (this.video.paused) this.kick();
+  }
+
+  compareSplit(held: boolean): void {
+    if (this.destroyed || this.split === held) return;
+    this.split = held;
+    this.kick();
+  }
+
+  compareOriginal(held: boolean): void {
+    if (this.destroyed || this.comparing === held) return;
+    this.comparing = held;
+    this.flushVfg(true);
+    this.flushAne();
+    if (held) this.overlay?.restoreVideo();
+    else this.kick();
   }
 
   updateSettings(settings: UserSettings): void {
@@ -784,6 +856,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const previous = this.settings;
     this.settings = settings;
 
+    if (settings.qualityLock !== previous.qualityLock) this.degrader.reset();
     // Live zero-rebuild parameter updates
     if (settings.sharpness !== previous.sharpness) {
       this.pipeline?.impl.setSharpness(settings.sharpness);
@@ -807,8 +880,8 @@ export class VideoSRSession implements VideoSessionHandle {
       settings.qualityLevel !== previous.qualityLevel ||
       settings.modelProfile !== previous.modelProfile ||
       settings.fastFp16 !== previous.fastFp16 ||
-      settings.vsrOnAne !== previous.vsrOnAne;
-    if (settings.vsrOnAne !== previous.vsrOnAne) {
+      settings.autoAne !== previous.autoAne || settings.vsrOnAne !== previous.vsrOnAne;
+    if (settings.autoAne !== previous.autoAne || settings.vsrOnAne !== previous.vsrOnAne) {
       // Choosing the backend again is the user's cue to retry the Neural Engine.
       this.aneDisabledReason = null;
       this.flushAne();
@@ -858,6 +931,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.effectivePresentation.reset();
     this.ringDrops = 0;
     this.aneDrops = 0;
+    this.refreshTicks = this.refreshSubmits = this.refreshElapsed = 0;
     this.shotCuts = 0;
     this.lastShotCutAtMs = Number.NEGATIVE_INFINITY;
     this.timing.reset(requestedTier(this.settings));
@@ -908,6 +982,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.releaseGpuResources();
     this.overlay?.destroy();
     this.overlay = null;
+    this.imageSurface = null;
     this.canvasContext = null;
     this.gpu = null;
     if (this.holdsDevice) {
@@ -947,6 +1022,47 @@ export class VideoSRSession implements VideoSessionHandle {
     this.bindDevice(gpu);
   }
 
+  private createOverlay(upscaleActive: boolean): CanvasOverlay {
+    return new CanvasOverlay(this.video, {
+      env: this.services.overlayEnvironment,
+      upscaleActive,
+      onLayout: () => {
+        if (!this.video.paused) return;
+        this.pendingStill = true;
+        queueMicrotask(() => this.retryStill());
+      },
+    });
+  }
+
+  // A canvas cannot switch context types once bound. Replace the overlay only at
+  // a pipeline boundary, after releasing all images owned by the previous queue.
+  private syncOutputSurface(spec: PipelineSpec, gpu: GpuContext): void {
+    const useImages = spec.paceAne && !spec.trueHdr && !spec.vfg &&
+      typeof OffscreenCanvas !== 'undefined' && typeof ImageBitmapRenderingContext !== 'undefined' &&
+      typeof OffscreenCanvas.prototype.transferToImageBitmap === 'function';
+    if (useImages === !!this.imageSurface) {
+      const canvas = this.imageSurface?.canvas;
+      if (canvas && (canvas.width !== spec.outWidth || canvas.height !== spec.outHeight)) {
+        canvas.width = spec.outWidth;
+        canvas.height = spec.outHeight;
+      }
+      return;
+    }
+    const offscreen = useImages ? new OffscreenCanvas(spec.outWidth, spec.outHeight) : null;
+    const context = offscreen?.getContext('webgpu');
+    if (offscreen && !context) return;
+    this.canvasContext?.unconfigure();
+    this.overlay?.destroy();
+    this.overlay = this.createOverlay(spec.vsr);
+    const display = offscreen && this.overlay.canvas.getContext('bitmaprenderer');
+    this.imageSurface = offscreen && display ? { canvas: offscreen, display } : null;
+    const ctx = this.imageSurface ? context : this.overlay.canvas.getContext('webgpu');
+    if (!ctx) throw new Error('the output surface has no WebGPU context');
+    this.canvasContext = ctx;
+    const configured = configureCanvas(ctx, gpu, this.canvasMode, GPUTextureUsage.COPY_DST);
+    if (this.canvasMode === 'hdr' && configured.format !== 'rgba16float') throw new Error('HDR surface unavailable');
+  }
+
   /** (Re)creates everything that belongs to one GPUDevice; the overlay and canvas are kept. */
   private bindDevice(gpu: GpuContext): void {
     try {
@@ -955,15 +1071,7 @@ export class VideoSRSession implements VideoSessionHandle {
       this.gpuGeneration++;
       const initial = this.desiredFeatures(this.video.videoWidth, this.video.videoHeight);
       if (!this.overlay) {
-        this.overlay = new CanvasOverlay(this.video, {
-          env: this.services.overlayEnvironment,
-          upscaleActive: initial.vsr,
-          onLayout: () => {
-            if (!this.video.paused) return;
-            this.pendingStill = true;
-            queueMicrotask(() => this.retryStill());
-          },
-        });
+        this.overlay = this.createOverlay(initial.vsr);
       } else {
         this.overlay.setUpscaleActive(initial.vsr);
       }
@@ -974,7 +1082,7 @@ export class VideoSRSession implements VideoSessionHandle {
         this.canvasContext = ctx;
       }
       const mode: CanvasMode = initial.trueHdr ? 'hdr' : 'sdr';
-      const configured = configureCanvas(this.canvasContext, gpu, mode);
+      const configured = configureCanvas(this.canvasContext, gpu, mode, GPUTextureUsage.COPY_DST);
       this.canvasMode = configured.format === 'rgba16float' ? 'hdr' : 'sdr';
       if (mode === 'hdr' && this.canvasMode !== 'hdr') this.hdrCanvasRejected = true;
       this.ring = new FrameRing(gpu.device, gpu.hasTimestamps, {
@@ -1026,7 +1134,9 @@ export class VideoSRSession implements VideoSessionHandle {
   /** The Neural Engine backend runs the VSR U-Net body (with or without VFG/TrueHDR) unless latched off. */
   private wantsAne(desired: ComposedFeatures): boolean {
     return (
-      this.settings.vsrOnAne &&
+      (this.settings.autoAne
+        ? this.settings.qualityLevel > 1 || desired.trueHdr || desired.vfg
+        : this.settings.vsrOnAne) &&
       desired.vsr &&
       this.aneDisabledReason === null &&
       this.services.aneNetwork != null &&
@@ -1035,12 +1145,12 @@ export class VideoSRSession implements VideoSessionHandle {
   }
 
   private hasActiveDebanding(): boolean {
-    return Boolean(this.pipeline?.trueHdr && this.settings.trueHdrDebanding);
+    return !this.settings.qualityLock && Boolean(this.pipeline?.trueHdr && this.settings.trueHdrDebanding);
   }
 
   private syncRingCapacity(vfgActive: boolean): void {
     if (!this.gpu || !this.ring) return;
-    const wantedSlots = vfgActive ? VFG_RING_SLOTS : RING_SLOTS;
+    const wantedSlots = vfgActive || this.pipeline?.paceAne ? VFG_RING_SLOTS : RING_SLOTS;
     if (this.ring.size === wantedSlots) return;
     const oldRing = this.ring;
     this.ring = new FrameRing(this.gpu.device, this.gpu.hasTimestamps, {
@@ -1072,7 +1182,7 @@ export class VideoSRSession implements VideoSessionHandle {
     this.flushVfg(false);
     this.flushAne();
     this.overlay.prepareCanvasModeChange();
-    const configured = configureCanvas(this.canvasContext, this.gpu, mode);
+    const configured = configureCanvas(this.canvasContext, this.gpu, mode, GPUTextureUsage.COPY_DST);
     this.canvasMode = configured.format === 'rgba16float' ? 'hdr' : 'sdr';
     if (mode === 'hdr' && this.canvasMode !== 'hdr') this.hdrCanvasRejected = true;
     return true;
@@ -1111,7 +1221,63 @@ export class VideoSRSession implements VideoSessionHandle {
     this.rvfcHandle = this.video.requestVideoFrameCallback(this.onVideoFrame);
   }
 
+  // At 2x Chrome can expose a new decoded frame at vsync without delivering
+  // rVFC. Keep rVFC for cadence diagnostics, and sample at display cadence.
+  private sampleAtRefresh(): boolean {
+    return !!this.pipeline?.ane && !this.pipeline.vfg && this.video.playbackRate >= 1.75 &&
+      !this.video.paused && !this.video.seeking && !this.services.isDocumentHidden() && this.canRender();
+  }
+
+  private readonly onAneRefresh = (now: number): void => {
+    this.aneRaf = null;
+    if (!this.sampleAtRefresh()) return;
+    this.aneRaf = this.services.requestAnimationFrame(this.onAneRefresh);
+    // Several predictions can resolve in the same compositor interval. Only
+    // submit one canvas update per refresh, keeping the other results in FIFO.
+    if (this.refreshStart) {
+      this.refreshTicks++;
+      this.refreshElapsed += now - this.refreshStart;
+    }
+    // The ANE clock replaces the short rAF probe. Keep sampling it even when
+    // rVFC slows down or a window moves between screens without a resize.
+    const interval = this.displayRefresh.record(now);
+    const hz = interval === null ? 0 : 1000 / interval;
+    // Hysteresis avoids toggling the divider on a noisy refresh estimate.
+    // If a scheduled tick is lost, re-anchor on the next available one.
+    // The midpoint between one and two ticks prevents an 8 ms catch-up.
+    this.doubleClock = this.video.playbackRate === 2 &&
+      (this.doubleClock ? hz >= 110 && hz <= 130 : hz >= 116 && hz <= 124);
+    this.spareTick = this.doubleClock && this.lastOutputTick !== null &&
+      now - this.lastOutputTick < 1.5 * (interval as number);
+    this.refreshStart = now;
+    if (!this.spareTick) {
+      this.lastOutputTick = now;
+      // The SDR head usually needs two 60 Hz intervals. Keep early results
+      // queued so a fast prediction cannot advance the cadence by a frame.
+      const buffer = this.imageSurface && (this.doubleClock || (hz >= 58 && hz <= 62));
+      this.drainAneReady(1, buffer ? now - 27 : Infinity);
+    }
+    this.pumpAne();
+    // Dense sources cannot use the extra tick. Probe again after 500 ms so
+    // transitions to a lower source rate are picked up without extra rVFC work.
+    if (this.spareTick && now < this.denseSourceUntil) return;
+    this.renderFrame(now);
+  };
+
+  private cancelAneRefresh(): void {
+    if (this.aneRaf !== null) this.services.cancelAnimationFrame(this.aneRaf);
+    this.aneRaf = null;
+    this.lastAneTimestamp = null;
+    this.lastSeenUs = null;
+    this.denseSourceUntil = 0;
+    this.spareTick = false;
+    this.doubleClock = false;
+    this.lastOutputTick = null;
+    this.refreshStart = 0;
+  }
+
   private cancelLoop(): void {
+    this.cancelAneRefresh();
     if (this.rvfcHandle === null) return;
     this.video.cancelVideoFrameCallback(this.rvfcHandle);
     this.rvfcHandle = null;
@@ -1129,18 +1295,26 @@ export class VideoSRSession implements VideoSessionHandle {
   }
 
   private probeDisplayRefreshIfNeeded(): void {
-    if (this.displayRefresh.sampleCount >= 4 || this.refreshProbeRafHandle !== null || this.destroyed) return;
+    if (this.refreshProbeRafHandle !== null || this.destroyed || this.services.now() < this.refreshDue) return;
     this.refreshProbeRafHandle = this.services.requestAnimationFrame((ts) => {
       this.refreshProbeRafHandle = null;
-      if (this.destroyed || this.services.isDocumentHidden()) return;
-      this.displayRefresh.record(ts);
-      if (this.displayRefresh.sampleCount < 4 && this.settings.vfgEnabled && !this.video.paused) {
+      if (this.destroyed || this.services.isDocumentHidden() || this.video.paused) return;
+      // Keep the previous estimate live until a complete new burst is available.
+      const probe = this.displayRefresh.sampleCount < 4 ? this.displayRefresh : this.refreshCandidate;
+      probe.record(ts);
+      if (probe.sampleCount < 4) {
         this.probeDisplayRefreshIfNeeded();
+        return;
       }
+      this.displayRefresh = probe;
+      this.refreshCandidate = new DisplayRefreshEstimator();
+      this.refreshDue = this.services.now() + 3000;
     });
   }
 
   private cancelRefreshProbeRaf(): void {
+    this.refreshDue = 0;
+    this.refreshCandidate.reset();
     if (this.refreshProbeRafHandle === null) return;
     this.services.cancelAnimationFrame(this.refreshProbeRafHandle);
     this.refreshProbeRafHandle = null;
@@ -1174,9 +1348,14 @@ export class VideoSRSession implements VideoSessionHandle {
 
   /** Discards waiting Neural Engine frame(s) and invalidates any in-flight results. */
   private flushAne(): void {
+    this.cancelAneRefresh();
     this.aneEpoch++;
+    this.anePressure = null;
+    this.aneSerial = false;
+    this.aneStreak = 0;
     this.anePending = null;
     for (const ready of this.aneReadyToPresent.splice(0)) {
+      discardOutput(ready.prepared);
       if (this.aneInFlight[ready.d3Slot]?.seq === ready.seq) {
         this.aneInFlight[ready.d3Slot] = null;
       }
@@ -1203,6 +1382,13 @@ export class VideoSRSession implements VideoSessionHandle {
       playbackRate: this.video.playbackRate,
     });
     this.ensureLoop();
+    if (this.sampleAtRefresh()) {
+      if (this.aneRaf === null) {
+        this.cancelRefreshProbeRaf();
+        this.aneRaf = this.services.requestAnimationFrame(this.onAneRefresh);
+      }
+      return;
+    }
     this.renderFrame(now, cadUpdate);
   };
 
@@ -1226,6 +1412,9 @@ export class VideoSRSession implements VideoSessionHandle {
 
   private readonly onVfgFlushEvent = (): void => {
     this.flushVfg(true);
+    this.flushAne();
+    this.degrader.reset();
+    this.latencyWindow.clear();
   };
 
   private readonly onVisibilityChange = (): void => {
@@ -1253,7 +1442,7 @@ export class VideoSRSession implements VideoSessionHandle {
 
   /** Processes the video's current frame (rVFC callback, still frame, or after a pipeline swap). */
   private renderFrame(frameNow?: number, cadUpdate?: CadenceUpdate): void {
-    if (!this.canRender() || this.video.readyState < HAVE_CURRENT_DATA) return;
+    if (this.comparing || !this.canRender() || this.video.readyState < HAVE_CURRENT_DATA) return;
     if (this.services.isDocumentHidden()) return;
     if (this.video.mediaKeys || (this.video as HTMLVideoElement & { webkitKeys?: unknown }).webkitKeys != null) {
       this.onDrmEvent();
@@ -1262,6 +1451,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const overlay = this.overlay as CanvasOverlay;
     const ring = this.ring as FrameRing;
     const now = frameNow ?? this.services.now();
+    if (!this.video.paused && this.aneRaf === null) this.probeDisplayRefreshIfNeeded();
     if (!overlay.isMounted) {
       this.lastOverlaySync = now;
       overlay.reattach();
@@ -1344,11 +1534,18 @@ export class VideoSRSession implements VideoSessionHandle {
       const wanted = requestedTier(this.settings);
       const wantedFastFp16 = this.settings.fastFp16;
       const wantedAne = this.wantsAne(desired);
+      if (desired.vsr && !this.settings.autoAne && this.settings.vsrOnAne && !wantedAne) {
+        ring.abandon(slot);
+        slotHeld = false;
+        this.fail(new Error('Manual ANE unavailable. Check WebNN or select WebGPU.'));
+        return;
+      }
       const wantedSpec: PipelineSpec = {
         vsr: desired.vsr,
         trueHdr: desired.trueHdr,
         vfg: desired.vfg,
         ane: wantedAne,
+        paceAne: wantedAne && !desired.vfg && this.video.playbackRate >= 1.75,
         tier: wanted,
         fastFp16: wantedFastFp16,
         inWidth,
@@ -1376,7 +1573,7 @@ export class VideoSRSession implements VideoSessionHandle {
         this.requestPipeline(wantedSpec);
         return;
       }
-      if (active.tier !== wanted || active.fastFp16 !== wantedFastFp16) {
+      if (active.tier !== wanted || active.fastFp16 !== wantedFastFp16 || active.paceAne !== wantedSpec.paceAne) {
         // Quality or precision mode change: build the new pipeline while the current one keeps drawing.
         this.requestPipeline(wantedSpec);
       }
@@ -1384,7 +1581,19 @@ export class VideoSRSession implements VideoSessionHandle {
       slotHeld = false;
       if (active.ane && active.impl.ane && !active.vfg) {
         this.vfgStatus = 'off';
-        this.ingestAne(frame, slot, active);
+        if (this.aneRaf !== null && Number.isFinite(frame.timestamp)) {
+          // On the spare tick admit 30 fps input (33 ms apart), but avoid
+          // queueing both frames of a 60 fps source playing at double speed.
+          const deltaUs = this.lastSeenUs === null ? Infinity : frame.timestamp - this.lastSeenUs;
+          this.lastSeenUs = frame.timestamp;
+          if (deltaUs > 0 && deltaUs < 24_000) this.denseSourceUntil = now + 500;
+          if (frame.timestamp === this.lastAneTimestamp || (this.spareTick && now < this.denseSourceUntil)) {
+            ring.abandon(slot);
+            return;
+          }
+          this.lastAneTimestamp = frame.timestamp;
+        }
+        this.ingestAne(frame, slot, active, now);
       } else if (active.ane && active.impl.ane && active.vfg) {
         this.encodeAndSubmitVfgAne(frame, slot, active, now, cadUpdate);
       } else if (!active.vfg) {
@@ -1414,7 +1623,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const generation = this.gpuGeneration;
     const presentationEpoch = (this.overlay as CanvasOverlay).presentationEpoch;
     const token = ++this.frameToken;
-    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false };
+    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: now };
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
     let submitted = false;
@@ -1426,6 +1635,7 @@ export class VideoSRSession implements VideoSessionHandle {
       if (active.vsr) writtenStages.push(STAGE_VSR);
       if (active.trueHdr) writtenStages.push(STAGE_TRUEHDR);
       active.impl.encodeDirect(encoder, external, view, {
+        split: this.split,
         timestampWrites: (stage) => slot.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
       });
       ring.encodeResolve(encoder, slot, { writtenStages });
@@ -1454,6 +1664,15 @@ export class VideoSRSession implements VideoSessionHandle {
     return Math.max(1, Math.min(3, ane.maxConcurrency?.() ?? 1));
   }
 
+  // A prepared result holds a tensor slot for FIFO presentation but no longer
+  // occupies WebNN. Keep the third slot available for pre-packing and display.
+  private predictionLimit(active: ActivePipeline, ane: SessionAneStage): number {
+    const slots = this.aneMaxConcurrency(ane);
+    if (!active.vfg && this.aneSerial) return 1;
+    return active.paceAne && !active.trueHdr && !active.vfg && modelSizeOf(active.tier) === 'medium' &&
+      !active.impl.id.includes('-coreml-') ? Math.min(2, slots) : slots;
+  }
+
   private aneRealD3Slot(source: 0 | 1, maxInFlight: number): 0 | 2 {
     return maxInFlight >= 3 && source === 1 ? 2 : 0;
   }
@@ -1473,16 +1692,54 @@ export class VideoSRSession implements VideoSessionHandle {
   private recordAneDuration(startedAt: number): void {
     const finishedAt = this.services.now();
     const effectiveStart = Math.max(startedAt, this.aneLastCompleteAtMs);
+    this.aneJobWindow.push(Math.max(0, finishedAt - startedAt));
     this.stageAneWindow.push(Math.max(0, finishedAt - effectiveStart));
     if (finishedAt > this.aneLastCompleteAtMs) this.aneLastCompleteAtMs = finishedAt;
   }
 
+  // Under severe WebNN stalls, stop filling the device queue with old frames.
+  // Keep all physical source slots addressable until existing jobs drain.
+  private observeRealAneJob(ms: number): void {
+    if (this.aneSerial) {
+      this.aneStreak = ms < 45 ? this.aneStreak + 1 : 0;
+      if (this.aneStreak >= 6) {
+        this.aneSerial = false;
+        this.aneStreak = 0;
+      }
+    } else {
+      this.aneStreak = ms > 120 ? this.aneStreak + 1 : 0;
+      if (this.aneStreak >= 2) {
+        this.aneSerial = true;
+        this.aneStreak = 0;
+      }
+    }
+  }
+
+  private aneQueueBlocked(): boolean {
+    return this.aneSerial && this.aneInFlight.some(job => job !== null);
+  }
+
+  // Count replaced real frames only. Browser callback gaps and optional midpoints
+  // are not evidence that the network is saturated. Ignore a single warm-up burst.
+  private checkAnePressure(now: number, dropped: boolean): void {
+    if (!this.settings.autoAne || this.video.paused) return;
+    const w = this.anePressure ??= { start: now, frames: 0, drops: 0, strikes: 0 };
+    w.frames++;
+    if (dropped) w.drops++;
+    const elapsed = now - w.start;
+    if (elapsed < 1000) return;
+    const overloaded = elapsed < 1500 && w.frames >= 12 && w.drops * 4 >= w.frames;
+    const strikes = overloaded ? w.strikes + 1 : 0;
+    this.anePressure = { start: now, frames: 0, drops: 0, strikes };
+    if (strikes >= 2) this.aneFallback('Auto: sustained ANE queue overload');
+  }
+
   /**
    * Copies the frame into a free source slot (so the VideoFrame closes synchronously) and queues
-   * it for depth-3 pipelined ANE execution. Fuses `fold_pack` into the ingest encoder whenever a
+   * it for pipelined ANE execution. Fuses `fold_pack` into the ingest encoder whenever a
    * pipeline slot is free so GPU→CPU readback starts immediately.
    */
-  private ingestAne(frame: VideoFrame, ringSlot: FrameSlot, active: ActivePipeline): void {
+  private ingestAne(frame: VideoFrame, ringSlot: FrameSlot, active: ActivePipeline, now: number): void {
     const ring = this.ring as FrameRing;
     ring.abandon(ringSlot);
     const device = (this.gpu as GpuContext).device;
@@ -1500,7 +1757,7 @@ export class VideoSRSession implements VideoSessionHandle {
       }
     }
     let freeD3Slot: AnePipeSlot | null = null;
-    if (this.anePending === null) {
+    if (this.anePending === null && !this.aneQueueBlocked()) {
       for (let i = 0; i < maxInFlight; i++) {
         if (this.aneInFlight[i as AnePipeSlot] === null) {
           freeD3Slot = i as AnePipeSlot;
@@ -1514,6 +1771,7 @@ export class VideoSRSession implements VideoSessionHandle {
     try {
       const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
       const encoder = device.createCommandEncoder({ label: 'webgpu-vsr-ane-ingest' });
+      this.sourceTimes[target] = now;
       ane.ingest(encoder, external, target);
       if (fuseFoldPack) ane.encodeFoldPack!(encoder, target, freeD3Slot!);
       device.queue.submit([encoder.finish()]);
@@ -1536,11 +1794,12 @@ export class VideoSRSession implements VideoSessionHandle {
     this.aneNextSlot = ((target + 1) % slotCount) as 0 | 1 | 2 | 3;
     this.pendingStill = false;
     this.pumpAne();
+    this.checkAnePressure(now, dropped);
   }
 
   /** Launches waiting VFG-OFF frame onto a free ANE pipeline slot (up to depth 3). */
   private pumpAne(): void {
-    if (!this.anePending) return;
+    if (!this.anePending || this.aneQueueBlocked()) return;
     const job = this.anePending;
     const active = job.active;
     if (job.epoch !== this.aneEpoch || active !== this.pipeline || !active.impl.ane || !this.canRender()) {
@@ -1549,6 +1808,12 @@ export class VideoSRSession implements VideoSessionHandle {
     }
     const ane = active.impl.ane;
     const maxInFlight = this.aneMaxConcurrency(ane);
+    const limit = this.predictionLimit(active, ane);
+    if (limit < maxInFlight) {
+      let predicting = -this.aneReadyToPresent.length;
+      for (const held of this.aneInFlight) if (held) predicting++;
+      if (predicting >= limit) return;
+    }
     let d3Slot: AnePipeSlot | null = null;
     let preEncoded = false;
     if (job.preEncodedSlot !== undefined && job.preEncodedSlot < maxInFlight && this.aneInFlight[job.preEncodedSlot] === null) {
@@ -1578,11 +1843,13 @@ export class VideoSRSession implements VideoSessionHandle {
           await (preEncoded ? ane.runNetwork(job.slot, d3Slot, true) : ane.runNetwork(job.slot, d3Slot));
           if (stale()) return;
           this.recordAneDuration(startedAt);
+          if (!active.impl.id.includes('-coreml-')) this.observeRealAneJob(this.aneLastCompleteAtMs - startedAt);
         }
         if (stale()) return;
-        this.aneReadyToPresent.push({ seq, epoch, active, slot: job.slot, d3Slot });
+        const prepared = this.prepareAneOutput(active, ane, job.slot, d3Slot);
+        this.aneReadyToPresent.push({ seq, epoch, active, slot: job.slot, d3Slot, prepared });
         heldForReorder = true;
-        this.drainAneReady();
+        if (this.aneRaf === null) this.drainAneReady();
       } catch (err) {
         if (!stale()) this.aneFallback(errorMessage(err));
       } finally {
@@ -1594,17 +1861,102 @@ export class VideoSRSession implements VideoSessionHandle {
     })();
   }
 
+  // Submit the SDR head and start its GPU completion fence immediately. A
+  // subsequent prediction must not extend the wait for this frame's timing.
+  private prepareAneOutput(active: ActivePipeline, ane: SessionAneStage, source: AneSourceSlot,
+    d3Slot: AnePipeSlot): PreparedOutput | undefined {
+    if (!active.paceAne || active.trueHdr || this.aneRaf === null || !ane.stagingTexture || !this.ring || !this.gpu) return;
+    const ring = this.ring;
+    const slot = ring.acquire();
+    if (!slot) return;
+    const device = this.gpu.device;
+    const generation = this.gpuGeneration;
+    const surface = this.imageSurface;
+    const epoch = (this.overlay as CanvasOverlay).presentationEpoch;
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation');
+    let submitted: Promise<FrameTiming> | undefined;
+    let image: ImageBitmap | undefined;
+    let checked: Promise<FrameTiming | null>;
+    try {
+      const target = surface ? (this.canvasContext as GPUCanvasContext).getCurrentTexture() : ane.stagingTexture(d3Slot);
+      const encoder = device.createCommandEncoder({ label: 'vsr-prepare-output' });
+      ane.encodePresent(encoder, source, target.createView(), {
+        split: this.split,
+        timestampWrites: () => slot.timestampWritesFor(STAGE_VSR),
+      }, d3Slot);
+      ring.encodeResolve(encoder, slot, { writtenStages: [STAGE_VSR] });
+      if (surface) {
+        submitted = ring.submit(slot, [encoder.finish()]);
+        ane.presented?.(d3Slot);
+        image = surface.canvas.transferToImageBitmap();
+      } else {
+        // A texture still needs a swapchain copy. Retain the query until then.
+        device.queue.submit([encoder.finish()]);
+        ane.presented?.(d3Slot);
+        return { texture: target, ring, slot };
+      }
+    } catch (error) {
+      if (!submitted) ring.abandon(slot);
+      throw error;
+    } finally {
+      // Observe rejections even when seeking discards the image before display.
+      const fail = (err: unknown): null => {
+        if (!this.destroyed && generation === this.gpuGeneration && this.pipeline === active) {
+          this.fail(new Error(`VSR output preparation failed: ${errorMessage(err)}`));
+        }
+        return null;
+      };
+      checked = Promise.all([device.popErrorScope(), device.popErrorScope(), submitted]).then(
+        ([validation, memory, timing]) => {
+          const error = validation ?? memory;
+          return error ? fail(error.message) : timing ?? null;
+        }, fail,
+      );
+    }
+    return { image, epoch, timing: checked };
+  }
+
+  private presentImage(active: ActivePipeline, source: AneSourceSlot, prepared: PreparedImage): void {
+    const overlay = this.overlay;
+    if (!this.imageSurface || !overlay || overlay.presentationEpoch !== prepared.epoch) {
+      prepared.image.close();
+      return;
+    }
+    try {
+      this.imageSurface.display.transferFromImageBitmap(prepared.image);
+    } catch (err) {
+      prepared.image.close();
+      this.fail(err);
+      return;
+    }
+    const generation = this.gpuGeneration;
+    const token = ++this.frameToken;
+    const completion: CompletedFrame = {
+      token, presentationEpoch: prepared.epoch, validated: false, presented: false,
+      realStartedAt: typeof source === 'number' ? this.sourceTimes[source] : undefined,
+    };
+    active.firstToken ??= token;
+    if (this.aneRaf !== null) this.refreshSubmits++;
+    this.effectivePresentation.record(this.services.now());
+    void prepared.timing.then(timing => {
+      if (!timing || this.destroyed || generation !== this.gpuGeneration || this.pipeline !== active) return;
+      this.onFrameValidated(generation, completion, active, true, null);
+      this.onFrameDone(completion, generation, active, timing, false);
+    });
+  }
+
   /** Presents completed VFG-OFF ANE frames in strict FIFO issue order and frees their pipeline slots. */
-  private drainAneReady(): void {
-    while (this.aneReadyToPresent.length > 0) {
+  private drainAneReady(limit = Infinity, latestSourceTime = Infinity): void {
+    while (this.aneReadyToPresent.length > 0 && limit-- > 0) {
       const idx = this.aneReadyToPresent.findIndex((e) => e.seq === this.aneNextPresentSeq);
-      if (idx === -1) return;
+      if (idx === -1 || this.sourceTimes[this.aneReadyToPresent[idx].slot] > latestSourceTime) return;
       const entry = this.aneReadyToPresent.splice(idx, 1)[0]!;
       this.aneNextPresentSeq++;
       const active = entry.active;
       if (entry.epoch === this.aneEpoch && this.pipeline === active && active.impl.ane && this.canRender()) {
-        this.presentAne(active, active.impl.ane, entry.slot, entry.d3Slot);
-      }
+        this.presentAne(active, active.impl.ane, entry.slot, entry.d3Slot, false, false, entry.prepared);
+      } else discardOutput(entry.prepared);
       if (this.aneInFlight[entry.d3Slot]?.seq === entry.seq) {
         this.aneInFlight[entry.d3Slot] = null;
       }
@@ -1619,9 +1971,14 @@ export class VideoSRSession implements VideoSessionHandle {
     d3Slot: AnePipeSlot = 0,
     isInterpolated = false,
     skipDeband = false,
+    prepared?: PreparedOutput,
   ): void {
-    const ring = this.ring as FrameRing;
-    const ringSlot = ring.acquire();
+    if (prepared && 'image' in prepared) {
+      this.presentImage(active, source, prepared);
+      return;
+    }
+    const ring = prepared?.ring ?? (this.ring as FrameRing);
+    const ringSlot = prepared?.slot ?? ring.acquire();
     if (!ringSlot) {
       this.ringDrops++;
       if (active.vfg) {
@@ -1633,31 +1990,36 @@ export class VideoSRSession implements VideoSessionHandle {
     const generation = this.gpuGeneration;
     const presentationEpoch = (this.overlay as CanvasOverlay).presentationEpoch;
     const token = ++this.frameToken;
-    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false };
+    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: typeof source === 'number' ? this.sourceTimes[source] : undefined };
     const now = this.services.now();
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
     let submitted = false;
     try {
-      const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
+      const target = (this.canvasContext as GPUCanvasContext).getCurrentTexture();
       const encoder = device.createCommandEncoder({
         label: isInterpolated ? 'webgpu-vfg-ane-present-interp' : 'webgpu-vsr-ane-present',
       });
-      const writtenStages: number[] = [STAGE_VSR];
-      if (active.trueHdr) writtenStages.push(STAGE_TRUEHDR);
-      ane.encodePresent(
-        encoder,
-        source,
-        view,
-        {
+      if (prepared) {
+        encoder.copyTextureToTexture({ texture: prepared.texture }, { texture: target }, [active.outWidth, active.outHeight]);
+      } else {
+        ane.encodePresent(encoder, source, target.createView(), {
+          split: this.split,
           skipDeband,
           timestampWrites: (stage) => ringSlot.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
-        },
-        d3Slot,
-      );
-      ring.encodeResolve(encoder, ringSlot, { writtenStages });
+        }, d3Slot);
+        const writtenStages = active.trueHdr ? [STAGE_VSR, STAGE_TRUEHDR] : [STAGE_VSR];
+        ring.encodeResolve(encoder, ringSlot, { writtenStages });
+      }
       const done = ring.submit(ringSlot, [encoder.finish()]);
       submitted = true;
+      if (!prepared) {
+        ane.presented?.(d3Slot);
+        // Stills and the very first frame have no pacing callback yet.
+        const surface = this.imageSurface;
+        if (surface) surface.display.transferFromImageBitmap(surface.canvas.transferToImageBitmap());
+      }
+      if (this.aneRaf !== null) this.refreshSubmits++;
       if (active.firstToken === null) active.firstToken = token;
       this.effectivePresentation.record(now);
       done.then(
@@ -1691,7 +2053,7 @@ export class VideoSRSession implements VideoSessionHandle {
     frame: VideoFrame,
     slotA: FrameSlot,
     active: ActivePipeline,
-    _now: number,
+    now: number,
     cadUpdate?: CadenceUpdate,
   ): void {
     const gpu = this.gpu as GpuContext;
@@ -1701,8 +2063,6 @@ export class VideoSRSession implements VideoSessionHandle {
     const ane = active.impl.ane as SessionAneStage;
     const maxInFlight = this.aneMaxConcurrency(ane);
     const canFuseFoldPack = ane.needsNetwork() && typeof ane.encodeFoldPack === 'function';
-
-    if (!this.video.paused) this.probeDisplayRefreshIfNeeded();
 
     const isStill = this.video.paused || !cadUpdate;
     const bypass: CadenceBypassReason = isStill
@@ -1759,6 +2119,7 @@ export class VideoSRSession implements VideoSessionHandle {
       try {
         const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
         const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ane-ingest-direct' });
+        this.sourceTimes[target] = now;
         active.impl.encodeIngest!(encoder, external, target);
         if (fuseDirect) ane.encodeFoldPack!(encoder, target, targetD3);
         device.queue.submit([encoder.finish()]);
@@ -1876,6 +2237,7 @@ export class VideoSRSession implements VideoSessionHandle {
       try {
         const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
         const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ane-ingest-interp' });
+        this.sourceTimes[currSlot] = now;
         active.impl.encodeIngest!(encoder, external, currSlot);
         active.impl.encodeInterpolate!(encoder, prevSlot, currSlot, {
           t: 0.5,
@@ -1915,6 +2277,7 @@ export class VideoSRSession implements VideoSessionHandle {
       try {
         const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
         const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ane-ingest-only' });
+        this.sourceTimes[currSlot] = now;
         active.impl.encodeIngest!(encoder, external, currSlot);
         if (fusePrevReal) ane.encodeFoldPack!(encoder, prevSlot, prevD3);
         if (fuseCurrPrefetch) ane.encodeFoldPack!(encoder, currSlot, currD3);
@@ -2025,6 +2388,7 @@ export class VideoSRSession implements VideoSessionHandle {
       this.aneVfgMidpoint = null;
       if (missedByAne && !this.video.paused) {
         this.aneDrops++;
+        if (this.settings.qualityLock) this.degrader.record(this.services.now(), { missedMidpoint: true }, false);
       }
     }
     const presentNow = this.services.now();
@@ -2080,6 +2444,15 @@ export class VideoSRSession implements VideoSessionHandle {
     const canStartInterp = (): boolean => {
       const job = this.aneVfgPendingInterp;
       if (!job) return false;
+      // An older job may have waited behind slot 1 past its paired real frame.
+      // Never spend ANE time on a midpoint that cannot be presented anymore.
+      const mid = this.aneVfgMidpoint;
+      if (job.vfgInterpEpoch < this.aneVfgLastRealEpoch ||
+          (job.vfgInterpEpoch === this.aneVfgLastRealEpoch &&
+            (!mid || mid.consumed || this.services.now() > mid.targetMidMs + MIDPOINT_WAIT_RATIO * mid.dtMs))) {
+        this.aneVfgPendingInterp = null;
+        return false;
+      }
       if (this.aneInFlight[1] !== null) return false;
       // Protect d3[1] while an unconsumed ready midpoint from an earlier epoch waits for its rAF,
       // or while a completed interp waits for its paired real frame to present.
@@ -2237,6 +2610,7 @@ export class VideoSRSession implements VideoSessionHandle {
       this.aneVfgMidpoint = null;
       if (!mid.aneReady) {
         this.aneDrops++;
+        if (this.settings.qualityLock) this.degrader.record(now, { missedMidpoint: true }, false);
       } else {
         this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
       }
@@ -2250,6 +2624,7 @@ export class VideoSRSession implements VideoSessionHandle {
         mid.consumed = true;
         this.aneVfgMidpoint = null;
         this.aneDrops++;
+        if (this.settings.qualityLock) this.degrader.record(now, { missedMidpoint: true }, false);
         this.pumpAneVfg();
       }
       return;
@@ -2264,6 +2639,10 @@ export class VideoSRSession implements VideoSessionHandle {
   /** Latches the WebGPU backend for this session only on hard ANE unavailability/runtime error. */
   private aneFallback(reason: string): void {
     if (this.destroyed || this.aneDisabledReason !== null) return;
+    if (!this.settings.autoAne) {
+      this.fail(new Error(`Manual ANE unavailable. Select WebGPU or retry ANE. ${reason}`));
+      return;
+    }
     this.aneDisabledReason = reason.length > 160 ? `${reason.slice(0, 157)}...` : reason;
     console.warn(`${LOG_PREFIX} Neural Engine backend off, using WebGPU: ${reason}`);
     this.flushAne();
@@ -2286,8 +2665,6 @@ export class VideoSRSession implements VideoSessionHandle {
     const device = gpu.device;
     const generation = this.gpuGeneration;
     const presentationEpoch = (this.overlay as CanvasOverlay).presentationEpoch;
-
-    if (!this.video.paused) this.probeDisplayRefreshIfNeeded();
 
     const isStill = this.video.paused || !cadUpdate;
     const bypass: CadenceBypassReason = isStill
@@ -2314,6 +2691,7 @@ export class VideoSRSession implements VideoSessionHandle {
 
     const writtenPresentStages = this.presentStageIndices(active);
     const presentOpts: ComposedPresentOptions = {
+      split: this.split,
       timestampWrites: (stage) => slotA.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
       blitTimestampWrites: !active.vsr && !active.trueHdr ? slotA.timestampWritesFor(STAGE_VFG) : undefined,
     };
@@ -2322,7 +2700,7 @@ export class VideoSRSession implements VideoSessionHandle {
     // Ingest I_N to slot[0] and present slot[0] directly (zero blank startup, zero lookahead lag).
     if (this.vfgPhase === 'idle' || hardBypass) {
       const token = ++this.frameToken;
-      const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false };
+      const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: now };
       device.pushErrorScope('out-of-memory');
       device.pushErrorScope('validation');
       let submitted = false;
@@ -2330,6 +2708,7 @@ export class VideoSRSession implements VideoSessionHandle {
         const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
         const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
         const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-direct-slot0' });
+        this.sourceTimes[0] = now;
         active.impl.encodeIngest!(encoder, external, 0);
         active.impl.encodePresentSlot!(encoder, 0, view, presentOpts);
         ring.encodeResolve(encoder, slotA, { writtenStages: writtenPresentStages });
@@ -2371,7 +2750,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const prevSlot = this.vfgPrevSlot;
     const currSlot = this.vfgNextSlot;
     const token = ++this.frameToken;
-    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false };
+    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: this.sourceTimes[prevSlot] };
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
     let submittedA = false;
@@ -2379,6 +2758,7 @@ export class VideoSRSession implements VideoSessionHandle {
       const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
       const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
       const encoderA = device.createCommandEncoder({ label: 'webgpu-vfg-present-real' });
+      this.sourceTimes[currSlot] = now;
       active.impl.encodeIngest!(encoderA, external, currSlot);
       active.impl.encodePresentSlot!(encoderA, prevSlot, view, presentOpts);
       ring.encodeResolve(encoderA, slotA, { writtenStages: writtenPresentStages });
@@ -2529,6 +2909,7 @@ export class VideoSRSession implements VideoSessionHandle {
       const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
       const encoderC = device.createCommandEncoder({ label: 'webgpu-vfg-present-interp' });
       active.impl.encodePresentInterp!(encoderC, view, {
+        split: this.split,
         skipDeband: this.degrader.level === 1,
         timestampWrites: (stage) => slotC.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
         blitTimestampWrites: !active.vsr && !active.trueHdr ? slotC.timestampWritesFor(STAGE_VFG) : undefined,
@@ -2582,7 +2963,7 @@ export class VideoSRSession implements VideoSessionHandle {
   private presentCompleted(active: ActivePipeline): void {
     const completion = active.latestCompleted;
     const overlay = this.overlay;
-    if (this.pipeline !== active || !this.canRender() || !overlay || !completion) return;
+    if (this.comparing || this.pipeline !== active || !this.canRender() || !overlay || !completion) return;
     if (completion.presentationEpoch !== overlay.presentationEpoch) {
       if (completion.token === this.frameToken) this.kick();
       return;
@@ -2612,6 +2993,12 @@ export class VideoSRSession implements VideoSessionHandle {
     isInterpolated: boolean,
   ): void {
     if (this.destroyed || generation !== this.gpuGeneration) return;
+    if (this.pipeline === active && !isInterpolated && completion.presentationEpoch === this.overlay?.presentationEpoch) {
+      this.queueWindow.push(timing.latencyMs);
+      if (!this.video.paused && completion.realStartedAt !== undefined) {
+        this.latencyWindow.push(Math.max(0, this.services.now() - completion.realStartedAt));
+      }
+    }
     const token = completion.token;
     if (!active.latestCompleted || token > active.latestCompleted.token) active.latestCompleted = completion;
     this.presentCompleted(active);
@@ -2722,6 +3109,7 @@ export class VideoSRSession implements VideoSessionHandle {
             vsrSharpness: this.settings.sharpness,
             trueHdrParams: trueHdrParamsFromSettings(this.settings),
             vfgShotCutDetection: this.settings.vfgShotCutDetection,
+            paceAne: spec.paceAne,
             aneNetwork: spec.ane ? this.services.aneNetwork : null,
           },
           gpu,
@@ -2736,7 +3124,7 @@ export class VideoSRSession implements VideoSessionHandle {
       if (stale()) return;
       this.pendingSpec = null;
       if (spec.ane) {
-        // Falls back to WebGPU; a failure there too reaches fail() on the rebuilt pipeline.
+        // Only automatic selection may switch backends.
         this.aneFallback(errorMessage(err));
         return;
       }
@@ -2750,6 +3138,13 @@ export class VideoSRSession implements VideoSessionHandle {
     this.pendingSpec = null;
     const previous = this.pipeline;
     this.flushAne();
+    try {
+      this.syncOutputSurface(spec, gpu);
+    } catch (err) {
+      impl.destroy();
+      this.fail(err);
+      return;
+    }
     this.pipeline = { ...spec, impl, validated: false, firstToken: null, latestCompleted: null };
     this.syncRingCapacity(spec.vfg);
     this.pipelineInits++;
@@ -2767,6 +3162,9 @@ export class VideoSRSession implements VideoSessionHandle {
     this.stageVsrWindow.clear();
     this.stageHdrWindow.clear();
     this.stageAneWindow.clear();
+    this.aneJobWindow.clear();
+    this.queueWindow.clear();
+    this.latencyWindow.clear();
     this.aneLastCompleteAtMs = 0;
   }
 
@@ -2775,8 +3173,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const p = this.pipeline;
     const now = this.services.now();
     const round = (v: number, digits: number): number => (Number.isFinite(v) && v > 0 ? Number(v.toFixed(digits)) : 0);
-    const vfgActive = p?.vfg === true && this.vfgStatus === 'active';
-    const effectiveFps = vfgActive ? this.effectivePresentation.fps : this.presentation.fps;
+    const effectiveFps = this.effectivePresentation.fps;
     const sourceFps = this.cadence.displayFps || this.presentation.fps;
     const dynamicRange: DynamicRangeMode = this.canvasMode === 'hdr' ? 'hdr-edr' : 'sdr';
     const result: SessionTelemetry = {
@@ -2787,12 +3184,19 @@ export class VideoSRSession implements VideoSessionHandle {
       fps: round(effectiveFps, 1),
       gpuTimeMeanMs: round(stats.meanMs, 3),
       gpuTimeP95Ms: round(stats.p95Ms, 3),
-      droppedFrames: this.ringDrops + this.presentation.droppedFrames + this.aneDrops,
+      droppedFrames: this.ringDrops + (this.aneRaf === null ? this.presentation.droppedFrames : 0) + this.aneDrops,
       activeModel: p ? p.impl.id : pipelineIdForTier(requestedTier(this.settings), this.settings.fastFp16),
       timingSource: stats.timingSource ?? (this.gpu?.hasTimestamps ? 'timestamp' : 'cpu'),
       presentedFrames: this.presentedFrames,
       pipelineInits: this.pipelineInits,
       sourceFps: round(sourceFps, 1),
+      playbackRate: round(this.video.playbackRate, 3),
+      displayHz: round(this.displayRefresh.refreshHz, 1),
+      realP95Ms: round(this.latencyWindow.percentile(0.95), 3),
+      queueP95Ms: round(this.queueWindow.percentile(0.95), 3),
+      aneDrops: this.aneDrops,
+      callbackDrops: this.presentation.droppedFrames,
+      ringDrops: this.ringDrops,
       activeStages: {
         vsr: p?.vsr ?? false,
         trueHdr: p?.trueHdr ?? false,
@@ -2812,8 +3216,24 @@ export class VideoSRSession implements VideoSessionHandle {
       result.lastShotCutAgoMs = Math.max(0, Math.round(now - this.lastShotCutAtMs));
     }
     if (p?.vsr) result.vsrBackend = p.ane ? 'ane' : 'webgpu';
-    if (p?.ane) result.aneMs = round(this.stageAneWindow.mean, 3);
-    if (this.settings.vsrOnAne && this.aneDisabledReason !== null) result.aneFallback = this.aneDisabledReason;
+    if (p?.ane && this.refreshTicks) {
+      result.refreshTicks = this.refreshTicks;
+      result.refreshSubmits = this.refreshSubmits;
+      result.refreshElapsedMs = Math.round(this.refreshElapsed);
+    }
+    if (p?.ane) {
+      if (p.impl.ane) result.aneDepth = this.predictionLimit(p, p.impl.ane);
+      result.aneMs = round(this.stageAneWindow.mean, 3);
+      result.aneP95Ms = round(this.aneJobWindow.percentile(0.95), 3);
+      const timings = p.impl.ane?.timings?.();
+      if (timings) {
+        result.mapMs = round(timings.mapMs, 3);
+        result.webnnMs = round(timings.webnnMs, 3);
+        result.aneExecution = aneExecution(timings.devices, !!timings.native, timings.samples ?? 0,
+          timings.lowerQuartileMs ?? 0, result.aneDepth ?? 1, result.inputWidth * result.inputHeight);
+      }
+    }
+    if ((this.settings.autoAne || this.settings.vsrOnAne) && this.aneDisabledReason !== null) result.aneFallback = this.aneDisabledReason;
     return result;
   }
 
@@ -2971,7 +3391,7 @@ export class GpuSessionFactory implements VideoSessionFactory {
           else clearTimeout(id as unknown as ReturnType<typeof setTimeout>);
         }),
       overlayEnvironment: options.overlayEnvironment,
-      aneNetwork: options.aneNetwork !== undefined ? options.aneNetwork : defaultAneNetworkFactory(),
+      aneNetwork: options.aneNetwork !== undefined ? options.aneNetwork : withNativeAne(defaultAneNetworkFactory()),
     };
   }
 

@@ -173,7 +173,11 @@ export class CadenceEstimator {
     };
 
     if (validInterval) {
-      this.dtWindow.push(dtWallMs);
+      // At 2×, rVFC is often quantised to alternating display ticks (e.g. 48 on
+      // 120 Hz). Use the decoded timeline for regular frames, wall time for stalls.
+      const stableMedia = playbackRate > 1 && dtMediaMs !== null && dtMediaMs > 0 &&
+        dtMediaMs <= MAX_VALID_WALL_DT_MS && Math.abs(dtWallMs - dtMediaMs) <= 0.55 * dtMediaMs;
+      this.dtWindow.push(stableMedia ? dtMediaMs : dtWallMs);
       if (this.dtWindow.length > this.windowSize) this.dtWindow.shift();
       this.lastGap = false;
       this.lastRebuffer = false;
@@ -185,9 +189,17 @@ export class CadenceEstimator {
     return this.snapshot(dtWallMs, dtMediaMs, hasGap, isRebuffer, false, true);
   }
 
-  /** Median wall-clock frame interval in ms, or null until at least one valid pair is recorded. */
+  /** Robust playback interval in ms, or null until the first valid pair. */
   get medianDtMs(): number | null {
-    return median(this.dtWindow);
+    // Millisecond WebM timestamps alternate between 33 and 34 ms. A median of
+    // 33 at double speed falsely trips the 60.5 fps gate. Average only tightly
+    // clustered samples, retaining the median for discontinuities and stalls.
+    const d = this.dtWindow;
+    if (this.prev && this.prev.playbackRate > 1 && d.length >= 3 &&
+        Math.max(...d) - Math.min(...d) <= 1.01 / this.prev.playbackRate) {
+      return d.reduce((total, dt) => total + dt, 0) / d.length;
+    }
+    return median(d);
   }
 
   /** Raw estimated source FPS (`1000 / medianDtMs`), or 0 until primed. */
@@ -223,7 +235,7 @@ export class CadenceEstimator {
     if (dt === null) return 'unprimed';
     if (1000 / dt > MAX_VFG_SOURCE_FPS) return 'high-fps';
     if (displayIntervalMs !== null && Number.isFinite(displayIntervalMs) && displayIntervalMs > 0) {
-      if (displayIntervalMs > DISPLAY_HZ_BYPASS_RATIO * dt) return 'display-hz';
+      if (displayIntervalMs > (playbackRate > 1 ? 0.52 : DISPLAY_HZ_BYPASS_RATIO) * dt) return 'display-hz';
     }
     return 'none';
   }
@@ -263,6 +275,8 @@ export class CadenceEstimator {
 export class DisplayRefreshEstimator {
   private prevRafMs: number | null = null;
   private readonly window: number[] = [];
+  private readonly ordered: number[] = [];
+  private oldest = 0;
   private readonly windowSize: number;
 
   constructor(windowSize = DISPLAY_REFRESH_WINDOW_SIZE) {
@@ -278,8 +292,23 @@ export class DisplayRefreshEstimator {
     if (this.prevRafMs !== null) {
       const dt = rafTimestampMs - this.prevRafMs;
       if (dt > 0 && dt <= MAX_RAF_INTERVAL_MS) {
-        this.window.push(dt);
-        if (this.window.length > this.windowSize) this.window.shift();
+        // Keep a tiny sorted multiset alongside the circular history. The display
+        // clock runs continuously, including callbacks with no video work.
+        const sorted = this.ordered;
+        const old = this.window[this.oldest];
+        this.window[this.oldest] = dt;
+        this.oldest = (this.oldest + 1) % this.windowSize;
+        if (old !== undefined) {
+          const index = sorted.indexOf(old);
+          for (let i = index; i + 1 < sorted.length; i++) sorted[i] = sorted[i + 1];
+          sorted.pop();
+        }
+        let i = sorted.length;
+        while (i > 0 && sorted[i - 1] > dt) {
+          sorted[i] = sorted[i - 1];
+          i--;
+        }
+        sorted[i] = dt;
       }
     }
     this.prevRafMs = rafTimestampMs;
@@ -288,7 +317,10 @@ export class DisplayRefreshEstimator {
 
   /** Median rAF interval in ms (e.g. ~8.33 ms on 120 Hz ProMotion, ~16.67 ms on 60 Hz), or null until primed. */
   get intervalMs(): number | null {
-    return median(this.window);
+    const n = this.ordered.length;
+    if (!n) return null;
+    const mid = n >> 1;
+    return n % 2 ? this.ordered[mid] : (this.ordered[mid - 1] + this.ordered[mid]) / 2;
   }
 
   /** Estimated display refresh rate in Hz (`1000 / intervalMs`), or 0 until primed. */
@@ -312,5 +344,7 @@ export class DisplayRefreshEstimator {
   reset(): void {
     this.prevRafMs = null;
     this.window.length = 0;
+    this.ordered.length = 0;
+    this.oldest = 0;
   }
 }

@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test as base, type BrowserContext, type Page, type Worker } from '@playwright/test';
@@ -47,6 +47,9 @@ const EXPECTED = {
   hudEnabled: true,
   fastFp16: true,
   vsrOnAne: false,
+  qualityLock: false,
+  autoAne: false,
+  profiles: {},
   trueHdrEnabled: true,
   trueHdrLuminance: 1200,
   trueHdrContrast: 140,
@@ -231,6 +234,122 @@ test('popup writes settings to chrome.storage.local and they persist across SW t
     await again.locator('#enabled').click();
     await expect.poll(async () => ((await storedSettings(worker)) as { enabled: boolean }).enabled).toBe(true);
     await expect(again.locator('#status')).not.toHaveText('Off');
+  } finally {
+    await context.close();
+  }
+});
+
+test('presets, site-scoped live edits and forgetting restore the global model', async ({ userDataDir }) => {
+  const { context, worker, extensionId } = await launch(userDataDir);
+  try {
+    const page = await context.newPage();
+    await page.goto(TEST_ORIGIN + '/site/profiles');
+    const id = await worker.evaluate(async () => (await chrome.tabs.query({ active: true }))[0]!.id);
+    const popup = await openPopup(context, extensionId, '?tabId=' + id);
+    await popup.locator('#profile-name').click();
+    await popup.locator('#save-site').click();
+    await expect(popup.locator('#profile-name')).toContainText('localhost');
+    await popup.locator('#preset').selectOption('smooth');
+    await expect(popup.locator('#quality')).toHaveValue('2');
+    await expect(popup.locator('#quality-lock')).toBeChecked();
+    await expect(popup.locator('#vfg-enabled')).toBeChecked();
+    expect(await storedSettings(worker)).toMatchObject({ qualityLevel: 1, profiles: { 'site:localhost': { qualityLevel: 2 } } });
+    await popup.locator('#forget').click();
+    await expect(popup.locator('#quality')).toHaveValue('1');
+    await expect(popup.locator('#quality-lock')).not.toBeChecked();
+  } finally {
+    await context.close();
+  }
+});
+
+test('two profile edits made before the first write returns are both kept', async ({ userDataDir }) => {
+  const { context, worker, extensionId } = await launch(userDataDir);
+  try {
+    const page = await context.newPage();
+    await page.goto(TEST_ORIGIN + '/site/quick-edits');
+    const id = await worker.evaluate(async () => (await chrome.tabs.query({ active: true }))[0]!.id);
+    const popup = await openPopup(context, extensionId, '?tabId=' + id);
+    await popup.locator('#profile-name').click();
+    await popup.locator('#save-site').click();
+    await expect(popup.locator('#profile-name')).toContainText('localhost');
+    await popup.evaluate(() => {
+      const quality = document.querySelector<HTMLSelectElement>('#quality')!;
+      const vfg = document.querySelector<HTMLInputElement>('#vfg-enabled')!;
+      quality.value = '2';
+      quality.dispatchEvent(new Event('change'));
+      vfg.checked = true;
+      vfg.dispatchEvent(new Event('change'));
+    });
+    await expect.poll(async () => ((await storedSettings(worker)) as { profiles: Record<string, unknown> }).profiles['site:localhost'])
+      .toMatchObject({ vfgEnabled: true });
+    expect(await storedSettings(worker)).toMatchObject({ profiles: { 'site:localhost': { qualityLevel: 2, vfgEnabled: true } } });
+    await expect(popup.locator('#quality')).toHaveValue('2');
+    await expect(popup.locator('#vfg-enabled')).toBeChecked();
+  } finally {
+    await context.close();
+  }
+});
+
+test('a registered Core ML host enables the Neural Engine switches without WebNN', async ({ userDataDir }) => {
+  const { context, extensionId } = await launch(userDataDir);
+  try {
+    const without = await openPopup(context, extensionId);
+    expect(await without.evaluate(() => 'ml' in navigator)).toBe(false);
+    await expect(without.locator('#vsr-on-ane')).toBeDisabled();
+    await expect(without.locator('#ane-flags-row')).toBeVisible();
+
+    // Stands in for native-benchmark/Host: a length-prefixed error reply to an empty setup.
+    const host = join(userDataDir, 'host.sh');
+    writeFileSync(host, `#!/bin/sh\nprintf '\\020\\000\\000\\000{"error":"test"}'\n`, { mode: 0o755 });
+    mkdirSync(join(userDataDir, 'NativeMessagingHosts'), { recursive: true });
+    writeFileSync(join(userDataDir, 'NativeMessagingHosts', 'com.metalvsr.coreml.json'), JSON.stringify({
+      name: 'com.metalvsr.coreml', description: 'test', type: 'stdio', path: host,
+      allowed_origins: [`chrome-extension://${extensionId}/`],
+    }));
+    const popup = await openPopup(context, extensionId);
+    await expect(popup.locator('#vsr-on-ane')).toBeEnabled();
+    await expect(popup.locator('#auto-ane')).toBeEnabled();
+    await expect(popup.locator('#ane-sub')).toContainText('Core ML host');
+    await expect(popup.locator('#ane-flags-row')).toBeHidden();
+  } finally {
+    await context.close();
+  }
+});
+
+test('screen profile follows the playing tab, exported stats omit browsing context', async ({ userDataDir }) => {
+  const { serveStatic } = await import('./fixtures');
+  const { playerPage, tabIdFor, waitForTelemetry, servePage } = await import('./session_helpers');
+  const { context, worker, extensionId } = await launch(userDataDir);
+  try {
+    await serveStatic(context);
+    const url = await servePage(context, 'screen-setting', playerPage([
+      { id: 'probe', width: 1200, height: 675, clip: 'clip_540p30.webm', loop: true },
+    ]));
+    const page = await context.newPage();
+    await page.goto(url);
+    const id = await tabIdFor(worker, url);
+    await waitForTelemetry(worker, id, t => !!t.displayHz && t.presentedFrames > 5);
+    const popup = await openPopup(context, extensionId, '?tabId=' + id);
+    await popup.locator('#profile-name').click();
+    await popup.locator('#save-screen').click();
+    await expect(popup.locator('#profile-name')).toContainText('Editing screen');
+    await popup.locator('#quality').selectOption('2');
+    await expect.poll(async () => {
+      const stored = await storedSettings(worker) as { profiles: Record<string, { qualityLevel: number }> };
+      return Object.values(stored.profiles)[0]?.qualityLevel;
+    }).toBe(2);
+    await page.bringToFront();
+    await waitForTelemetry(worker, id, t => t.activeModel.includes('medium'));
+    await popup.bringToFront();
+    const download = popup.waitForEvent('download', { timeout: 8000 });
+    await popup.locator('#export').click();
+    const { readFileSync } = await import('node:fs');
+    const json = readFileSync(await (await download).path(), 'utf8');
+    expect(json).not.toMatch(/localhost|screen-setting|aneFallback/);
+    expect(JSON.parse(json)[0]).toHaveProperty('displayHz');
+    await popup.locator('#forget').click();
+    await page.bringToFront();
+    await waitForTelemetry(worker, id, t => t.activeModel.includes('low'));
   } finally {
     await context.close();
   }

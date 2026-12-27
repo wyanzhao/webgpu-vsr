@@ -25,7 +25,8 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["storage", "tabs"],
+  "permissions": ["storage", "tabs", "nativeMessaging"],
+  "host_permissions": ["http://127.0.0.1/*"],
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
@@ -37,7 +38,7 @@
   ],
   "web_accessible_resources": [
     {
-      "resources": ["weights/*.bin", "weights/*.json", "sites/*.json"],
+      "resources": ["weights/*.bin", "weights/*.json", "sites/*.json", "relay.html"],
       "matches": ["<all_urls>"]
     }
   ]

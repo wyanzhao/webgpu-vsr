@@ -19,7 +19,7 @@ import {
   type TabState,
   type VideoReport,
 } from '../../src/shared/messages';
-import { defaultSettings } from '../../src/shared/settings';
+import { captureProfile, defaultSettings } from '../../src/shared/settings';
 
 const telemetry = (): SessionTelemetry => ({
   inputWidth: 960,
@@ -76,7 +76,8 @@ describe('settings and telemetry guards', () => {
   it('isUserSettings requires exact types and ranges', () => {
     expect(isUserSettings(defaultSettings())).toBe(true);
     expect(isUserSettings({ ...defaultSettings(), qualityLevel: 0 })).toBe(false);
-    expect(isUserSettings({ ...defaultSettings(), qualityLevel: 3 })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), qualityLevel: 3 })).toBe(true);
+    expect(isUserSettings({ ...defaultSettings(), qualityLevel: 4 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), modelProfile: 'anime' })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), sharpness: 1.01 })).toBe(false);
     expect(isUserSettings({ ...defaultSettings(), enabled: 1 })).toBe(false);
@@ -273,6 +274,17 @@ describe('tab state and badge', () => {
 
   const tab = (videos: VideoReport[], host = 'example.com'): TabState => ({ tabId: 1, host, frames: [frame(0, videos, host)] });
 
+  it('warns about suspected ANE fallback and clears when performance recovers', () => {
+    const v = activeReport();
+    v.telemetry = { ...telemetry(), vsrBackend: 'ane', aneExecution: 'slow' };
+    expect(isFrameReport(frame(0, [v]))).toBe(true);
+    expect(badgeFor(defaultSettings(), tab([v]))).toEqual({ text: 'ANE?', color: BADGE_COLORS.warning });
+    expect(badgeFor({ ...defaultSettings(), enabled: false }, tab([v])).text).toBe('OFF');
+    v.telemetry.aneExecution = 'npu';
+    expect(badgeFor(defaultSettings(), tab([v])).text).toBe('ON');
+    expect(isFrameReport({ ...frame(0, []), videos: [{ ...v, telemetry: { ...v.telemetry, aneExecution: 'constructor' } }] })).toBe(false);
+  });
+
   it('OFF when disabled globally, even with an active video', () => {
     expect(badgeFor({ ...defaultSettings(), enabled: false }, tab([activeReport()]))).toEqual({ text: 'OFF', color: BADGE_COLORS.off });
   });
@@ -298,6 +310,18 @@ describe('tab state and badge', () => {
     const allOff = { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: false };
     expect(badgeFor(allOff, tab([ineligibleReport()]))).toEqual({ text: 'OFF', color: BADGE_COLORS.off });
     expect(badgeFor(allOff, null)).toEqual({ text: 'OFF', color: BADGE_COLORS.off });
+  });
+
+  it('is not OFF when a profile enables a feature that is off globally', () => {
+    const allOff = { ...defaultSettings(), vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: false };
+    const profile = captureProfile({ ...allOff, trueHdrEnabled: true });
+    const site = { ...allOff, profiles: { 'site:example.com': profile } };
+    expect(badgeFor(site, tab([activeReport()])).text).toBe('ON');
+    expect(badgeFor(site, tab([ineligibleReport()])).text).toBe('');
+    expect(badgeFor(site, tab([ineligibleReport()], 'other.com')).text).toBe('OFF');
+    // The service worker cannot tell which screen a tab is on; the active video is the evidence.
+    const screen = { ...allOff, profiles: { 'screen:4k-fast': profile } };
+    expect(badgeFor(screen, tab([activeReport()])).text).toBe('ON');
   });
 
   it('accepts UPDATE_SETTINGS siteOverrides with trailing-dot canonical hostnames', () => {

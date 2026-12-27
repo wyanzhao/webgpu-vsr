@@ -2260,6 +2260,8 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
         r.frame(33.33);
         r.device.completeAll();
         await flush();
+        // The refresh probe also runs after cooldown. Simulate all 120 Hz ticks.
+        r.fireRaf(r.state.clock + 8.33);
         r.fireRaf(r.state.clock + 16.67);
         r.device.completeAll();
         await flush();
@@ -2341,4 +2343,37 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
       r.session.destroy();
     }
   });
+});
+
+it('rechecks refresh during continuous playback across SDR screens and preserves the real frame model', async () => {
+  const r = composedRig({ qualityLevel: 2, vfgEnabled: true, qualityLock: true });
+  try {
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    r.device.completeAll();
+    await flush();
+    for (const hz of [60, 120, 60]) {
+      r.state.clock += 3100;
+      r.frame(16.67);
+      r.device.completeAll();
+      await flush();
+      for (let i = 1; i <= 5; i++) r.fireRaf(r.state.clock + i * 1000 / hz);
+      r.state.clock += 500;
+      const before = r.pipes[0]!.interpolates.length;
+      for (let i = 0; i < 6; i++) {
+        r.frame(16.67);
+        r.device.completeAll();
+        await flush();
+        r.fireRaf(r.state.clock + 8.33);
+        r.device.completeAll();
+        await flush();
+      }
+      expect(r.calls.telemetry.at(-1)?.displayHz).toBeCloseTo(hz, 0);
+      expect(r.pipes[0]!.interpolates.length > before).toBe(hz === 120);
+    }
+    expect(r.pipes).toHaveLength(1);
+  } finally {
+    r.session.destroy();
+  }
 });

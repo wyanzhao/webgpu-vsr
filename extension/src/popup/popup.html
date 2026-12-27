@@ -12,7 +12,7 @@
     <img class="logo" src="icons/icon-48.png" width="28" height="28" alt="" />
     <div class="title-block">
       <h1>WebGPU VSR</h1>
-      <p class="subtitle">RTX Video Suite · WebGPU</p>
+      <p class="subtitle">Hold ⌥ ⇧ B for original · ⌥ ⇧ S for split view</p>
     </div>
     <span id="status" class="pill" role="status" data-state="pending">…</span>
   </header>
@@ -23,7 +23,7 @@
         <label class="row-title" for="enabled">Enhancements</label>
         <input id="enabled" class="switch" type="checkbox" role="switch" />
       </div>
-      <label class="row-sub" for="enabled">Process web video on GPU</label>
+      <label class="row-sub" for="enabled">Local video processing</label>
     </div>
     <div class="master-tile">
       <div class="tile-head">
@@ -37,10 +37,22 @@
         <label class="row-title" for="hud">Performance HUD</label>
         <input id="hud" class="switch" type="checkbox" role="switch" />
       </div>
-      <label class="row-sub" for="hud">Live stats on the player</label>
+      <label class="row-sub" for="hud">Toggle on page · ⌥ ⇧ H</label>
     </div>
   </section>
 
+  <section class="group monitor" aria-label="Playback">
+    <div class="meter"><strong id="live-rate">Waiting for video</strong><span id="live-timing"></span></div>
+    <select id="preset" class="select" aria-label="Apply playback preset">
+      <option value="">Presets</option>
+      <option value="speed">2× · Real frames</option>
+      <option value="smooth">2× · Smooth motion</option>
+      <option value="film">Film · Clean source</option>
+      <option value="animation">Animation</option>
+      <option value="eco">Lightweight</option>
+    </select>
+    <button id="export" type="button" class="btn-secondary">Export stats</button>
+  </section>
   <main class="columns">
     <div class="col">
       <section class="group" aria-label="Super Resolution">
@@ -168,7 +180,7 @@
         <div class="row card-head">
           <label class="row-label" for="vfg-enabled">
             <span class="row-title">2× Frame Generation</span>
-            <span class="row-sub">Smooth 2× motion for ≤ 60 fps video</span>
+            <span class="row-sub">Adapts to playback speed and refresh rate</span>
           </label>
           <input id="vfg-enabled" class="switch" type="checkbox" role="switch" />
         </div>
@@ -183,6 +195,26 @@
         </div>
       </section>
 
+      <details class="group preferences">
+        <summary id="profile-name">Global settings</summary>
+        <div class="row">
+          <label class="row-label" for="quality-lock"><span class="row-title">Quality lock</span>
+          <span class="row-sub">Pause interpolation before skipping deband</span></label>
+          <input id="quality-lock" class="switch" type="checkbox" role="switch" />
+        </div>
+        <div class="row" id="auto-row" hidden>
+          <label class="row-label" for="auto-ane"><span class="row-title">Auto GPU / ANE</span>
+          <span class="row-sub">Prefer ANE for Medium, High or stacked effects</span></label>
+          <input id="auto-ane" class="switch" type="checkbox" role="switch" />
+        </div>
+
+          <div class="row-sub" id="scope-label"></div>
+          <div class="row">
+            <button class="btn-secondary" id="save-site">Save site</button>
+            <button class="btn-secondary" id="save-screen">Save screen</button>
+            <button class="btn-secondary" id="forget">Forget</button>
+          </div>
+      </details>
       <section class="group tab-group" aria-label="This tab">
         <div class="group-title">This tab</div>
         <ul id="videos" class="videos" aria-live="polite"></ul>

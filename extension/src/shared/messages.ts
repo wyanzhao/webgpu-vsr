@@ -17,6 +17,7 @@
  * Any request may be answered with ERROR.
  */
 
+import { executionLabels, type AneExecution } from './ane_execution';
 import { INELIGIBLE_REASONS, type EligibilityPoint, type IneligibleReason } from '../content/eligibility';
 import {
   SETTINGS_PATCH_KEYS,
@@ -30,6 +31,7 @@ import {
   TRUEHDR_SATURATION_MIN,
   normalizeHostname,
   sanitizeSettingsPatch,
+  sanitizeSettings,
   type SettingsPatch,
   type UserSettings,
 } from './settings';
@@ -84,9 +86,26 @@ export interface SessionTelemetry {
   shotCuts?: number;
   /** Milliseconds since the last detected scene cut (for HUD flash indicator). */
   lastShotCutAgoMs?: number;
-  /** Where the VSR U-Net body runs ('ane' = Neural Engine through WebNN). */
+  /** Selected VSR backend. See aneExecution for device evidence. */
   vsrBackend?: VsrBackend;
-  /** Mean Neural Engine round trip per frame (GPU readback, network, upload) in milliseconds. */
+  playbackRate?: number;
+  displayHz?: number;
+  /** rVFC to real output GPU completion, including lookahead. Excludes scanout. */
+  realP95Ms?: number;
+  queueP95Ms?: number;
+  aneP95Ms?: number;
+  aneDepth?: number;
+  mapMs?: number;
+  webnnMs?: number;
+  aneExecution?: AneExecution;
+  aneDrops?: number;
+  ringDrops?: number;
+  callbackDrops?: number;
+  /** High-rate ANE only. Refresh callbacks and canvas submits, excluding scanout. */
+  refreshTicks?: number;
+  refreshSubmits?: number;
+  refreshElapsedMs?: number;
+  /** Amortized ANE completion interval, excluding overlap with the previous job. */
   aneMs?: number;
   /** Why the requested Neural Engine backend fell back to WebGPU. */
   aneFallback?: string;
@@ -235,6 +254,10 @@ function isStageMsTelemetry(v: unknown): v is StageMsTelemetry {
 export function isUserSettings(v: unknown): v is UserSettings {
   if (!isRecord(v)) return false;
   if (
+    typeof v.autoAne !== 'boolean' ||
+    typeof v.qualityLock !== 'boolean' ||
+    !isRecord(v.profiles) ||
+    JSON.stringify(sanitizeSettings(v).profiles) !== JSON.stringify(v.profiles) ||
     typeof v.enabled !== 'boolean' ||
     typeof v.vsrEnabled !== 'boolean' ||
     typeof v.hudEnabled !== 'boolean' ||
@@ -247,7 +270,7 @@ export function isUserSettings(v: unknown): v is UserSettings {
   ) {
     return false;
   }
-  if (v.qualityLevel !== 1 && v.qualityLevel !== 2) return false;
+  if (v.qualityLevel !== 1 && v.qualityLevel !== 2 && v.qualityLevel !== 3) return false;
   if (v.modelProfile !== 'streaming' && v.modelProfile !== 'highbitrate' && v.modelProfile !== 'standard') return false;
   if (typeof v.sharpness !== 'number' || !(v.sharpness >= 0 && v.sharpness <= 1)) return false;
   if (!isIntInRange(v.trueHdrLuminance, TRUEHDR_LUMINANCE_MIN, TRUEHDR_LUMINANCE_MAX)) return false;
@@ -278,6 +301,14 @@ export function isSessionTelemetry(v: unknown): v is SessionTelemetry {
     )
   ) {
     return false;
+  }
+  if (v.aneExecution !== undefined && (typeof v.aneExecution !== 'string' || !Object.hasOwn(executionLabels, v.aneExecution))) return false;
+  if (v.aneDepth !== undefined && v.aneDepth !== 1 && v.aneDepth !== 2 && v.aneDepth !== 3) return false;
+  for (const k of ['playbackRate', 'displayHz', 'realP95Ms', 'queueP95Ms', 'aneP95Ms', 'mapMs', 'webnnMs']) {
+    if (v[k] !== undefined && !isFiniteNonNeg(v[k])) return false;
+  }
+  for (const k of ['aneDrops', 'ringDrops', 'callbackDrops', 'refreshTicks', 'refreshSubmits', 'refreshElapsedMs']) {
+    if (v[k] !== undefined && !isCount(v[k])) return false;
   }
   if (v.sourceFps !== undefined && !isFiniteNonNeg(v.sourceFps)) return false;
   if (v.activeStages !== undefined && !isActiveStagesTelemetry(v.activeStages)) return false;
@@ -462,27 +493,35 @@ export async function sendRequest<M extends RequestMessage>(
 // ---------------------------------------------------------------------------------------------
 
 export interface BadgeSpec {
-  text: '' | 'OFF' | 'ON' | 'ERR';
+  text: '' | 'OFF' | 'ON' | 'ANE?' | 'ERR';
   color: string;
 }
 
-export const BADGE_COLORS = Object.freeze({ off: '#8E8E93', on: '#30D158', error: '#FF453A' });
+export const BADGE_COLORS = Object.freeze({ off: '#8E8E93', on: '#30D158', warning: '#FF9F0A', error: '#FF453A' });
 
 /**
  * Toolbar badge for a tab:
- * - `OFF`: the extension is disabled, or the user disabled the tab's site;
+ * - `OFF`: the extension is disabled, the user disabled the tab's site, or every feature is off
+ *   and no video is active;
+ * - `ANE?` when an active ANE session reports another device or sustained high latency.
  * - `ON`: at least one video in the tab (any frame) is being super-resolved (state `active`);
  * - `ERR`: no active video and at least one GPU session failed;
  * - empty otherwise (no video, or only ineligible / not-yet-started videos).
  */
 export function badgeFor(settings: UserSettings, state: TabState | null): BadgeSpec {
-  if (!settings.enabled || (!settings.vsrEnabled && !settings.trueHdrEnabled && !settings.vfgEnabled)) {
-    return { text: 'OFF', color: BADGE_COLORS.off };
-  }
+  if (!settings.enabled) return { text: 'OFF', color: BADGE_COLORS.off };
   const host = state?.host ? normalizeHostname(state.host) : null;
   if (host && settings.siteOverrides[host] === false) return { text: 'OFF', color: BADGE_COLORS.off };
   const videos = state ? state.frames.flatMap((f) => f.videos) : [];
+  if (videos.some(({ state, telemetry: t }) => state === 'active' && t?.vsrBackend === 'ane' &&
+      (t.aneExecution === 'slow' || t.aneExecution === 'cpu' || t.aneExecution === 'gpu'))) {
+    return { text: 'ANE?', color: BADGE_COLORS.warning };
+  }
   if (videos.some((v) => v.state === 'active')) return { text: 'ON', color: BADGE_COLORS.on };
+  // Checked after the active videos: a screen profile, unknown here, can enable features too.
+  const site = host ? settings.profiles[`site:${host}`] : undefined;
+  const { vsrEnabled, trueHdrEnabled, vfgEnabled } = { ...settings, ...site };
+  if (!vsrEnabled && !trueHdrEnabled && !vfgEnabled) return { text: 'OFF', color: BADGE_COLORS.off };
   if (videos.some((v) => v.state === 'error')) return { text: 'ERR', color: BADGE_COLORS.error };
   return { text: '', color: BADGE_COLORS.off };
 }

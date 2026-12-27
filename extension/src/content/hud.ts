@@ -8,6 +8,7 @@
  * The panel has `pointer-events: none`, so it never intercepts player input.
  */
 
+import { executionLabels } from '../shared/ane_execution';
 import type { SessionTelemetry, VfgStatus, VideoReport } from '../shared/messages';
 import type { Rect } from './overlay';
 import { captureLayoutSnapshot, compareLayoutSnapshots, registerExtensionNode, type LayoutSnapshotEnvironment } from './invariance';
@@ -46,7 +47,7 @@ function formatActiveHeader(t: SessionTelemetry | null): string {
   const tags: string[] = [];
   const vfg = vfgBadge(stages.vfg);
   if (vfg) tags.push(vfg);
-  if (stages.vsr) tags.push(t?.vsrBackend === 'ane' ? 'VSR on ANE' : 'VSR');
+  if (stages.vsr) tags.push(t?.vsrBackend === 'ane' ? 'VSR (ANE requested)' : 'VSR');
   if (stages.trueHdr) tags.push('HDR');
   return tags.length > 0 ? `WebGPU VSR · ACTIVE · [${tags.join(' · ')}]` : 'WebGPU VSR · ACTIVE';
 }
@@ -101,7 +102,9 @@ export function formatHudLines(report: VideoReport): string[] {
     const aneTag = t.aneFallback ? ` · ANE off: ${t.aneFallback.length > 60 ? `${t.aneFallback.slice(0, 57)}...` : t.aneFallback}` : '';
     lines.push(`Model ${t.activeModel}${debandTag}${aneTag}`);
     lines.push(`GPU   ${t.gpuTimeMeanMs.toFixed(2)} ms mean · ${t.gpuTimeP95Ms.toFixed(2)} ms p95 (${t.timingSource === 'timestamp' ? 'GPU timestamps' : 'CPU cadence'})`);
-    lines.push(formatStageLine(t));
+    const job = t.aneP95Ms ? ` · ANE job p95 ${t.aneP95Ms.toFixed(1)} ms` : '';
+    const execution = t.aneExecution ? ' · ' + executionLabels[t.aneExecution] : '';
+    lines.push(formatStageLine(t) + job + execution);
     const fpsText =
       t.activeStages?.vfg === 'active' && typeof t.sourceFps === 'number' && t.sourceFps > 0
         ? `${t.fps.toFixed(1)} (${t.sourceFps.toFixed(1)}×2)`
@@ -109,7 +112,9 @@ export function formatHudLines(report: VideoReport): string[] {
     const showCuts = typeof t.shotCuts === 'number' && (t.activeStages?.vfg === 'active' || t.shotCuts > 0);
     const cutFlash = typeof t.lastShotCutAgoMs === 'number' && t.lastShotCutAgoMs < SHOT_CUT_FLASH_MS ? ' [CUT]' : '';
     const cutText = showCuts ? ` · cuts ${t.shotCuts}${cutFlash}` : '';
-    lines.push(`FPS   ${fpsText} · dropped ${t.droppedFrames}${cutText}`);
+    const rate = t.playbackRate ? ` · ${t.playbackRate}×` : '';
+    const hz = t.displayHz ? ` · ${Math.round(t.displayHz)} Hz` : '';
+    lines.push(`FPS   ${fpsText}${rate}${hz} · dropped ${t.droppedFrames}${cutText}`);
   } else {
     const source = report.sourceWidth > 0 && report.sourceHeight > 0 ? dims(report.sourceWidth, report.sourceHeight) : '–';
     const target = report.targetWidth > 0 && report.targetHeight > 0 ? `${dims(report.targetWidth, report.targetHeight)} px` : '–';

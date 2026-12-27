@@ -7,9 +7,9 @@
  *  - Outputs d3 (16/32 ch at W/2 x H/2) for folded low/medium, and fuses the sr_2x head +
  *    sigmoid(2*z) onto the ANE for unfolded high (12 ch residual T at W x H instead of 32 ch d3,
  *    cutting output bandwidth by 2.67x and speeding up pure ANE compute).
- *  - Runs a depth-3 tensor ring on one high-performance 'npu' MLContext with synchronous zero-copy
+ *  - Runs a two- or three-slot tensor ring on one high-performance 'npu' MLContext with synchronous zero-copy
  *    writeTensor and BYOB readTensor (writing directly into caller-owned mapped GPU upload buffers)
- *    so GPU fold/map, ANE compute, and upload/present overlap with <0.2 ms bridge overhead.
+ *    so GPU fold/map, ANE compute, and upload/present overlap.
  *
  * Chrome only routes `deviceType: 'npu'` to the Neural Engine when
  * chrome://flags/#webnn-coreml-explicit-gpu-or-npu is enabled; {@link probeNeuralEngine} checks
@@ -179,7 +179,7 @@ export function aneOutputChannels(model: ModelId): number {
   return isUnfoldedModel(model) ? UNFOLDED_HEAD_OUT : MODEL_CHANNELS[model][0];
 }
 
-/** The Neural Engine is unusable for this page or configuration; the caller falls back to WebGPU. */
+/** The Neural Engine is unusable for this page or configuration; the caller handles the selection policy. */
 export class AneUnavailableError extends Error {
   constructor(readonly reason: string) {
     super(`Neural Engine unavailable: ${reason}`);
@@ -189,6 +189,8 @@ export class AneUnavailableError extends Error {
 
 /** A compiled ANE network for one level-0 size. */
 export interface AneNetwork {
+  readonly native?: boolean;
+  readonly graphDevices?: readonly string[];
   readonly level0: Size;
   /** Input planar channels expected in x0 (defaults to 12 folded / 3 unfolded when omitted). */
   readonly inputChannels?: number;
@@ -213,7 +215,7 @@ export interface AneNetwork {
   destroy(): void;
 }
 
-export type AneNetworkFactory = (bundle: WeightBundle, level0: Size) => Promise<AneNetwork>;
+export type AneNetworkFactory = (bundle: WeightBundle, level0: Size, depth?: 2 | 3) => Promise<AneNetwork>;
 
 /** KRSC (bundle layout) -> OIHW (WebNN's default filter layout), as raw FP16 bits. */
 export function krscToOihw(data: Float16Array | Uint16Array, k: number, r: number, s: number, c: number): Uint16Array {
@@ -354,12 +356,18 @@ export function buildUnetGraph(b: MLGraphBuilderLike, bundle: WeightBundle, leve
 }
 
 interface RingSlot {
-  inT: MLTensorLike;
+  inputs: { x0: MLTensorLike };
+  outputs: Record<string, MLTensorLike>;
   outT: MLTensorLike;
-  outBuf: Uint8Array;
+  outBytes: number;
+  outBuf?: Uint8Array;
 }
 
 class WebNnUnet implements AneNetwork {
+  get graphDevices(): readonly string[] | undefined {
+    return (this.graph as { devices?: readonly string[] }).devices;
+  }
+
   readonly maxConcurrency: number;
   readonly synchronousWrite = true;
   private lostReason: string | null = null;
@@ -371,7 +379,6 @@ class WebNnUnet implements AneNetwork {
     readonly inputChannels: number,
     readonly outputChannels: number,
     readonly outputKind: AneOutputKind,
-    private readonly outputName: 'd3' | 'residual',
     private readonly ctx: MLContextLike,
     private readonly graph: MLGraphLike,
     private readonly slots: readonly RingSlot[],
@@ -394,15 +401,16 @@ class WebNnUnet implements AneNetwork {
   ): Promise<ArrayBufferView | ArrayBuffer> {
     if (this.destroyed) return Promise.reject(new Error('AneNetwork.run after destroy'));
     if (this.lostReason) return Promise.reject(new AneUnavailableError(this.lostReason));
-    const s = this.slots[slot % this.slots.length]!;
+    const s = this.slots[slot];
+    if (!s) return Promise.reject(new RangeError('Invalid ANE tensor slot'));
     // Write + dispatch execute synchronously so callers can unmap staging buffers immediately.
-    this.ctx.writeTensor(s.inT, x0);
-    this.ctx.dispatch(this.graph, { x0: s.inT }, { [this.outputName]: s.outT });
+    this.ctx.writeTensor(s.inputs.x0, x0);
+    this.ctx.dispatch(this.graph, s.inputs, s.outputs);
     return this.readSlot(s, outputTarget);
   }
 
   private async readSlot(s: RingSlot, outputTarget?: ArrayBufferView): Promise<ArrayBufferView | ArrayBuffer> {
-    const target = outputTarget ?? s.outBuf;
+    const target = outputTarget ?? (s.outBuf ??= new Uint8Array(s.outBytes));
     if (this.useByob) {
       try {
         const res = await this.ctx.readTensor(s.outT, target);
@@ -424,7 +432,7 @@ class WebNnUnet implements AneNetwork {
     this.destroyed = true;
     try {
       for (const s of this.slots) {
-        s.inT.destroy();
+        s.inputs.x0.destroy();
         s.outT.destroy();
       }
       this.ctx.destroy?.();
@@ -434,39 +442,46 @@ class WebNnUnet implements AneNetwork {
   }
 }
 
-/** Compiles the ANE graph for `level0` on a high-performance 'npu' context with a depth-3 tensor ring. */
-export async function createWebNnUnet(api: WebNnApi, bundle: WeightBundle, level0: Size): Promise<AneNetwork> {
+/** Compiles the ANE graph for `level0` on a high-performance 'npu' context with a bounded tensor ring. */
+export async function createWebNnUnet(api: WebNnApi, bundle: WeightBundle, level0: Size, depth: 2 | 3 = ANE_PIPELINE_DEPTH): Promise<AneNetwork> {
   const ctx = await api.createContext({ deviceType: 'npu', powerPreference: 'high-performance' });
-  const slots: RingSlot[] = [];
+  const allocated: MLTensorLike[] = [];
   try {
     const b = api.createGraphBuilder(ctx);
     const built = buildUnetGraph(b, bundle, level0);
     const graph = await b.build({ [built.outputName]: built.d3 });
-    const inShape = [1, built.inputChannels, level0.height, level0.width];
-    const outShape = [1, built.outputChannels, level0.height, level0.width];
+    const input: MLTensorDescriptorLike = {
+      dataType: 'float16', shape: [1, built.inputChannels, level0.height, level0.width], writable: true,
+    };
+    const output: MLTensorDescriptorLike = {
+      dataType: 'float16', shape: [1, built.outputChannels, level0.height, level0.width], readable: true,
+    };
     const outBytes = built.outputChannels * level0.height * level0.width * 2;
-    for (let i = 0; i < ANE_PIPELINE_DEPTH; i++) {
-      const inT = await ctx.createTensor({ dataType: 'float16', shape: inShape, writable: true });
-      const outT = await ctx.createTensor({ dataType: 'float16', shape: outShape, readable: true });
-      slots.push({ inT, outT, outBuf: new Uint8Array(outBytes) });
-    }
+    // Issue independent allocations together. Wait for all outcomes so a late
+    // success after a sibling failure is still released with this context.
+    const results = await Promise.allSettled(Array.from({ length: 2 * depth }, async (_, i) => {
+      allocated[i] = await ctx.createTensor(i % 2 ? output : input);
+    }));
+    for (const result of results) if (result.status === 'rejected') throw result.reason;
+    const slots: RingSlot[] = Array.from({ length: depth }, (_, i) => {
+      const outT = allocated[2 * i + 1];
+      return { inputs: { x0: allocated[2 * i] }, outputs: { [built.outputName]: outT }, outT, outBytes };
+    });
     return new WebNnUnet(
       level0,
       built.inputChannels,
       built.outputChannels,
       built.outputKind,
-      built.outputName,
       ctx,
       graph,
       slots,
     );
   } catch (err) {
-    for (const s of slots) {
+    for (const tensor of allocated) {
       try {
-        s.inT.destroy();
-        s.outT.destroy();
+        tensor?.destroy();
       } catch {
-        // ignore cleanup errors on failed build
+        // A lost device can invalidate the tensors before teardown.
       }
     }
     ctx.destroy?.();
@@ -479,12 +494,12 @@ let probeCache: Promise<NeuralEngineProbe> | null = null;
 /**
  * The production factory: null when WebNN is not exposed. The Neural Engine probe runs once per
  * content-script lifetime; when 'npu' does not reach the Neural Engine every create() rejects with
- * {@link AneUnavailableError} so the session falls back to WebGPU.
+ * {@link AneUnavailableError} so the session can apply its selection policy.
  */
 export function defaultAneNetworkFactory(scope: unknown = globalThis): AneNetworkFactory | null {
   const api = getWebNnApi(scope);
   if (!api) return null;
-  return async (bundle, level0) => {
+  return async (bundle, level0, depth) => {
     if (!probeCache) {
       probeCache = probeNeuralEngine(api);
       probeCache.catch(() => {
@@ -499,7 +514,7 @@ export function defaultAneNetworkFactory(scope: unknown = globalThis): AneNetwor
     }
     if (probe !== 'neural-engine') throw new AneUnavailableError('npu not selected (enable chrome://flags/#webnn-coreml-explicit-gpu-or-npu)');
     try {
-      return await createWebNnUnet(api, bundle, level0);
+      return await createWebNnUnet(api, bundle, level0, depth);
     } catch (err) {
       throw new AneUnavailableError(`WebNN graph build failed (${err instanceof Error ? err.message : String(err)})`);
     }

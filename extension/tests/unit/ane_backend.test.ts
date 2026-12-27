@@ -7,7 +7,7 @@
  *   against the WebGPU ComposedPipeline (SDR and TrueHDR), sharpness=0 bypass;
  * - VideoSRSession ANE scheduler: synchronous VideoFrame.close() (maxOpen === 0), depth-3 VFG-OFF
  *   and depth-3 VFG-ON with real-frame prefetch, epoch invalidation on seek/pause/detach,
- *   fallback to WebGPU ONLY on hard init/runtime failure (never on overload/slowness), amortized
+ *   manual backend pinning, automatic mode fallback, amortized
  *   ANE timing, retry on toggle, telemetry validation, and HUD formatting.
  */
 import { readFileSync } from 'node:fs';
@@ -276,6 +276,25 @@ describe('ane_backend', () => {
     expect(diff.contexts.every((c) => c.destroyed)).toBe(true);
   });
 
+  it('releases every successful allocation if one WebNN tensor fails mid-pair', async () => {
+    const api = new FakeWebNnHarness().api();
+    const ctx = await api.createContext({ deviceType: 'npu' });
+    const destroy = vi.fn();
+    const close = vi.spyOn(ctx, 'destroy');
+    let requested = 0;
+    ctx.createTensor = async () => {
+      if (++requested === 2) throw new Error('output allocation failed');
+      await Promise.resolve();
+      return { destroy };
+    };
+    api.createContext = async () => ctx;
+    await expect(createWebNnUnet(api, await nodeBundle('low'), { width: 16, height: 16 }))
+      .rejects.toThrow('output allocation failed');
+    expect(destroy).toHaveBeenCalledTimes(requested - 1);
+    expect(requested).toBe(6);
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it('createWebNnUnet runs depth-3 ring with BYOB + external outputTarget + fallback, reports context loss, and destroys resources', async () => {
     const bundle = await nodeBundle('low');
     const h = new FakeWebNnHarness();
@@ -295,6 +314,7 @@ describe('ane_backend', () => {
     const x0B = new Uint16Array(12 * 16 * 16).fill(0x4400);
     const x0C = new Uint16Array(12 * 16 * 16).fill(0x4600);
     const externalTarget = new Uint8Array(MODEL_CHANNELS.low[0] * 16 * 16 * 2);
+    await expect(net.run(x0A, 3)).rejects.toThrow('Invalid ANE tensor slot');
     const [rawA, rawB, rawC] = await Promise.all([
       net.run(x0A, 0),
       net.run(x0B, 1),
@@ -445,6 +465,26 @@ describe('ComposedPipeline ANE mode on Dawn/Metal', () => {
     ctx.device.destroy();
   });
 
+  it('bounds Medium to two matching device and staging slots with a spare source', async () => {
+    const h = new FakeWebNnHarness();
+    const pipe = new ComposedPipeline({
+      vsr: true, trueHdr: false, vfg: false, vsrModel: 'medium', directSource: 'texture2d',
+      vsrWeights: await nodeBundle('medium'),
+      aneNetwork: (bundle, size, depth) => createWebNnUnet(h.api(), bundle, size, depth),
+    });
+    try {
+      await pipe.initialize(ctx, 128, 96, 256, 192);
+      expect(pipe.aneMaxConcurrency()).toBe(2);
+      const mem = pipe.memoryBreakdown();
+      expect(mem.filter(m => m.label.startsWith('composed-ane-src'))).toHaveLength(3);
+      expect(mem.find(m => m.label === 'composed-ane-staging')?.bytes).toBe(16 + 2 * 2 * (12 + 32) * 64 * 48 * 2);
+      await expect(pipe.aneRunNetwork(0, 2)).rejects.toThrow('invalid d3Slot');
+    } finally {
+      pipe.destroy();
+    }
+    expect(h.contexts[0]!.tensorsDestroyed).toBe(4);
+  });
+
   it('compiles ane_fold_pack_folded and ane_fold_pack_unfolded bridge shaders cleanly', async () => {
     const cases = [
       { kind: 'ane_fold_pack_folded' as const, entryPoint: 'fold_pack_folded' },
@@ -518,7 +558,7 @@ describe('ComposedPipeline ANE mode on Dawn/Metal', () => {
       const aneOut = ctx.device.createTexture({
         size: [outW, outH],
         format: fmt,
-        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
+        usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST,
       });
 
       const baseCfg: ComposedPipelineConfig = {
@@ -544,6 +584,7 @@ describe('ComposedPipeline ANE mode on Dawn/Metal', () => {
       let netDestroyed = false;
       const anePipe = new ComposedPipeline({
         ...baseCfg,
+        paceAne: !trueHdr,
         aneNetwork: async (_bundle, level0): Promise<AneNetwork> => ({
           level0,
           inputChannels: ANE_FOLDED_STRIP_CHANNELS.length,
@@ -582,11 +623,20 @@ describe('ComposedPipeline ANE mode on Dawn/Metal', () => {
       anePipe.aneIngest(encIn, srcView, 0);
       anePipe.aneEncodeFoldPack(encIn, 0, 2);
       ctx.device.queue.submit([encIn.finish()]);
-      await anePipe.aneRunNetwork(0, 2, true);
+      // Discard one job before presentation. Reusing the same mapped range must be safe.
+      await anePipe.aneRunNetwork(0, 2, true, true);
+      await anePipe.aneRunNetwork(0, 2, true, true);
       expect(sawByobTarget).toBe(true);
       const encOut = ctx.device.createCommandEncoder();
-      anePipe.aneEncodePresent(encOut, 0, aneOut.createView(), undefined, 2);
+      const dest = trueHdr ? aneOut : anePipe.aneStagingTexture(2);
+      anePipe.aneEncodePresent(encOut, 0, dest.createView(), undefined, 2);
+      if (!trueHdr) {
+        expect(anePipe.aneStagingTexture(2)).toBe(dest);
+        expect(anePipe.memoryBreakdown().find(m => m.label === 'ane-output-2')?.bytes).toBe(outW * outH * bpp);
+        encOut.copyTextureToTexture({ texture: dest }, { texture: aneOut }, [outW, outH]);
+      }
       ctx.device.queue.submit([encOut.finish()]);
+      anePipe.anePresented(2);
       await ctx.device.queue.onSubmittedWorkDone();
 
       // Packed x0 matches GPU fold bit-identically.
@@ -600,6 +650,18 @@ describe('ComposedPipeline ANE mode on Dawn/Metal', () => {
       const gpuBytes = await readTextureBytes(ctx.device, gpuOut, outW, outH, bpp);
       const aneBytes = await readTextureBytes(ctx.device, aneOut, outW, outH, bpp);
       expect(aneBytes).toEqual(gpuBytes);
+
+      // The comparison pass reuses exactly the same decoded image on both sides.
+      const compare = ctx.device.createCommandEncoder();
+      anePipe.aneEncodePresent(compare, 0, aneOut.createView(), { split: true }, 2);
+      ctx.device.queue.submit([compare.finish()]);
+      const split = await readTextureBytes(ctx.device, aneOut, outW, outH, bpp);
+      expect(split).not.toEqual(aneBytes);
+      for (let row = 0; row < outH; row++) {
+        const start = (row * outW + Math.floor(outW / 2)) * bpp;
+        const end = (row + 1) * outW * bpp;
+        expect(split.slice(start, end)).toEqual(aneBytes.slice(start, end));
+      }
 
       // Zero sharpness bypasses the network.
       anePipe.setSharpness(0);
@@ -983,7 +1045,7 @@ class FakeDevice {
   readonly lost = new Promise<GPUDeviceLostInfo>(() => undefined);
   readonly queue = {
     submit: (): void => undefined,
-    onSubmittedWorkDone: (): Promise<void> => Promise.resolve(),
+    onSubmittedWorkDone: vi.fn((): Promise<void> => Promise.resolve()),
     writeBuffer: (): void => undefined,
   };
   pushErrorScope(): void {
@@ -995,8 +1057,9 @@ class FakeDevice {
   importExternalTexture(): object {
     return {};
   }
+  readonly copy = vi.fn();
   createCommandEncoder(): object {
-    return { finish: () => ({}), resolveQuerySet: () => undefined, copyBufferToBuffer: () => undefined };
+    return { copyTextureToTexture: this.copy, finish: () => ({}), resolveQuerySet: () => undefined, copyBufferToBuffer: () => undefined };
   }
   createBuffer(d: { size: number }): object {
     return { size: d.size, destroy: () => undefined };
@@ -1049,12 +1112,17 @@ function aneSessionRig(opts: {
   initial?: Partial<UserSettings>;
   failAneInit?: boolean;
   manualAneRun?: boolean;
+  staged?: boolean;
+  displayImage?: (image: ImageBitmap) => void;
   aneRunMs?: number;
   hasAneFactory?: boolean;
   aneMaxConcurrency?: 1 | 2 | 3;
 } = {}) {
   const fx = new FakeEnv();
-  fx.canvasContext = { configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: () => ({ createView: () => ({}) }) };
+  fx.canvasContext = {
+    configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: () => ({ createView: () => ({}) }),
+    transferFromImageBitmap: opts.displayImage,
+  };
   const body = new FakeNode();
   body.connectedRoot = true;
   const parent = new FakeNode();
@@ -1139,6 +1207,7 @@ function aneSessionRig(opts: {
       const isAne = Boolean(config.aneNetwork);
       const aneStage: SessionAneStage | undefined = isAne
         ? {
+            stagingTexture: opts.staged ? () => ({ createView: () => ({}) }) as GPUTexture : undefined,
             ingest: (_enc, _ext, slot) => {
               rec.ingestedSlots.push(slot);
             },
@@ -1201,6 +1270,8 @@ function aneSessionRig(opts: {
     calls,
     settings,
     rafs,
+    copy: device.copy,
+    workDone: device.queue.onSubmittedWorkDone,
     now: () => clock,
     frame: (dtMs = 33.3) => {
       const cb = video.callback;
@@ -1238,6 +1309,317 @@ describe('VideoSRSession ANE scheduler', () => {
 
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it('samples new timestamps without rVFC at 2x, paces results, and cancels on pause', async () => {
+    let stamp = 0;
+    vi.stubGlobal('VideoFrame', class extends FakeVideoFrame {
+      readonly timestamp = stamp;
+    });
+    const r = aneSessionRig({ aneMaxConcurrency: 3 });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    const n = pipe.presentedCalls.length;
+    stamp++;
+    r.frame();
+    r.fireRaf();
+    await flush();
+    expect(pipe.presentedCalls.length).toBe(n);
+    r.fireRaf();
+    await flush();
+    expect(pipe.presentedCalls.length).toBe(n + 1);
+    const jobs = pipe.runCalls.length;
+    r.fireRaf();
+    expect(pipe.runCalls.length).toBe(jobs);
+    stamp++;
+    r.fireRaf();
+    await flush();
+    expect(pipe.runCalls.length).toBe(jobs + 1);
+    r.fireRaf();
+    expect(pipe.presentedCalls.length).toBe(n + 2);
+    r.video.paused = true;
+    r.video.dispatch('pause');
+    await flush();
+    expect(r.rafs.size).toBe(0);
+    expect(FakeVideoFrame.live).toBe(0);
+    r.session.destroy();
+  });
+
+  it('stages SDR output before refresh, copies once, and discards prepared frames on seek', async () => {
+    const r = aneSessionRig({ aneMaxConcurrency: 3, staged: true });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    const n = pipe.presentedCalls.length;
+    r.frame();
+    r.fireRaf();
+    await flush();
+    expect(pipe.presentedCalls.length).toBe(n + 1);
+    expect(r.copy).not.toHaveBeenCalled();
+    r.fireRaf();
+    await flush();
+    expect(r.copy).toHaveBeenCalledTimes(1);
+    for (let i = 0; i < 10; i++) {
+      r.video.dispatch('seeked');
+      r.frame();
+      r.fireRaf();
+      await flush();
+    }
+    expect(r.copy).toHaveBeenCalledTimes(1);
+    r.fireRaf();
+    await flush();
+    expect(r.copy).toHaveBeenCalledTimes(2);
+    expect(r.calls.errors).toEqual([]);
+    r.session.destroy();
+  });
+
+  function installFakeSurface() {
+    const images: Array<{ close: ReturnType<typeof vi.fn> }> = [];
+    const displayImage = vi.fn();
+    vi.stubGlobal('ImageBitmapRenderingContext', class {});
+    vi.stubGlobal('OffscreenCanvas', class {
+      constructor(public width: number, public height: number) {}
+      getContext() {
+        return { configure: vi.fn(), unconfigure: vi.fn(), getCurrentTexture: () => ({ createView: () => ({}) }) };
+      }
+      transferToImageBitmap() {
+        const image = { close: vi.fn() };
+        images.push(image);
+        return image;
+      }
+    });
+    return { images, displayImage };
+  }
+
+  it('hands off the rendered image once, closes queued images on seek, and restores manual GPU', async () => {
+    const { images, displayImage } = installFakeSurface();
+    const r = aneSessionRig({ aneMaxConcurrency: 3, staged: true, aneRunMs: 0, displayImage });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    expect(displayImage).toHaveBeenCalledTimes(1);
+    r.frame();
+    const tick = async () => {
+      r.tick(1000 / 60);
+      r.fireRaf();
+      await flush();
+    };
+    await tick();
+    const first = images.at(-1)!;
+    // Timing starts with the prepared head. Presentation adds no GPU fence.
+    expect(r.workDone).toHaveBeenCalledTimes(2);
+    await tick();
+    expect(displayImage).toHaveBeenCalledTimes(1);
+    await tick();
+    expect(displayImage).toHaveBeenLastCalledWith(first);
+    expect(displayImage).toHaveBeenCalledTimes(2);
+    expect(r.copy).not.toHaveBeenCalled();
+    expect(r.workDone).toHaveBeenCalledTimes(4);
+    r.video.dispatch('seeked');
+    expect(first.close).not.toHaveBeenCalled();
+    expect(images).toHaveLength(4);
+    for (const image of images.slice(2)) expect(image.close).toHaveBeenCalledTimes(1);
+    r.settings.current = { ...r.settings.current, vsrOnAne: false, autoAne: false };
+    r.session.updateSettings(r.settings.current);
+    r.frame();
+    await tick();
+    expect(r.created.at(-1)?.config.aneNetwork).toBeNull();
+    expect(r.created.at(-1)?.directCount).toBeGreaterThan(0);
+    expect(displayImage).toHaveBeenCalledTimes(2);
+    expect(r.calls.errors).toEqual([]);
+    r.session.destroy();
+    expect(FakeVideoFrame.live).toBe(0);
+  });
+
+  it.each([60, 120])('paces three virtual minutes at %i Hz with variable inference and missed callbacks', async hz => {
+    let timestamp = 0;
+    vi.stubGlobal('VideoFrame', class extends FakeVideoFrame { readonly timestamp = timestamp; });
+    const { displayImage } = installFakeSurface();
+    const r = aneSessionRig({ aneMaxConcurrency: 3, staged: true, manualAneRun: true, displayImage,
+      initial: { qualityLevel: 2, autoAne: false, qualityLock: true } });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    pipe.pendingRuns.shift()!.resolve();
+    await flush();
+    r.frame();
+    const start = r.now();
+    const due: Array<{ at: number; resolve: () => void }> = [];
+    let last = 0;
+    let peak = 0;
+    const gaps: number[] = [];
+    // Generate the same decoded 60 fps stream at 2x for both displays. Vary
+    // completions between 17 and 24 ms, with no promises tied to real timers.
+    for (let tick = 1; tick <= hz * 180; tick++) {
+      if (tick % 241 === 0) continue;
+      const now = tick * 1000 / hz + (tick % 3 - 1) * 0.12;
+      timestamp = Math.round(tick * 2_000_000 / hz);
+      while (due.length && due[0].at <= now) {
+        const job = due.shift()!;
+        r.tick(start + job.at - r.now());
+        job.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      }
+      const before = displayImage.mock.calls.length;
+      r.tick(start + now - r.now());
+      r.fireRaf();
+      if (displayImage.mock.calls.length > before) {
+        if (last && tick > 100) gaps.push(tick - last);
+        last = tick;
+      }
+      for (const job of pipe.pendingRuns.splice(0)) due.push({ at: now + 17 + tick % 8, resolve: job.resolve });
+      peak = Math.max(peak, due.length);
+    }
+    expect(peak).toBe(2);
+    expect(gaps.length).toBeGreaterThan(10500);
+    expect(Math.min(...gaps)).toBe(hz / 60);
+    expect(Math.max(...gaps)).toBe(hz / 60 + 1);
+    expect(r.copy).not.toHaveBeenCalled();
+    expect(r.calls.errors).toEqual([]);
+    expect(FakeVideoFrame.live).toBe(0);
+    r.session.destroy();
+    for (const job of due) job.resolve();
+    await flush();
+  }, 15000);
+
+  it('paces a 60 fps source at double speed on a 120 Hz display', async () => {
+    let stamp = 0;
+    vi.stubGlobal('VideoFrame', class extends FakeVideoFrame {
+      readonly timestamp = stamp;
+    });
+    const r = aneSessionRig({ aneMaxConcurrency: 3, aneRunMs: 0 });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    r.frame();
+    let t = r.now();
+    const tick = async () => {
+      stamp += 16667;
+      t += 1000 / 120;
+      r.tick(1000 / 120);
+      r.fireRaf(t);
+      await Promise.resolve();
+      await Promise.resolve();
+    };
+    for (let i = 0; i < 12; i++) await tick();
+    await flush();
+    const n = pipe.runCalls.length;
+    const created = FakeVideoFrame.created;
+    for (let i = 0; i < 12; i++) await tick();
+    expect(pipe.runCalls.length - n).toBe(6);
+    expect(FakeVideoFrame.created - created).toBe(6);
+    expect(FakeVideoFrame.live).toBe(0);
+    r.session.destroy();
+  });
+
+  it('tracks display changes at 2x without a second rAF or a backend switch', async () => {
+    let timestamp = 0;
+    vi.stubGlobal('VideoFrame', class extends FakeVideoFrame {
+      readonly timestamp = timestamp;
+    });
+    const r = aneSessionRig({ aneMaxConcurrency: 3, aneRunMs: 0, staged: true });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    r.frame();
+    const ticks = async (hz: number, count: number) => {
+      for (let i = 0; i < count; i++) {
+        timestamp += Math.round(2_000_000 / hz);
+        r.tick(1000 / hz);
+        r.fireRaf();
+        await flush();
+      }
+    };
+    for (const hz of [120, 60, 120]) {
+      await ticks(hz, 22);
+      expect(r.rafs.size).toBe(1);
+      const copies = r.copy.mock.calls.length;
+      const runs = pipe.runCalls.length;
+      await ticks(hz, 12);
+      expect(r.copy.mock.calls.length - copies).toBe(hz === 120 ? 6 : 12);
+      expect(pipe.runCalls.length - runs).toBe(hz === 120 ? 6 : 12);
+    }
+    expect(r.created).toHaveLength(1);
+    expect(r.calls.errors).toEqual([]);
+    r.session.destroy();
+    expect(FakeVideoFrame.live).toBe(0);
+  });
+
+  it('keeps a queued image plus two active Medium predictions and starts waiting input before display', async () => {
+    const r = aneSessionRig({ manualAneRun: true, aneMaxConcurrency: 3, staged: true,
+      initial: { qualityLevel: 2, qualityLock: true, autoAne: false } });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    r.frame();
+    for (let i = 0; i < 2; i++) {
+      r.tick(1000 / 60);
+      r.fireRaf();
+    }
+    expect(pipe.pendingRuns).toHaveLength(2);
+    expect(pipe.foldPacked).toHaveLength(3);
+    pipe.pendingRuns.shift()!.resolve();
+    await flush();
+    expect(pipe.pendingRuns).toHaveLength(2);
+    expect(pipe.runCalls[2]).toMatchObject({ d3Slot: 2, preEncoded: true });
+    expect(r.copy).not.toHaveBeenCalled();
+    r.video.dispatch('seeked');
+    for (const run of pipe.pendingRuns.splice(0)) run.resolve();
+    await flush();
+    expect(r.copy).not.toHaveBeenCalled();
+    expect(r.calls.errors).toEqual([]);
+    expect(r.created).toHaveLength(1);
+    r.session.destroy();
+  });
+
+  it('resumes on the first available refresh after a lost output tick without a short catch-up frame', async () => {
+    const r = aneSessionRig({ aneMaxConcurrency: 3, staged: true, aneRunMs: 0 });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    r.frame();
+    const tick = async (steps = 1) => {
+      r.tick(steps * 1000 / 120);
+      const before = r.copy.mock.calls.length;
+      r.fireRaf();
+      await flush();
+      return r.copy.mock.calls.length - before;
+    };
+    for (let i = 0; i < 20; i++) await tick();
+    if (!(await tick())) expect(await tick()).toBe(1);
+    expect(await tick()).toBe(0);
+    expect(await tick(2)).toBe(1);
+    expect(await tick()).toBe(0);
+    expect(await tick()).toBe(1);
+    r.session.destroy();
+  });
+
+  it('does not leave an unfillable FIFO hole when a display capability changes during SDR inference', async () => {
+    const r = aneSessionRig({ manualAneRun: true, aneMaxConcurrency: 3 });
+    r.video.playbackRate = 2;
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    r.session.onDisplayDynamicRangeChange?.(true);
+    pipe.pendingRuns.shift()!.resolve();
+    await flush();
+    r.frame();
+    r.fireRaf();
+    pipe.pendingRuns.shift()!.resolve();
+    await flush();
+    const before = pipe.presentedCalls.length;
+    r.fireRaf();
+    await flush();
+    expect(pipe.presentedCalls.length).toBe(before + 1);
+    r.session.destroy();
   });
 
   it('closes every VideoFrame synchronously (maxOpen <= 1, live === 0) and presents via ANE', async () => {
@@ -1295,9 +1677,42 @@ describe('VideoSRSession ANE scheduler', () => {
     r.session.destroy();
   });
 
+  it.each([true, false])('guards sustained ANE overload only in auto mode (%s)', async (autoAne) => {
+    const r = aneSessionRig({ manualAneRun: true, initial: { autoAne, qualityLevel: 2 } });
+    r.session.attach();
+    await flush();
+    for (let i = 0; i < 45; i++) r.frame(33);
+    await flush();
+    expect(r.created).toHaveLength(1);
+    for (let i = 0; i < 40; i++) r.frame(33);
+    await flush();
+    expect(r.created).toHaveLength(autoAne ? 2 : 1);
+    if (autoAne) {
+      expect(r.created[1]!.config.aneNetwork).toBeNull();
+      expect(r.created[1]!.config).toMatchObject({
+        vsr: true, vsrModel: 'streaming-medium', vsrFastFp16: false, vsrSharpness: 0.25,
+      });
+    }
+    expect(FakeVideoFrame.live).toBe(0);
+    r.session.destroy();
+  });
+
+  it.each([true, false])('keeps manual ANE pinned on failure (init=%s)', async (init) => {
+    const r = aneSessionRig({ failAneInit: init, manualAneRun: true });
+    r.session.attach();
+    await flush();
+    if (!init) {
+      r.created[0]!.pendingRuns.shift()!.reject(new Error('lost'));
+      await flush();
+    }
+    expect(r.created).toHaveLength(1);
+    expect(r.calls.errors[0]).toContain('Manual ANE unavailable');
+    r.session.destroy();
+  });
+
   it('falls back to WebGPU when ANE init fails, reports aneFallback, and retries when toggled', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const r = aneSessionRig({ failAneInit: true });
+    const r = aneSessionRig({ failAneInit: true, initial: { autoAne: true, qualityLevel: 2 } });
     r.session.attach();
     await flush();
     // First attempt was ANE (failed), second rebuilt on WebGPU and presented cleanly.
@@ -1328,10 +1743,10 @@ describe('VideoSRSession ANE scheduler', () => {
     warn.mockRestore();
   });
 
-  it('falls back to WebGPU on runtime ANE failure, but NEVER falls back on ANE overload/drops', async () => {
+  it('recovers automatic ANE on runtime failure and keeps manual ANE on overload', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     // 1. Runtime failure in runNetwork (hard context loss -> fallback to WebGPU)
-    const r1 = aneSessionRig({ manualAneRun: true });
+    const r1 = aneSessionRig({ manualAneRun: true, initial: { autoAne: true, qualityLevel: 2 } });
     r1.session.attach();
     await flush();
     r1.created[0]!.pendingRuns.shift()!.reject(new AneUnavailableError('WebNN context lost'));
@@ -1500,7 +1915,7 @@ describe('VideoSRSession ANE scheduler', () => {
       error: null,
     };
     const aneLines = formatHudLines(rep);
-    expect(aneLines[0]).toBe('WebGPU VSR · ACTIVE · [VSR on ANE]');
+    expect(aneLines[0]).toBe('WebGPU VSR · ACTIVE · [VSR (ANE requested)]');
     expect(aneLines[4]).toBe('Stage ANE 8.40 · VSR 1.50 ms');
 
     const fbLines = formatHudLines({
@@ -1665,6 +2080,38 @@ describe('VideoSRSession ANE scheduler', () => {
     await flush();
     expect(pipe.interpolated.length).toBe(interpBefore + 1);
     expect(pipe.interpolated[pipe.interpolated.length - 1]!.interpSlot).toBe(0);
+    r.session.destroy();
+  });
+
+  it('drains severe stalls without changing backend and restores parallelism after recovery', async () => {
+    const r = aneSessionRig({ manualAneRun: true, aneMaxConcurrency: 2, initial: { qualityLevel: 2 } });
+    r.session.attach();
+    await flush();
+    const pipe = r.created[0]!;
+    const finish = async (dt: number) => {
+      r.tick(dt);
+      pipe.pendingRuns.shift()!.resolve();
+      await flush();
+    };
+    r.frame(16);
+    r.frame(16);
+    await finish(180);
+    expect(pipe.pendingRuns).toHaveLength(2);
+    r.frame(16);
+    await finish(180);
+    expect(pipe.pendingRuns).toHaveLength(1);
+    r.frame(16);
+    await finish(180);
+    for (let i = 0; i < 6; i++) {
+      r.frame(16);
+      expect(pipe.pendingRuns).toHaveLength(1);
+      await finish(10);
+    }
+    r.frame(16);
+    expect(pipe.pendingRuns).toHaveLength(2);
+    expect(r.created).toHaveLength(1);
+    expect(r.calls.errors).toEqual([]);
+    expect(FakeVideoFrame.live).toBe(0);
     r.session.destroy();
   });
 

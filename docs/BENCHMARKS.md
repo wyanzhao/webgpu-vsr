@@ -588,3 +588,185 @@ bytes. Eligible shapes use a smaller product table in the current build.
 
 Tolerance used for the full VSR network: max ≤ 2^-8, p99.9 ≤ 2^-9, mean ≤ 2^-12. All 21/21 GPU
 parity checks pass identically on both Chromium and Playwright WebKit (`npm run test:e2e:safari`).
+
+## Double-speed playback and ANE cuts on M5 Max
+
+Local Chromium WebGPU timestamps, 40 warm-up and 200 timed frames, using
+`tests/e2e/gpu_bench.spec.ts`. The standalone WebNN measurements use a separate fresh
+Chromium profile, NPU probe, 10 warm-ups and 30 timed write/dispatch/read operations.
+GPU measurements are device timestamps. WebNN measurements are elapsed time and exclude
+the extra WebGPU transfers, layout conversion, presentation, and remaining work on the GPU.
+The two metrics measure different boundaries.
+
+| Path | Median ms | P95 ms |
+|---|---:|---:|
+| GPU TrueHDR, 3840×2160, debanding off | 0.271 | 0.732 |
+| GPU TrueHDR, 3840×2160, debanding on | 1.815 | 2.831 |
+| WebNN debander network only, 960×544 | 2.9 | 3.1 |
+| GPU full VFG, 1920×1080 | 2.391 | 3.421 |
+| WebNN VFG first eight convolutions and PReLUs, 960×544 | 6.1 | 6.5 |
+
+The debander returns 8,355,840 bytes of FP16 logits before mask conversion. The VFG cut
+requires three feature maps totalling 14,622,720 bytes. Neither experiment demonstrated
+a reason to put another synchronous round trip in the playback path. The native Core ML
+compute plans prefer ANE for all 11 and 16 operations respectively. On a synthetic ramp
+the Core ML CPU and ANE debander masks differed by 0.663 px mean absolute radius at 4K.
+This is a mask metric, not a final picture quality measurement.
+
+For Classic Medium at 1920×1080, the native d3 cut predicted in 10.174 ms versus
+11.413 ms for logits (60 frames after 10 warm-ups). The latter did not include final
+composition. For folded Medium, 960×544×32 FP16 outputs use 33,423,360 bytes per slot.
+The logits cut would increase this by 50%. Keeping d3 also avoids eagerly allocating
+100,270,080 bytes of JS fallback arrays when all three mapped upload ranges work.
+This is allocation accounting, not a measured decrease in resident memory.
+
+Reproduce from the repository root on a Mac with the development dependencies installed.
+
+```sh
+cd extension
+npm run build
+npm run build:harness
+npx playwright test tests/e2e/gpu_bench.spec.ts
+node scripts/bench_offload.mjs
+node scripts/bench_double_rate.mjs
+# Installed Chrome, optional screenshots written to a chosen prefix
+PW_CHANNEL=chrome VSR_POPUP=/tmp/vsr-popup node scripts/bench_double_rate.mjs
+cd ../native-benchmark
+uv run --python 3.12 --with coremltools==9.0 --with numpy tools/bench_offload.py
+for name in deband vfg-front; do
+  uv run --python 3.12 --with coremltools==9.0 --with numpy tools/coreml_plan.py "build/coreml/$name.mlpackage"
+done
+for cut in d3 logits; do
+  ./build/vsr-bench --model medium --input 1920x1080 --coreml "$cut" --frames 60 --warmup 10
+done
+```
+
+The double-rate harness uses ffmpeg to create a temporary VP9 1920×1080 30 fps signal.
+It plays at 2× in a 3840×2160 viewport with Streaming Medium, VFG and HDR off.
+`VSR_CASES=ane,gpu,ane` changes run order and `VSR_DIST` accepts an alternate build.
+FPS based on successive sampled session reports is approximate. The browser coalesces
+reports and the observation interval may straddle a report boundary. These samples
+do not establish physical 120 Hz delivery, battery life or a guaranteed speedup.
+
+> Historical test conditions: the initial Playwright measurements in the next two sections
+> used Playwright's default launch settings for isolated runs, without the normal Chromium
+> sandbox. They overestimated WebNN performance in daily Chrome. The benchmark scripts
+> now explicitly enable the sandbox. See the matched queue measurements below.
+
+### M5 Max sample at 2× (macOS 27.3, headless Chrome, about 60 Hz)
+
+Run from `extension` after building. The site check uses separate browser sessions.
+
+```sh
+PW_CHANNEL=chrome node scripts/bench_double_rate.mjs
+for mode in --native --ane ''; do
+  node scripts/real_site_check.mjs $mode --headless --rate 2 --quality 2 --dpr 2.4 --seconds 15 --yt-quality hd1080 'https://www.youtube.com/watch?v=aqz-KE-bpKQ#fullscreen'
+done
+```
+
+| 1080p → 2160p | Backend | Video callbacks/s | Submissions/s | GPU mean ms | Real p95 ms |
+|---|---|---:|---:|---:|---:|
+| Local VP9 | GPU | — | 57.3 | 14.52 | 36.6 |
+| Local VP9 | ANE hybrid | — | 56.8 | 3.51 | 34.0 |
+| YouTube | Disabled | 32.0 | — | — | — |
+| YouTube | GPU | 36.8 | 33.2 | 25.9 | 86.4 |
+| YouTube | ANE hybrid | 31.0 | 31.8 | 3.2 | 29.6 |
+
+GPU and real-frame latency use the final rolling report. GPU time excludes WebNN.
+The direct callback counter and sampled submissions have different window boundaries.
+An earlier site run yielded 47.3 GPU and 44.2 hybrid submissions/s. Even the disabled
+control showed callback gaps. These backend comparisons show GPU relief in the
+sample, with no demonstrated sustained FPS improvement over the prior revision.
+
+### Foreground Chrome session and overload guard
+
+On the same M5 Max, a foreground Chrome session playing the 1080p30 YouTube
+sync card (QzomK1fdSUg) at 2× in a 1920×1080 CSS viewport at DPR 2 reported
+~4.2–4.3 submissions/s, ~868–891 ms mean WebNN round trip, and ~14 ms map wait.
+Even a paused single job took ~326 ms inside the WebNN boundary. Both WebNN and
+explicit Core ML device selection were enabled. This measures write, dispatch,
+queueing and read completion together. It does not establish physical ANE residency.
+The native Classic Medium d3 Core ML predict median was 10.032 ms (18 iterations
+after 3 warmups), and an isolated Chrome run of the same YouTube URL measured
+18.545 ms mean WebNN over the final rolling sample. These are different paths.
+
+After the automatic guard engaged, the foreground popup showed 856 → 3160
+submissions over approximately 46.17 s (49.9/s), with ANE drops fixed at 52,
+GPU ring drops 37 → 235, and callback gaps 12 → 37. Streaming Medium and
+sharpness 0.25 stayed selected with Fast FP16 off and interpolation off.
+With enhancements disabled, YouTube Stats for nerds showed 633/4292 → 704/5015
+dropped/total, i.e. 71/723 dropped in a separate interval. Player counters and
+the extension's queue counters overlap and must not be summed. These observations
+do not demonstrate stable 60 fps. The site script now rejects changed media or
+reset counters and reports player drops and effective media speed separately.
+
+### Streaming Medium WebNN queue depth
+
+Run `node scripts/bench_ane_queue.mjs` in `extension`, then repeat with `--separate`
+for one context per slot. The benchmark uses installed Chrome 159.0.8154.113 in a fresh
+sandboxed profile, a deterministic 12×544×960 FP16 input, the actual Streaming Medium
+weights and preallocated 32×544×960 output arrays. It warms up 6 requests and times 18 per
+pass, going from 1 to 3 concurrent requests and back. The exposed write and dispatch times
+are synchronous CPU costs. The async interval includes waiting, execution and readback.
+
+| In flight | Wall ms per completion (two passes) | Median request ms | Separate contexts, ms per completion |
+|---|---|---|---|
+| 1 | 274.01 / 272.89 | 274.0 / 272.6 | 273.36 / 275.46 |
+| 2 | 270.19 / 271.43 | 539.5 / 541.5 | 271.01 / 271.22 |
+| 3 | 270.56 / 270.70 | 809.8 / 810.8 | 271.22 / 271.31 |
+
+The write took 0.7–0.8 ms. Dispatch was below timer resolution. The final slot outputs were
+identical on the test input. This saturated workload omits decoding and GPU passes.
+Increasing concurrency or using separate contexts did not resolve the slow completions.
+Earlier isolated runs with Playwright defaults (12 warmups and 60 timed requests) took
+16.0–16.5 ms at depth 1 and roughly 14 ms per completion at depths 2 and 3. An additional
+short sandboxed run of that same graph measured 324.8 ms median at depth 1. The difference
+reproduces across launch settings. Actual hardware routing remains unverified.
+
+With 1920×1080 input and VFG off, Medium removes one WebNN tensor pair (45,957,120 bytes),
+one staging set (91,914,240 bytes) and one rgba16float texture (16,588,800 bytes).
+The total is 154,460,160 logical bytes. Allocator overhead, aliasing and driver storage
+can change the measured resident footprint.
+
+Matched sandboxed playback (M5 Max, 1080p30 VP9 → 4K, 2×, Streaming Medium, Fast FP16
+off, interpolation and HDR off, manual NPU) using
+`PW_CHANNEL=chrome VSR_CASES=ane node scripts/bench_double_rate.mjs` on each build:
+
+| Build | Report window | Submissions/s | Last rolling WebNN mean | Last real-frame p95 |
+|---|---:|---:|---:|---:|
+| Prior three-slot scheduler | 12.04 s | 3.24 | 836.9 ms | 899.0 ms |
+| Two slots, constrained to one after stalls | 11.99 s | 3.25 | 314.9 ms | 595.7 ms |
+
+This single comparison shows less waiting with similar throughput. The last rolling
+report includes startup. A separate sandboxed 15 s check of the YouTube sync card at
+2× delivered 59.5 video callbacks/s and only 3.2 enhanced submissions/s (326.7 ms
+WebNN mean, 360.4 ms real p95). Callback and report intervals differ.
+
+### WebNN and WebGPU decoder boundary experiment
+
+Run `node scripts/bench_ane_boundary.mjs` from the extension directory on a Mac with
+WebNN NPU and WebGPU tensor export. Set `VSR_CHROME` to the Chrome for Testing binary.
+The default inputs are a gradient, a checkerboard and a deterministic texture. Set
+`VSR_QUALITY_DIR` for three additional 1920×1080 PNGs in `ref/scene01.png` through
+`ref/scene03.png`. The benchmark uses a temporary browser profile, local weights,
+an actual GPU and 3840×2160 SDR storage textures. It does not change extension settings.
+
+- `base` runs the deployed Medium graph and returns planar d3. The GPU computes the head.
+- `split` returns tb2. The GPU recomputes the rb0 skip and resumes at tb3U.
+- `both` computes rb0 on GPU and sends its pooled activation to WebNN. The GPU keeps
+  the skip alive, replaces the first half of cat1 with tb2 and runs tb3 and the head.
+- `direct` reshapes d3 to 4080×4096 without changing element order, then binds the
+  exported GPU buffer directly. `fenced` first awaits a separate scalar graph output.
+
+Each variant runs 12 timed serial trials per scene. The handoff time starts before GPU input
+preparation. Export can return before the GPU can use the data, so compare the total time
+through queue completion. Frame readback and CPU comparison are outside timed trials.
+Error fields are sums of squared 8-bit channel differences from the full exact GPU pipeline.
+Peak differences compare with the original WebNN path. Direct export variants must match
+that path byte for byte. Each checked render starts from a cleared target.
+
+The dual cut reduces application tensor payload from 45,957,120 to 25,067,520 bytes per
+frame. It also moves work to the GPU that composites the display. In a visible 50 s
+Chrome 162 test with two seeks, the 60 Hz screen capture recorded 43.41 distinct source
+timestamps/s with this cut versus 57.26 with the default. Keep these experiments separate
+from the shipping pipeline. GPU completion and display composition need separate measurements.

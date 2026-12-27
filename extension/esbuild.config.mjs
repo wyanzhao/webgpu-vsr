@@ -34,6 +34,11 @@ const entries = [
   { ...buildOptions, entryPoints: [resolve(__dirname, 'src/popup/popup.ts')], outfile: resolve(distDir, 'popup.js'), format: 'iife' },
 ];
 
+if (!isSafari) {
+  entries.push({ ...buildOptions, entryPoints: [resolve(__dirname, 'src/background/relay.ts')], outfile: resolve(distDir, 'relay.js'), format: 'iife' });
+  cpSync(resolve(__dirname, 'src/background/relay.html'), resolve(distDir, 'relay.html'));
+}
+
 // GPU test harness page (served to Playwright over http://localhost); not part of the extension.
 const harnessEntry = resolve(__dirname, 'tests/harness/harness.ts');
 if (withHarness && existsSync(harnessEntry)) {
@@ -55,6 +60,9 @@ for (const entry of entries) {
 function safariManifest(chromeManifest) {
   const manifest = structuredClone(chromeManifest);
   delete manifest.minimum_chrome_version;
+  manifest.permissions = manifest.permissions.filter((key) => key !== 'nativeMessaging');
+  delete manifest.host_permissions;
+  manifest.web_accessible_resources[0].resources = manifest.web_accessible_resources[0].resources.filter((x) => x !== 'relay.html');
   // Safari does not support match_about_blank; false is the default anyway.
   for (const script of manifest.content_scripts) delete script.match_about_blank;
   manifest.background = { service_worker: manifest.background.service_worker };

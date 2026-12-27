@@ -243,6 +243,24 @@ describe('CadenceEstimator', () => {
 });
 
 describe('DisplayRefreshEstimator', () => {
+  it('matches the full median through duplicates, wraparound and reset', () => {
+    for (const length of [1, 7, 16]) {
+      const clock = new DisplayRefreshEstimator(length);
+      for (let pass = 0; pass < 2; pass++) {
+        let now = 0;
+        const accepted: number[] = [];
+        expect(clock.record(now)).toBeNull();
+        for (let i = 0; i < 256; i++) {
+          const dt = [8.25, 8.5, 8.25, 8.125, 16.5, 17, 0, 63, 25, 8.5, 8.25][i % 11];
+          now += dt;
+          if (dt > 0 && dt <= 50) accepted.push(dt);
+          expect(clock.record(now)).toBe(median(accepted.slice(-length)));
+        }
+        clock.reset();
+      }
+    }
+  });
+
   it('ignores > 50 ms tab-switch gaps and converges on 60 Hz and 120 Hz', () => {
     const disp = new DisplayRefreshEstimator();
     expect(disp.intervalMs).toBeNull();
@@ -263,4 +281,28 @@ describe('DisplayRefreshEstimator', () => {
     expect(disp.sampleCount).toBe(0);
     expect(disp.intervalMs).toBeNull();
   });
+});
+
+it('uses media cadence for 24p at 2× on alternating 120 Hz ticks, rejects incomplete doubling', () => {
+  const est = new CadenceEstimator();
+  let now = 0;
+  for (let i = 0; i < 8; i++) {
+    now += (i % 2 ? 2 : 3) * 1000 / 120;
+    est.record({ nowMs: now, mediaTimeSec: i / 24, presentedFrames: i + 1, playbackRate: 2 });
+  }
+  expect(est.estimatedSourceFps).toBeCloseTo(48);
+  expect(est.evaluateBypass(2, 1000 / 120)).toBe('none');
+  expect(est.evaluateBypass(2, 1000 / 90)).toBe('display-hz');
+  expect(est.evaluateBypass(2, 1000 / 60)).toBe('display-hz');
+});
+
+it('does not misclassify millisecond-quantised 30p at double speed as 60.6 fps', () => {
+  const est = new CadenceEstimator();
+  for (let i = 0; i < 24; i++) {
+    est.record({ nowMs: i * 1000 / 60, mediaTimeSec: Math.round(i * 1000 / 30) / 1000,
+      presentedFrames: i + 1, playbackRate: 2 });
+    if (i < 3) continue;
+    expect(est.evaluateBypass(2, 1000 / 120)).toBe('none');
+    expect(est.evaluateBypass(2, 1000 / 60)).toBe('display-hz');
+  }
 });

@@ -25,7 +25,7 @@ import {
   type TelemetryUpdateMessage,
   type VideoReport,
 } from '../shared/messages';
-import { loadSettings, sanitizeSettings, settingsEqual, watchSettings, type UserSettings } from '../shared/settings';
+import { activeProfile, displayKey, loadSettings, sanitizeSettings, settingsEqual, watchSettings, type UserSettings } from '../shared/settings';
 import { VideoDiscovery } from './discovery';
 import {
   EligibilityLatches,
@@ -85,6 +85,8 @@ export interface VideoSessionHandle {
   hasInsertionLayoutFailure?(): boolean;
   /** Reads site values with the active overlay's picture override suspended. */
   readSiteStyle?<T>(read: () => T): T;
+  compareSplit?(held: boolean): void;
+  compareOriginal?(held: boolean): void;
   updateSettings(settings: UserSettings): void;
   /** Called when the window's display dynamic range changes (e.g. XDR <-> SDR monitor drag). */
   onDisplayDynamicRangeChange?(isHdr: boolean): void;
@@ -176,6 +178,11 @@ function insertionContextChanged(previous: InsertionContext | undefined, video: 
 
 export class ContentController {
   private settings: UserSettings;
+  private storedSettings: UserSettings;
+  private screenKey = '';
+  private comparing = false;
+  private split = false;
+  private hudOverride: boolean | null = null;
   private readonly siteRule: SiteRule;
   private readonly hostname: string;
   private readonly topHostname: string | null;
@@ -214,13 +221,43 @@ export class ContentController {
     this.evaluateAll();
   };
 
+  private readonly compareKey = (e: KeyboardEvent): void => {
+    if (!['KeyB', 'KeyS', 'KeyH'].includes(e.code) || e.repeat || !e.isTrusted) return;
+    if (e.type === 'keyup') return this.endCompare();
+    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey ||
+        (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest('input, textarea, select')))) return;
+    if (e.code === 'KeyH') {
+      this.hudOverride = !(this.hudOverride ?? this.settings.hudEnabled);
+      for (const entry of this.entries.values()) this.syncHud(entry);
+      return;
+    }
+    if (e.code === 'KeyS') {
+      this.split = true;
+      for (const entry of this.entries.values()) entry.handle?.compareSplit?.(true);
+      return;
+    }
+    this.comparing = true;
+    for (const entry of this.entries.values()) entry.handle?.compareOriginal?.(true);
+  };
+
+  private readonly endCompare = (): void => {
+    if (this.split) {
+      this.split = false;
+      for (const entry of this.entries.values()) entry.handle?.compareSplit?.(false);
+    }
+    if (!this.comparing) return;
+    this.comparing = false;
+    for (const entry of this.entries.values()) entry.handle?.compareOriginal?.(false);
+  };
+
   constructor(options: ContentControllerOptions) {
-    this.settings = options.settings;
+    this.storedSettings = options.settings;
     this.siteRule = options.siteRule;
     this.hostname = options.hostname;
     this.getUrl = options.getUrl;
     this.isTopFrame = options.isTopFrame;
     this.topHostname = options.topHostname !== undefined ? options.topHostname : options.isTopFrame ? options.hostname : null;
+    this.settings = this.resolveProfile(options.settings);
     this.factory = options.sessionFactory;
     this.send = options.send;
     this.isHdrDisplayOverride = options.isHdrDisplay ?? null;
@@ -252,6 +289,10 @@ export class ContentController {
   start(): void {
     document.addEventListener('fullscreenchange', this.onViewportChange);
     document.addEventListener('webkitfullscreenchange', this.onViewportChange);
+    window.addEventListener('keydown', this.compareKey, true);
+    window.addEventListener('keyup', this.compareKey, true);
+    window.addEventListener('blur', this.endCompare);
+    document.addEventListener('visibilitychange', this.endCompare);
     window.addEventListener('resize', this.onViewportChange, { passive: true });
     if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
       try {
@@ -274,6 +315,10 @@ export class ContentController {
     this.stopped = true;
     document.removeEventListener('fullscreenchange', this.onViewportChange);
     document.removeEventListener('webkitfullscreenchange', this.onViewportChange);
+    window.removeEventListener('keydown', this.compareKey, true);
+    window.removeEventListener('keyup', this.compareKey, true);
+    window.removeEventListener('blur', this.endCompare);
+    document.removeEventListener('visibilitychange', this.endCompare);
     window.removeEventListener('resize', this.onViewportChange);
     if (this.hdrMediaQuery) {
       if (typeof this.hdrMediaQuery.removeEventListener === 'function') {
@@ -304,9 +349,17 @@ export class ContentController {
     this.scheduleEvaluation();
   }
 
+  private resolveProfile(raw: UserSettings): UserSettings {
+    const key = activeProfile(raw, this.topHostname ?? this.hostname, this.screenKey);
+    return key ? { ...raw, ...raw.profiles[key] } : raw;
+  }
+
   applySettings(next: UserSettings): void {
+    this.storedSettings = next;
+    next = this.resolveProfile(next);
     if (settingsEqual(next, this.settings)) return;
     const previous = this.settings;
+    if (next.hudEnabled !== previous.hudEnabled) this.hudOverride = null;
     this.settings = next;
     const previousDisabled = settingsBlockReason(previous, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
     const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
@@ -316,6 +369,7 @@ export class ContentController {
       next.qualityLevel !== previous.qualityLevel ||
       next.modelProfile !== previous.modelProfile ||
       next.fastFp16 !== previous.fastFp16 ||
+      next.autoAne !== previous.autoAne ||
       next.vsrOnAne !== previous.vsrOnAne ||
       next.vsrEnabled !== previous.vsrEnabled ||
       next.trueHdrEnabled !== previous.trueHdrEnabled ||
@@ -521,6 +575,14 @@ export class ContentController {
       reportTelemetry: (telemetry) => {
         if (entry.handle !== handle) return;
         entry.telemetry = telemetry;
+        if (telemetry.displayHz && window.screen) {
+          const key = displayKey(telemetry.displayHz, window.screen.width, window.screen.height, window.devicePixelRatio);
+          if (this.screenKey !== key) {
+            this.screenKey = key;
+            // Never rebuild a pipeline inside its own completion callback.
+            queueMicrotask(() => { if (!this.stopped) this.applySettings(this.storedSettings); });
+          }
+        }
         this.syncHud(entry);
         this.scheduleReport(false);
       },
@@ -546,6 +608,8 @@ export class ContentController {
       entry.handle = handle;
       entry.active = false;
       entry.telemetry = null;
+      if (this.split) handle.compareSplit?.(true);
+      if (this.comparing) handle.compareOriginal?.(true);
       handle.attach();
     } catch (err) {
       entry.error = err instanceof Error ? err.message : String(err);
@@ -609,7 +673,7 @@ export class ContentController {
     // Only for videos that are actually on screen (passed the presentation and geometry points).
     const disabled = settingsBlockReason(this.settings, this.hostname, this.topHostname, this.siteRule.enabled) !== null;
     const container = videoContainer(entry.video);
-    const show = !disabled && this.settings.hudEnabled && !this.unsupportedHudInsertions.has(entry.video) &&
+    const show = !disabled && (this.hudOverride ?? this.settings.hudEnabled) && !this.unsupportedHudInsertions.has(entry.video) &&
       r !== null && (r.point === null || r.point >= 4) && container !== null;
     if (!show) {
       this.dropHud(entry);

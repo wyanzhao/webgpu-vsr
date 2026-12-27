@@ -3,9 +3,9 @@
  *  - With WebMachineLearningNeuralNetwork + WebNNCoreMLExplicitGPUOrNPU enabled:
  *    - popup shows the Neural Engine toggle enabled and persists vsrOnAne=true;
  *    - low and medium models execute on the real Apple Neural Engine (vsrBackend === 'ane',
- *      aneMs > 0, HUD shows [VSR on ANE]), with zero VideoFrame leaks (created === closed, maxOpen === 0);
+ *      aneMs > 0, HUD shows [VSR (ANE requested)]), with zero VideoFrame leaks (created === closed, maxOpen === 0);
  *    - enabling VFG keeps VSR on the Neural Engine while running VFG 2x on GPU (vsrBackend === 'ane',
- *      activeStages.vfg === 'active', HUD shows [VFG 2× · VSR on ANE]), with no fallback to WebGPU.
+ *      activeStages.vfg === 'active', HUD shows [VFG 2× · VSR (ANE requested)]), with no fallback to WebGPU.
  *  - With only WebMachineLearningNeuralNetwork (explicit-NPU flag off):
  *    - the Neural Engine probe detects that 'npu' did not reach the ANE and falls back cleanly
  *      to WebGPU with aneFallback pointing at chrome://flags/#webnn-coreml-explicit-gpu-or-npu.
@@ -94,6 +94,8 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       );
       expect(tLow.activeModel).toMatch(/-ane$/);
       expect(tLow.aneFallback).toBeUndefined();
+      expect(tLow.webnnMs).toBeGreaterThan(0);
+      expect(tLow.mapMs).toBeGreaterThanOrEqual(0);
       await expect.poll(() => pictureHidden(page)).toBe(true);
 
       // Composited ANE canvas picture closely correlates with the native video frame.
@@ -116,19 +118,19 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       expect(corr.cStd).toBeGreaterThan(5);
       expect(correlation(corr.vCells, corr.cCells)).toBeGreaterThan(0.97);
 
-      // Enable HUD and resume playback: HUD shows [VSR on ANE] and ANE stage timing.
+      // Enable HUD and resume playback: HUD shows [VSR (ANE requested)] and ANE stage timing.
       await patchSettings(worker, { hudEnabled: true });
       await page.evaluate(() => document.querySelector('video')!.play());
 
-      // HUD shows [VSR on ANE] and ANE stage timing.
+      // HUD shows [VSR (ANE requested)] and ANE stage timing.
       await expect
         .poll(async () => (await readHudLines(page))?.[0] ?? '', { timeout: 10000 })
-        .toContain('[VSR on ANE]');
+        .toContain('[VSR (ANE requested)]');
       const hud = await readHudLines(page);
       expect(hud?.[4]).toMatch(/Stage ANE \d+\.\d+ · VSR \d+\.\d+ ms/);
 
-      // Medium model also runs on ANE.
-      await patchSettings(worker, { qualityLevel: 2 });
+      // Auto selects ANE for Medium even with the manual switch off.
+      await patchSettings(worker, { qualityLevel: 2, autoAne: true, vsrOnAne: false });
       const tMed = await waitForTelemetry(
         worker,
         tabId,
@@ -138,7 +140,7 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       expect(tMed.activeModel).toMatch(/medium.*-ane$/);
 
       // High model (unfolded sr_2x + precomputed residual T) also runs on ANE.
-      await patchSettings(worker, { qualityLevel: 3 });
+      await patchSettings(worker, { qualityLevel: 3, autoAne: false, vsrOnAne: true });
       const tHigh = await waitForTelemetry(
         worker,
         tabId,
@@ -200,7 +202,7 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       expect(tVfg.aneFallback).toBeUndefined();
       await expect
         .poll(async () => (await readHudLines(page))?.[0] ?? '', { timeout: 10000 })
-        .toContain('[VFG 2× · VSR on ANE]');
+        .toContain('[VFG 2× · VSR (ANE requested)]');
       const vfgHud = await readHudLines(page);
       expect(vfgHud?.[4]).toMatch(/Stage VFG \d+\.\d+ · ANE \d+\.\d+ · VSR \d+\.\d+ ms/);
 
@@ -208,7 +210,7 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       const vfgPopup = await context.newPage();
       await vfgPopup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}`);
       await expect(vfgPopup.locator('body')).toHaveAttribute('data-ready', 'true');
-      await expect(vfgPopup.locator('#ane-sub')).toContainText('Neural Engine');
+      await expect(vfgPopup.locator('#ane-sub')).toContainText('WebNN reports NPU · hardware unverified · GPU Frame Gen');
       await vfgPopup.close();
 
       // Turning VFG back off continues cleanly on ANE.
@@ -239,7 +241,7 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
     const { context, dir } = await launchWithFeatures('WebMachineLearningNeuralNetwork');
     try {
       const worker = await serviceWorker(context);
-      await patchSettings(worker, { vsrEnabled: true, vsrOnAne: true, qualityLevel: 1, vfgEnabled: false, trueHdrEnabled: false });
+      await patchSettings(worker, { vsrEnabled: true, autoAne: true, qualityLevel: 2, vfgEnabled: false, trueHdrEnabled: false });
       const url = await servePage(
         context,
         'ane-fallback',

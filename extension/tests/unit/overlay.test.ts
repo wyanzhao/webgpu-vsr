@@ -208,6 +208,22 @@ describe('CanvasOverlay', () => {
     new CanvasOverlay(video as unknown as HTMLVideoElement, { env: fx.env(), onLayout: (l) => layouts.push(l) });
   const canvasOf = (o: CanvasOverlay): FakeNode => o.canvas as unknown as FakeNode;
 
+  it('only writes canvas visibility on transitions or a page rewrite', () => {
+    const o = make();
+    const style = canvasOf(o).style;
+    o.markFramePresented();
+    const before = style.writes;
+    for (let i = 0; i < 120; i++) o.markFramePresented();
+    expect(style.writes).toBe(before);
+    style.setProperty('visibility', 'visible');
+    o.markFramePresented();
+    expect(style.getPropertyPriority('visibility')).toBe('important');
+    style.setProperty('visibility', 'hidden', 'important');
+    o.markFramePresented();
+    expect(style.getPropertyValue('visibility')).toBe('visible');
+    o.destroy();
+  });
+
   describe('style attribute ownership', () => {
     it.each(['restore', 'destroy'])('removes an originally absent style attribute after %s', (action) => {
       video.removeAttribute('style');

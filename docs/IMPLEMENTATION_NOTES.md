@@ -216,13 +216,17 @@ export interface SRComputePipeline {
 }
 ```
 
-Settings (`src/shared/settings.ts`): `{ enabled: boolean; qualityLevel: 1 | 2;
-sharpness: number; hudEnabled: boolean; fastFp16: boolean; siteOverrides: Record<string, boolean> }`,
-defaults `{ enabled: true, qualityLevel: 1, sharpness: 0.25, hudEnabled: false, fastFp16: false, siteOverrides: {} }`.
-Quality 1 is Low and 2 is Medium. The former Basic setting (0) migrates to Low on read.
+The canonical schema is in `src/shared/settings.ts`. Quality 1 is Low, 2 is Medium and
+3 is the unfolded High model. The former Basic setting (0) migrates to Low on read.
+`qualityLock` and `autoAne` default to false. Up to 100 validated rendering snapshots are saved in
+`profiles`, separately from per-host enable decisions in `siteOverrides`. Screen classes use the
+long edge of screen CSS dimensions times the display scale (threshold 3800) and rAF refresh
+(threshold 85 Hz). The scale is devicePixelRatio snapped to 2 above 1.5 and to 1 otherwise, so
+ordinary page zoom keeps the class. Strong zoom (above 150% at 1x, 75% or less at 2x) can still
+change it. This estimates the browser's rendering surface without screen enumeration.
+A matching site profile takes precedence over a screen profile.
 `fastFp16` is an opt-in native-FP16 compute path (default off so the exact-numerics contract applies by default); when enabled, convolutions use `kb=8` tiling with native `f16` accumulation (`8x8` for Low, `8x4` for Medium) and the SR head uses native `f16` arithmetic, reporting `rtx-vsr-low-fp16` / `rtx-vsr-medium-fp16` in telemetry and the HUD.
-High/ultra (quality 3/4) exist only in the native benchmark: the folded browser path cannot run them in budget. A content-type
-mode (anime / live action) is not exposed: SDK 1.1 has no content-type variants.
+Ultra is exclusive to the native benchmark. Playback presets use existing models and controls.
 
 Telemetry (`SessionTelemetry`): `inputWidth, inputHeight, outputWidth, outputHeight, fps,
 gpuTimeMeanMs, gpuTimeP95Ms, droppedFrames, activeModel` (+ `timingSource: 'timestamp'|'cpu'`).
@@ -638,7 +642,12 @@ quantization and zero CPU pixel readbacks.
   with zero CPU pixel readback.
 - **Automatic bypasses & flush guarantees:** `CadenceEstimator` and `DisplayRefreshEstimator`
   (probed exclusively via back-to-back `rAF`s so midpoint intervals cannot skew measured display Hz)
-  automatically bypass VFG for sources `> 60.5 fps` (`bypassed-high-fps`), displays without
+  collect a burst of four intervals every three seconds during playback. The old sample stays
+  active until the next burst completes. At speeds above 1×, regular media deltas divided by
+  playback rate reduce vsync quantisation. Closely spaced samples are averaged to avoid a
+  33/34 ms timestamp sequence exceeding the 60.5 fps gate at 2×. A display interval above
+  0.52 times the source interval bypasses accelerated playback interpolation (0.78 at 1×).
+  The estimators automatically bypass VFG for sources `> 60.5 fps` (`bypassed-high-fps`), displays without
   refresh headroom such as 60 fps on 60 Hz (`bypassed-display-hz`), `playbackRate` outside
   `[0.25, 2.0]` (`bypassed-rate`), rebuffer stalls (`> 120 ms`), or frame-index gaps. Armed
   midpoints and lookahead state flush immediately (and any pending refresh probe `rAF` is
@@ -647,6 +656,9 @@ quantization and zero CPU pixel readbacks.
 - **DVFS-safe adaptive degradation (`AdaptiveDegrader`):** Driven strictly by real overload
   signals (`ringDrops >= 2`, `missedMidpoints >= 4`, or queue latency over budget — never raw
   Apple Silicon DVFS-stretched GPU timestamps):
+  - When quality lock is active, sustained pressure goes directly from level 0 to level 2.
+    Missed ANE midpoint deadlines count towards that decision. Late pending ANE interpolation
+    requests are discarded before dispatch. Manual ANE stays selected under pressure.
   - Level 0: full requested pipeline on real and interpolated frames.
   - Level 1: skips TrueHDR DL-Debander on interpolated midpoint frames (`skipDeband: true`) when
     debanding is enabled.
@@ -680,8 +692,8 @@ quantization and zero CPU pixel readbacks.
   (`#web-machine-learning-neural-network` and `#webnn-coreml-explicit-gpu-or-npu`). On first use
   per content-script lifetime, `probeNeuralEngine()` compares a small FP16 conv+ELU graph on
   `deviceType: 'npu'` (`powerPreference: 'high-performance'`) vs `'gpu'`; if their outputs are
-  bit-identical, Core ML did not route to the Neural Engine and the session falls back cleanly to
-  WebGPU with `aneFallback` explaining which flag to enable.
+  bit-identical the probe cannot establish NPU selection. Manual mode reports an error,
+  while Auto can switch to WebGPU. This probe does not verify placement of individual operations.
 - **ANE cut points & throughput optimizations:**
   - **Zero-channel stripping (bit-exact):** Strips the constant-zero alpha/padding channels before
     crossing into WebNN — folded `low`/`medium` pack `[12, H/2, W/2]` instead of 16 channels (25%
@@ -701,21 +713,20 @@ quantization and zero CPU pixel readbacks.
       planarD3: true` (`PLANAR_D3` in `sr_head.wgsl`), reading planar `[K0, H0, W0]` FP16 directly
       from `d3[slot]` without an `unpack` compute pass or `cat0` allocation (< 8 KB GPU VSR
       activation scratch).
-  - **Depth-3 tensor ring & zero-copy BYOB `MAP_WRITE` bridge (`ANE_PIPELINE_DEPTH = 3`):**
-    `AneVsrNetwork` allocates three independent WebNN input/output tensor pairs (`in[0..2]`,
-    `out[0..2]`) per `MLContext`, paired with depth-3 GPU staging buffers (`x0[0..2]`,
-    `readback[0..2]`, `d3[0..2]`, and pre-mapped `MAP_WRITE | COPY_SRC` upload buffers
-    `upload[0..2]`) in `ComposedPipeline`. `writeTensor` reads the mapped `readback` view directly
-    (zero-copy when synchronous), and `readTensor` writes BYOB directly into
-    `upload[slot].getMappedRange()`, unmaps, copies `upload[slot] → d3[slot]` on the GPU queue,
-    and re-maps asynchronously in the background (eliminating the 33–50 MB/frame JS→WebGPU CPU
-    copy; falls back to `queue.writeBuffer` if BYOB is unsupported).
-- **Data path & scheduling (`maxOpen === 0`):** Every `rVFC` ingests the frame into a persistent
-  `rgba16float` source texture and closes `VideoFrame` synchronously in `finally`.
-  - **VFG OFF (depth-3 pipelined, 4 source slots):** `ComposedPipeline` allocates 4 persistent
-    source slots (`0 | 1 | 2 | 3`) so up to 3 ANE jobs can run concurrently
-    (`aneMaxConcurrency() === 3`) without overwriting the frame being ingested. `VideoSRSession`
-    tags each job with a monotonic sequence number and presents completions strictly in FIFO order,
+  - **Tensor ring and mapped uploads:** Unpaced WebNN Medium with VFG off allocates two tensor
+    pairs and staging sets. Paced Medium, the other variants and VFG reserve three. The context
+    requests the tensors together and reuses the dispatch bindings. Each staging set contains
+    planar input, readback, upload and decoder output buffers. The mapped readback view supplies
+    `writeTensor`. Where BYOB is supported, `readTensor` fills a mapped GPU upload buffer directly.
+    This avoids an extra JavaScript copy. The GPU copies the result to a storage buffer before
+    running the head. These interfaces cannot measure copies inside the browser.
+- **Data path & scheduling:** Every ingested `VideoFrame` closes synchronously in `finally`.
+  - **VFG OFF:** One extra source texture holds the most recent pending frame. Paced Medium
+    has four source textures, including this spare. After two consecutive jobs over 120 ms, the scheduler drains the
+    current jobs and admits one at a time. Six consecutive jobs below 45 ms restore concurrency.
+    This affects admission only. In-flight slots stay reserved, the selected model is unchanged,
+    and seek or pipeline invalidation resets both counters. `aneDepth` reports the admission limit.
+    The session tags jobs with increasing sequence numbers and presents them in FIFO order,
     recording amortized per-frame ANE time (`finishedAt - max(startedAt, aneLastCompleteAtMs)`) so
     overlapped queue waits are not double-counted.
   - **Hybrid VFG (GPU) + VSR (ANE) [+ TrueHDR (GPU)] (depth-3 with real-frame prefetch):**
@@ -731,11 +742,141 @@ quantization and zero CPU pixel readbacks.
 - **Numerics:** Like `fastFp16`, the ANE path is an opt-in tolerance-validated mode (native ANE vs
   exact Metal: 66–67 dB PSNR, ≤ 2 RGBA8 codes; `ane_bridge.wgsl` `fold_pack`, `PLANAR_D3` reads,
   and zero-channel stripping are bit-exact). Exact WebGPU parity tests remain unchanged.
-- **Fail-closed fallback (hard unavailability only):**
+- **Backend selection and recovery:**
   - Zero sharpness skips `aneRunNetwork` (`aneNeedsNetwork() === false`).
-  - Only genuine WebNN unavailability or hard build/runtime/context-loss failure latches WebGPU for
-    the session and reports `aneFallback` in telemetry, HUD, and popup without interrupting
-    playback. Slow ANE execution, dropped frames, or missed midpoints NEVER fall back to WebGPU
-    (they are counted in `droppedFrames` only). Toggling `vsrOnAne` clears the latch and retries.
+  - Manual ANE keeps the selected backend under load. Hard failures restore the original picture
+    and report an error. Changing backend settings permits a retry.
+  - Auto can switch to WebGPU on failure or sustained real-frame replacements with VFG off
+    (two consecutive one-second windows with at least 12 frames and at least 25% replacements).
+    Browser callback gaps alone never trigger the switch.
   - `seeked`, `pause`, `visibilitychange(hidden)`, `detach`, `sourceChanged`, canvas mode switch,
     pipeline rebuild, and `onDeviceLost` bump `aneEpoch` and discard any in-flight/waiting ANE job.
+
+
+### Playback telemetry and comparison
+
+The real frame timestamp travels with the source texture slot through VFG lookahead, ANE
+prefetch and ordered presentation. For prepared images, `realP95Ms` ends when both the image
+handoff and the GPU completion callback have occurred. `queueP95Ms` covers the GPU submission
+from the head to its completion fence. Neither includes a measurement of physical scanout. These overlapping statistics cannot be
+added. The ANE job window records full elapsed times (`aneP95Ms`) and amortized intervals
+(`aneMs`). `mapMs` includes waiting for the upload range. `webnnMs` covers write, dispatch
+and readback. Both are rolling means. `callbackDrops`, `ringDrops` and `aneDrops` reflect
+different events, including missed interpolation. The FPS readout uses actual output submissions.
+
+On the session BYOB path, the output stays mapped until its matching head is encoded.
+A discarded job can reuse that same mapped range. Queue submission precedes remapping.
+Fallback JS output arrays are allocated on first use. The standalone API still allows immediate upload.
+
+Native comparison restores the original picture synchronously and suppresses new submissions
+until release. Split comparison uses a lazy half-width compute pass after enhancement, sharing
+the exact external texture or resident source slot. For an HDR target it converts the unexpanded
+sRGB input into Display P3. It does not change the right half. Focus loss or a visibility change
+clears held shortcuts.
+
+### Display-paced ANE playback
+
+With VFG off and playback rate at least 1.75, rVFC continues to collect source cadence.
+One requestAnimationFrame loop maintains the median refresh interval and checks decoded
+VideoFrame timestamps, closing each sampled frame synchronously. At 2× the clock enters
+alternate-tick mode at 116–124 Hz and keeps it while the estimate stays within 110–130 Hz.
+It admits an output tick once 1.5 measured refresh intervals have elapsed since the last
+opportunity. A missed callback shifts the next opportunity to the first available tick and
+prevents an immediate one-tick catch-up. Adjacent decoded timestamps less than 24 ms apart
+suppress new VideoFrame creation on spare ticks for 500 ms. The next probe detects a lower
+source cadence. Changes in display capabilities invalidate the prediction queue together
+with its sequence counter.
+
+Paced SDR WebNN Medium admits two concurrent jobs, leaving the third physical slot available
+for prepacking or an ordered result. A pending input can start when a prediction finishes,
+even before the next display opportunity. The session encoder combines the mapped tensor
+upload and the unchanged GPU head. The upload remaps only after submission. At 60 Hz and
+in alternate-tick mode, prepared images wait until the first eligible tick at least 27 ms
+after sampling, normally about two 60 Hz intervals. Only one ordered output can advance
+per tick.
+
+When the browser exposes bitmap transfer, the GPU writes an OffscreenCanvas. The completion
+fence starts with the head submission and the six-slot timing ring releases each query after
+readback. The visible canvas consumes the ImageBitmap at the scheduled tick without a second
+GPU submission or fence. An invalidated image closes without being displayed. The backing
+store can still incur internal browser copies. Where bitmap transfer is unavailable the SDR
+path retains a same-format texture per occupied slot through its swapchain copy. HDR and
+VFG use their existing presentation paths. These choices leave backend selection unchanged.
+
+For an uninterrupted interval subtract two reports' refreshSubmits and refreshElapsedMs and
+multiply the ratio by 1000. Compare the submission delta with the refreshTicks delta. The counters
+measure canvas submissions and animation callbacks. They exclude physical display scanout. A gap
+can mean a repeated timestamp, a missing source frame, an unfinished prediction or a busy ring.
+Callback gaps stay visible separately because high-rate sampling may recover frames missing from
+rVFC. Avoid deriving instantaneous rates from the background worker's report timestamps.
+
+#### Offline checks
+
+Run these from the extension directory with VSR_CHROME pointing to a WebNN-capable Chrome
+for Testing executable. Both benchmarks run headlessly on local data. The pipeline test
+uses three synthetic textures. With VSR_BASELINE_SRC pointing to a previous extension/src
+directory it compares the 4K RGBA bytes, then runs the baseline at depths three, two and one
+and the candidate at two and one in forward and reverse order. Each batch uses 12 warmups
+and 60 timed frames. The worker count approximates sustained queue pressure independently
+of the session's display clock. Frame time per completion is the batch duration divided by
+60. Per-job latency runs from texture ingest to GPU completion, including queueing.
+The optional --pace60 run schedules 180 synthetic inputs per batch at 60 per second.
+It counts missing or late completions against two intervals from the scheduled arrival,
+including timer wake-up delay. The test allows three storage slots, releases a prediction
+permit on head submission, and retains one waiting input. It releases the storage slot
+on GPU completion because there is no display clock. Add --limit-storage for a stress
+control with only one storage slot per worker and no waiting input.
+The display check compares GPU output to canvas pixels after image transfer and includes
+three local reference PNGs when VSR_QUALITY_DIR is set.
+
+```sh
+node scripts/bench_ane_pipeline.mjs
+node scripts/bench_ane_pipeline.mjs --pace60
+VSR_CHECK_DISPLAY=1 node scripts/bench_ane_boundary.mjs
+npm run test:unit -- tests/unit/ane_backend.test.ts -t 'three virtual'
+```
+
+The simulated clock runs for three virtual minutes per display with 17–24 ms prediction
+delays and one missing callback in every 241 refreshes. It tests admission and cadence
+without a browser compositor. Keep its results separate from real playback measurements.
+
+#### Visible playback checks
+
+Use a clean Chrome for Testing profile with no native host registration to measure WebNN. Run
+the following from extension, setting VSR_CHROME to the browser executable. Confirm the GPU
+sandbox, effective rate, npu label, exact source and target sizes, and continuous playback.
+
+```sh
+VSR_4K=1 node scripts/real_site_check.mjs --dpr 2 --ane --rate 2 --quality 2 --seconds 20 \
+  --yt-quality hd1080 'https://www.youtube.com/watch?v=aqz-KE-bpKQ#fullscreen'
+```
+
+For visible 4K tests, VSR_4K uses a temporary full-screen Chrome window without DPR emulation.
+Set VSR_SCREEN_X to the display origin in logical points. To measure composited output,
+build the normal extension first, then run the following from extension. The Swift test helper
+requires Screen Recording access. It only reads a 128×8 pixel tag on a 3840×2160 screen with
+1920×1080 logical resolution and top coordinate zero. The marker is present in the temporary
+test build only. Exit the test browser before removing that temporary build.
+
+```sh
+export VSR_TEST_DIST="$(node scripts/mark_display.mjs)"
+probe_dir="$(mktemp -d)"
+swiftc -parse-as-library -O ../native-benchmark/tools/display_probe.swift -o "$probe_dir/display-probe"
+# Run the site test above with this environment. During playback, sample from another shell
+# using the executable path and the screen origin, for example 0 for the first display.
+"$probe_dir/display-probe" 0 15
+```
+
+Each output row contains the ScreenCaptureKit sample timestamp in seconds and the low 20 bits
+of the source timestamp in milliseconds. Ignore comments beginning with #. Report the time
+between distinct decoded tags and include any seek gaps. Capture itself can coalesce updates.
+This does not establish panel scanout. Use a separate instrument for optical measurements.
+
+The optional local Swift host is a separate path. On macOS, run
+`make -C native-benchmark host host-models` at the repository root, then
+`python3 native-benchmark/Host/install.py EXTENSION_ID` to register it for the selected Chrome
+extension. Repeat with `--remove` to unregister. A registered host is tried first for matching
+Low and Medium weights, and the popup enables its switches even without WebNN. The compiled package must match the model, padded dimensions and weight
+digest. Setup travels over native messaging. The extension frame redeems a single-use ticket and
+sends FP16 tensors via three authenticated loopback sockets. This path adds process transfers and
+does not provide hardware verification. Safari omits the native messaging permission and relay.

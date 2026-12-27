@@ -1,6 +1,9 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_SETTINGS,
+  activeProfile,
+  captureProfile,
+  displayKey,
   MAX_SITE_OVERRIDES,
   SETTINGS_STORAGE_KEY,
   SerialQueue,
@@ -55,6 +58,9 @@ describe('defaults', () => {
       hudEnabled: false,
       fastFp16: false,
       vsrOnAne: false,
+      qualityLock: false,
+      autoAne: false,
+      profiles: {},
       trueHdrEnabled: false,
       trueHdrLuminance: 650,
       trueHdrContrast: 100,
@@ -358,4 +364,31 @@ describe('storage helpers', () => {
     stop();
     expect(listeners.size).toBe(0);
   });
+});
+
+it('keeps site and screen snapshots independent, rejects malformed profiles and restores inherited settings', () => {
+  const global = defaultSettings();
+  const key = displayKey(120, 1920, 1080, 2);
+  const screen = captureProfile({ ...global, qualityLevel: 2, autoAne: true });
+  const site = captureProfile({ ...global, qualityLevel: 3, qualityLock: true });
+  const raw = applySettingsPatch(global, { profiles: {
+    [key]: screen, 'site:example.org': site, 'site:invalid/': site, 'site:bad': { ...site, sharpness: 4 },
+  } });
+  expect(raw.profiles).toEqual({ [key]: screen, 'site:example.org': site });
+  expect(activeProfile(raw, 'example.org', key)).toBe('site:example.org');
+  expect(activeProfile(raw, 'elsewhere', key)).toBe(key);
+  expect(activeProfile(raw, null, displayKey(60, 1920, 1080, 2))).toBe('');
+  expect(activeProfile(raw, null, displayKey(120, 1512, 982, 2))).toBe('');
+  const next = applySettingsPatch(raw, { profiles: { 'site:example.org': null } });
+  expect(activeProfile(next, 'example.org', key)).toBe(key);
+  expect(next.qualityLevel).toBe(1);
+  expect(global.profiles).toEqual({});
+});
+
+it('keeps the screen class when page zoom scales devicePixelRatio', () => {
+  for (const zoom of [0.8, 0.9, 1, 1.1, 1.25, 1.5, 2]) {
+    expect(displayKey(120, 1728, 1117, 2 * zoom)).toBe('screen:compact-fast');
+    expect(displayKey(60, 1920, 1080, 2 * zoom)).toBe('screen:4k-standard');
+  }
+  for (const zoom of [0.5, 1, 1.25, 1.5]) expect(displayKey(60, 1920, 1080, zoom)).toBe('screen:compact-standard');
 });

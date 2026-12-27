@@ -10,7 +10,7 @@
  * - toolbar badge per tab (see badgeFor in shared/messages.ts).
  */
 
-import { LOG_PREFIX, httpHostname, isBenignMessagingError } from '../shared/env';
+import { CORE_ML_HOST, LOG_PREFIX, httpHostname, isBenignMessagingError } from '../shared/env';
 import {
   badgeFor,
   isFrameReport,
@@ -161,8 +161,20 @@ async function handleRequest(message: RequestMessage, sender: chrome.runtime.Mes
   }
 }
 
+/** One-time tickets a relay frame exchanges for its Core ML host endpoint. */
+const tickets = new Map<string, { tabId: number; endpoint: unknown }>();
+
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) return false;
+  if (sender.url === chrome.runtime.getURL('relay.html') && (message as { type?: string })?.type === 'CLAIM_VSR_SESSION') {
+    const ticket = (message as { ticket: string }).ticket;
+    const grant = tickets.get(ticket);
+    if (grant && grant.tabId === sender.tab?.id) {
+      tickets.delete(ticket);
+      sendResponse(grant.endpoint);
+    }
+    return false;
+  }
   if (!isRequestMessage(message)) {
     // Broadcasts (SETTINGS_CHANGED) and responses are not for us; reject malformed requests.
     const type = typeof message === 'object' && message !== null ? (message as { type?: unknown }).type : undefined;
@@ -212,4 +224,35 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   void clearTab(tabId)
     .then(async () => applyBadge(tabId, await loadSettings(), nextHost ? { tabId, host: nextHost, frames: [] } : null))
     .catch((err: unknown) => console.error(`${LOG_PREFIX} navigation cleanup failed`, err));
+});
+
+// A dedicated port owns each model session. Never forward video bytes over JSON.
+chrome.runtime.onConnect?.addListener(client => {
+  if (client.name !== 'vsr-coreml' || client.sender?.id !== chrome.runtime.id ||
+      !client.sender.tab || !chrome.runtime.connectNative) return;
+  const host = chrome.runtime.connectNative(CORE_ML_HOST);
+  let sent = false;
+  client.onMessage.addListener(config => {
+    if (sent) return;
+    sent = true;
+    host.postMessage(config);
+  });
+  const ticket = crypto.randomUUID();
+  host.onMessage.addListener(reply => {
+    if (reply.error) {
+      client.postMessage(reply);
+      return;
+    }
+    tickets.set(ticket, { tabId: client.sender!.tab!.id!, endpoint: reply });
+    client.postMessage({ ticket });
+  });
+  host.onDisconnect.addListener(() => {
+    tickets.delete(ticket);
+    void chrome.runtime.lastError;
+    client.disconnect();
+  });
+  client.onDisconnect.addListener(() => {
+    tickets.delete(ticket);
+    host.disconnect();
+  });
 });

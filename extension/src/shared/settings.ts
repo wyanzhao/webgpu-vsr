@@ -51,6 +51,9 @@ export const SETTINGS_PATCH_KEYS = [
   'vfgEnabled',
   'vfgShotCutDetection',
   'siteOverrides',
+  'qualityLock',
+  'autoAne',
+  'profiles',
 ] as const;
 
 export interface UserSettings {
@@ -65,9 +68,9 @@ export interface UserSettings {
   /** Optional native FP16 kernel mode (faster, visually identical; exact f32 when false). */
   fastFp16: boolean;
   /**
-   * Experimental (Chrome): run the VSR U-Net body on the Apple Neural Engine through WebNN when
-   * frame generation is off. Needs chrome://flags/#web-machine-learning-neural-network and
-   * #webnn-coreml-explicit-gpu-or-npu; falls back to WebGPU otherwise.
+   * Experimental (Chrome): run the VSR U-Net body on the Apple Neural Engine through WebNN with or
+   * without frame generation. Needs chrome://flags/#web-machine-learning-neural-network and
+   * #webnn-coreml-explicit-gpu-or-npu; otherwise the session reports an error (only autoAne falls back to WebGPU).
    */
   vsrOnAne: boolean;
   /** Enable RTX Video Auto HDR (TrueHDR SDR-to-HDR). */
@@ -88,6 +91,12 @@ export interface UserSettings {
   vfgShotCutDetection: boolean;
   /** Per-hostname explicit enable (true) / disable (false). Absent = follow the site rule. */
   siteOverrides: Record<string, boolean>;
+  /** Under load, pause frame generation before skipping TrueHDR debanding. */
+  qualityLock: boolean;
+  /** Choose WebGPU or the Neural Engine per configuration; overrides vsrOnAne. */
+  autoAne: boolean;
+  /** Rendering settings by `site:<host>` or `screen:<class>`; a site profile wins over a screen one. */
+  profiles: Record<string, PlaybackProfile>;
 }
 
 /**
@@ -112,6 +121,9 @@ export interface SettingsPatch {
   vfgEnabled?: boolean;
   vfgShotCutDetection?: boolean;
   siteOverrides?: Record<string, boolean | null>;
+  qualityLock?: boolean;
+  autoAne?: boolean;
+  profiles?: Record<string, PlaybackProfile | null>;
 }
 
 export const SETTINGS_STORAGE_KEY = 'settings';
@@ -134,6 +146,9 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   vfgEnabled: false,
   vfgShotCutDetection: true,
   siteOverrides: Object.freeze({}) as Record<string, boolean>,
+  autoAne: false,
+  qualityLock: false,
+  profiles: Object.freeze({}),
 });
 
 /** Upper bound on stored overrides so a corrupted or hostile value cannot grow without limit. */
@@ -166,7 +181,7 @@ export function modelIdForSettings(qualityLevel: QualityLevel, profile: ModelPro
 }
 
 export function defaultSettings(): UserSettings {
-  return { ...DEFAULT_SETTINGS, siteOverrides: {} };
+  return { ...DEFAULT_SETTINGS, profiles: {}, siteOverrides: {} };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -242,6 +257,54 @@ function sanitizeOverrides(raw: unknown): Record<string, boolean> {
   return out;
 }
 
+// Store only rendering parameters. Site blocking, master switch and HUD stay global.
+const PROFILE_FIELDS = [
+  'qualityLevel', 'modelProfile', 'sharpness', 'fastFp16', 'vsrOnAne', 'autoAne', 'qualityLock',
+  'trueHdrEnabled', 'trueHdrDebanding', 'trueHdrLuminance', 'trueHdrContrast',
+  'trueHdrSaturation', 'trueHdrMiddleGray', 'vfgEnabled', 'vfgShotCutDetection',
+] as const;
+export type PlaybackProfile = Pick<UserSettings, typeof PROFILE_FIELDS[number]>;
+export const PROFILE_LIMIT = 100;
+
+export function captureProfile(settings: UserSettings): PlaybackProfile {
+  return Object.fromEntries(PROFILE_FIELDS.map(k => [k, settings[k]])) as PlaybackProfile;
+}
+
+/**
+ * Screen class from the measured refresh rate and `screen` / `devicePixelRatio` values. Page zoom
+ * scales devicePixelRatio, so it is snapped to the 1x or 2x a macOS display really has.
+ */
+export function displayKey(hz: number, cssWidth: number, cssHeight: number, pixelRatio: number): string {
+  if (!(hz > 0)) return '';
+  const scale = pixelRatio > 1.5 ? 2 : 1;
+  return 'screen:' + (Math.max(cssWidth, cssHeight) * scale >= 3800 ? '4k' : 'compact') + (hz >= 85 ? '-fast' : '-standard');
+}
+
+export function activeProfile(settings: UserSettings, host: string | null, screen: string): string {
+  const site = host ? 'site:' + host : '';
+  return settings.profiles[site] ? site : settings.profiles[screen] ? screen : '';
+}
+
+function readProfiles(raw: unknown, patch: boolean): Record<string, PlaybackProfile | null> {
+  const result: Record<string, PlaybackProfile | null> = {};
+  if (!isRecord(raw)) return result;
+  let count = 0;
+  for (const [key, value] of Object.entries(raw)) {
+    if (count >= PROFILE_LIMIT) break;
+    if (!/^screen:(compact|4k)-(fast|standard)$/.test(key) &&
+        !(key.startsWith('site:') && normalizeHostname(key.slice(5)) === key.slice(5))) continue;
+    if (value === null && patch) result[key] = null;
+    else if (isRecord(value)) {
+      // Never recurse into a nested profiles dictionary.
+      const clean = captureProfile(sanitizeSettings({ ...value, profiles: undefined, siteOverrides: undefined }));
+      if (!PROFILE_FIELDS.every(k => clean[k] === value[k])) continue;
+      result[key] = clean;
+    } else continue;
+    count++;
+  }
+  return result;
+}
+
 /** Turns any stored value into valid settings, falling back to the default per field. */
 export function sanitizeSettings(raw: unknown): UserSettings {
   const base = defaultSettings();
@@ -264,6 +327,9 @@ export function sanitizeSettings(raw: unknown): UserSettings {
     vfgEnabled: typeof raw.vfgEnabled === 'boolean' ? raw.vfgEnabled : base.vfgEnabled,
     vfgShotCutDetection: typeof raw.vfgShotCutDetection === 'boolean' ? raw.vfgShotCutDetection : base.vfgShotCutDetection,
     siteOverrides: sanitizeOverrides(raw.siteOverrides),
+    autoAne: raw.autoAne === true,
+    qualityLock: raw.qualityLock === true,
+    profiles: readProfiles(raw.profiles, false) as Record<string, PlaybackProfile>,
   };
 }
 
@@ -310,6 +376,10 @@ export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
     }
     if (any) patch.siteOverrides = overrides;
   }
+  if (typeof raw.qualityLock === 'boolean') patch.qualityLock = raw.qualityLock;
+  if (typeof raw.autoAne === 'boolean') patch.autoAne = raw.autoAne;
+  const profiles = readProfiles(raw.profiles, true);
+  if (Object.keys(profiles).length) patch.profiles = profiles;
   return patch;
 }
 
@@ -325,11 +395,19 @@ export function applySettingsPatch(current: UserSettings, rawPatch: unknown): Us
       else siteOverrides[host] = value;
     }
   }
-  return sanitizeSettings({ ...base, ...patch, siteOverrides });
+  const profiles = { ...base.profiles };
+  for (const [key, value] of Object.entries(patch.profiles ?? {})) {
+    if (value === null) delete profiles[key];
+    else profiles[key] = value;
+  }
+  return sanitizeSettings({ ...base, ...patch, siteOverrides, profiles });
 }
 
 export function settingsEqual(a: UserSettings, b: UserSettings): boolean {
   if (
+    a.autoAne !== b.autoAne ||
+    a.qualityLock !== b.qualityLock ||
+    (a.profiles !== b.profiles && JSON.stringify(a.profiles) !== JSON.stringify(b.profiles)) ||
     a.enabled !== b.enabled ||
     a.vsrEnabled !== b.vsrEnabled ||
     a.qualityLevel !== b.qualityLevel ||

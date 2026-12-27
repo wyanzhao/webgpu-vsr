@@ -184,7 +184,42 @@ personal-use extension.
 
 ## Usage
 
-Open a video page and click the extension icon:
+### Faster playback and comparison
+
+Set playback speed in the player. The popup presets change enhancement settings only.
+**2× · Real frames** selects Streaming Medium, sharpness 0.25, FP16 acceleration off,
+quality lock on and interpolation off. **2× · Smooth motion** also enables interpolation.
+Choose the first on a 60 Hz display. On a 120 Hz display the second can interpolate 24, 25 or
+30 fps video at double speed if there is enough headroom. A 60 fps source at double speed
+already demands 120 real frames/s. Neither preset changes the VSR master switch or enables WebNN.
+
+| Shortcut on the video page | Action |
+|---|---|
+| Hold Option + Shift + B | Reveal the browser's native picture. Release to resume enhancement. |
+| Hold Option + Shift + S | Compare bilinear input on the left and enhanced output on the right. On generated frames both sides use the same midpoint. |
+| Option + Shift + H | Toggle the HUD in the focused frame for this page. |
+
+Focus the player first, particularly for embedded video. Shortcuts ignore editable fields.
+The comparison pass runs only in split view. The white centre line belongs to the input half.
+
+Expand **Quality lock, auto ANE & profiles** to save the current rendering settings.
+**Save site** applies to the top-level host. **Save screen** groups screens by estimated pixel size
+and measured browser refresh class. Screens in the same class share a profile. The site wins
+over the screen, then global settings apply. Changes edit the active profile. **Forget** removes
+it. Enhancement, site enable, VSR enable and HUD switches stay outside these snapshots.
+Quality lock preserves debanding during overload by suspending interpolation first. All modes
+respect the selected VSR tier. **Auto GPU / ANE** is opt-in. It requests the Neural Engine for
+Medium, High or combined effects, with standalone Low on WebGPU. The usual WebNN checks apply.
+With frame generation off, Auto switches the session to WebGPU at the same quality if at least
+25% of real inputs replace pending jobs in each of two consecutive one-second windows (at least
+12 inputs per window). It ignores browser callback gaps. Toggle Auto off and on to retry.
+Manual ANE stays selected on overload. If WebNN fails, playback returns to the original video with an error until you switch backends or retry.
+
+**Export stats** saves a local JSON snapshot of the tab's video telemetry without page URLs,
+hostnames, frame pixels or free-form error strings. Real-frame p95 includes lookahead, staging and
+GPU completion after the video callback. Display scanout and decoder time are outside this interval.
+
+### Individual controls
 
 - **Master & per-site switches:** Enable or disable processing globally or for the current tab's
   hostname (including embedded players when the top-level site is disabled). Disabling removes
@@ -199,10 +234,17 @@ Open a video page and click the extension icon:
   - **Fast FP16** (off by default): Native FP16 convolution accumulation and SR head (`±1 LSB`,
     `≥61 dB PSNR-Y` vs exact F32) for ~25–30% lower GPU frame time.
   - **Run VSR on Neural Engine** (Chrome, off by default): Offloads the VSR U-Net body (and unfolded
-    `high` head) to the Apple Neural Engine via WebNN with a depth-3 zero-copy staging pipeline,
+    `high` head) to WebNN with an NPU request and a bounded two- or three-slot tensor pipeline,
     leaving GPU headroom for VFG 2× and Auto HDR. Requires Chrome flags
-    `chrome://flags/#webmachinelearning-neural-network` and
+    `chrome://flags/#web-machine-learning-neural-network` and
     `chrome://flags/#webnn-coreml-explicit-gpu-or-npu` enabled.
+    Check the popup for the compiled graph's reported device. A CPU, GPU or slow-path warning
+    leaves the manual choice intact. The NPU label alone cannot establish per-operator placement.
+    At 1.75× and above with VFG off, the ANE session checks for new video timestamps on display
+    refresh and presents at most one queued result per tick. A high callback gap count alone
+    no longer means that those frames were missed. For a 60 Hz display and a 60 fps source
+    at 2×, expect the player to discard about half of the 120 source frames per second.
+    See [measurement details](docs/IMPLEMENTATION_NOTES.md#display-paced-ane-playback).
 - **Auto HDR (TrueHDR)** (off by default; requires an HDR/XDR display):
   - Live zero-rebuild sliders for **Peak Luminance** (`400–2000` nits, default `650`),
     **Contrast** (`0–200`, default `100`), **Saturation** (`0–200`, default `100`),

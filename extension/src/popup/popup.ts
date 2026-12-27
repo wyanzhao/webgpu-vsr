@@ -9,13 +9,19 @@
  * opened directly (e.g. in its own tab for inspection).
  */
 
-import { LOG_PREFIX, httpHostname } from '../shared/env';
+import { executionLabels } from '../shared/ane_execution';
+import { CORE_ML_HOST, LOG_PREFIX, httpHostname } from '../shared/env';
 import { sendRequest, type SessionTelemetry, type TabState, type VideoReport } from '../shared/messages';
 import {
   DEFAULT_SETTINGS,
   MODEL_PROFILE_LABELS,
+  PROFILE_LIMIT,
   QUALITY_LABELS,
+  activeProfile,
+  applySettingsPatch,
+  captureProfile,
   coerceModelProfile,
+  displayKey,
   coerceQualityLevel,
   coerceTrueHdrContrast,
   coerceTrueHdrLuminance,
@@ -92,6 +98,10 @@ let tabState: TabState | null = null;
 let tabId: number | null = null;
 let tabHost: string | null = null;
 let pendingWrites = 0;
+/** Writes started so far; tells a tab-state poll that its settings are out of date. */
+let writes = 0;
+/** The optional Core ML host answered; it needs no WebNN. */
+let nativeHost = false;
 let pollTimer: number | null = null;
 let displayHasHdr = typeof window.matchMedia === 'function' ? window.matchMedia('(dynamic-range: high)').matches : false;
 
@@ -115,6 +125,10 @@ function formatActiveTitle(t: SessionTelemetry | null): string {
   if (stages.vsr) tags.push(t?.vsrBackend === 'ane' ? 'VSR (ANE)' : 'VSR');
   if (stages.trueHdr) tags.push('HDR');
   if (stages.vfg === 'active') tags.push('2×');
+  else if (stages.vfg !== 'off') {
+    tags.push(({ 'bypassed-display-hz': 'Display limit', 'bypassed-rate': 'Playback speed',
+      'bypassed-high-fps': 'High FPS', degraded: 'Real frames first' })[stages.vfg]);
+  }
   return tags.length > 0 ? `Active · ${tags.join(' + ')}` : 'Active';
 }
 
@@ -138,7 +152,19 @@ function describeVideo(v: VideoReport): { title: string; detail: string } {
       const detail =
         `${dims(t.inputWidth, t.inputHeight)} → ${dims(t.outputWidth, t.outputHeight)} · ${t.activeModel}${range}\n` +
         `GPU ${t.gpuTimeMeanMs.toFixed(2)} ms (p95 ${t.gpuTimeP95Ms.toFixed(2)})${aneText} · ${fpsText} · ${t.droppedFrames} dropped · ${timing}`;
-      return { title: formatActiveTitle(t), detail };
+      const lines = [detail];
+      if (t.webnnMs) {
+        const runtime = t.activeModel.includes('-coreml-') ? 'Core ML' : 'WebNN';
+        const depth = t.aneDepth ? ` · Depth ${t.aneDepth}` : '';
+        lines.push(`Map ${(t.mapMs ?? 0).toFixed(1)} ms · ${runtime} ${t.webnnMs.toFixed(1)} ms mean${depth}`);
+      }
+      if (t.refreshTicks) lines.push(`Display-paced · ${t.refreshSubmits} submissions`);
+      if (t.aneExecution) lines.push(executionLabels[t.aneExecution]);
+      if ((t.droppedFrames || t.callbackDrops) && t.ringDrops !== undefined) {
+        lines.push(`Callback gaps ${t.callbackDrops ?? 0} · GPU drops ${t.ringDrops} · ANE ${t.aneDrops ?? 0}`);
+      }
+      lines.push(`Submitted ${t.presentedFrames}`);
+      return { title: formatActiveTitle(t), detail: lines.join('\n') };
     }
     case 'eligible':
       return {
@@ -156,7 +182,7 @@ function describeVideo(v: VideoReport): { title: string; detail: string } {
   }
 }
 
-function renderStatus(videos: VideoReport[]): void {
+function renderStatus(videos: VideoReport[], settings: UserSettings | null): void {
   let state: string;
   let text: string;
   const h = host();
@@ -209,34 +235,71 @@ function isChromium(): boolean {
 function renderAne(s: UserSettings, videos: VideoReport[]): void {
   const chromium = isChromium();
   ui.aneRow.hidden = !chromium;
+  $('auto-row').hidden = !chromium;
+  $<HTMLInputElement>('auto-ane').checked = s.autoAne;
+  $<HTMLInputElement>('auto-ane').disabled = !('ml' in navigator) && !nativeHost && !s.autoAne;
   if (!chromium) {
     ui.aneFlagsRow.hidden = true;
     return;
   }
   const webnn = 'ml' in navigator;
-  ui.vsrOnAne.checked = s.vsrOnAne;
-  // Without WebNN the switch can still be turned off, never on.
-  ui.vsrOnAne.disabled = !webnn && !s.vsrOnAne;
+  ui.vsrOnAne.checked = s.autoAne ? videos.some(v => v.telemetry?.vsrBackend === 'ane') : s.vsrOnAne;
+  const available = webnn || nativeHost;
+  // Without a backend the switch can still be turned off, never on.
+  ui.vsrOnAne.disabled = s.autoAne || (!available && !s.vsrOnAne);
   const fallback = videos.map((v) => v.telemetry?.aneFallback).find((r): r is string => typeof r === 'string');
-  const running = videos.some((v) => v.telemetry?.vsrBackend === 'ane');
+  const active = videos.filter((v) => v.telemetry?.vsrBackend === 'ane');
+  const states = active.map(v => v.telemetry?.aneExecution);
+  const execution = states.find(s => s === 'slow' || s === 'cpu' || s === 'gpu') ?? states[0] ?? 'unknown';
   const runningWithVfg = videos.some((v) => v.telemetry?.vsrBackend === 'ane' && v.telemetry?.activeStages?.vfg === 'active');
-  if (!webnn) {
+  if (!available) {
     ui.aneSub.textContent = 'Needs WebNN: enable #web-machine-learning-neural-network and #webnn-coreml-explicit-gpu-or-npu';
   } else if (fallback) {
     ui.aneSub.textContent = `Using WebGPU: ${fallback}`;
-  } else if (runningWithVfg) {
-    ui.aneSub.textContent = 'Running on the Neural Engine (with GPU Frame Gen)';
-  } else if (running) {
-    ui.aneSub.textContent = 'Running on the Neural Engine (1 frame latency)';
-  } else {
+  } else if (active.length) {
+    ui.aneSub.textContent = executionLabels[execution] + (runningWithVfg ? ' · GPU Frame Gen' : '');
+  } else if (s.autoAne) {
+    ui.aneSub.textContent = 'Automatic selection · WebGPU for standalone Low';
+  } else if (webnn) {
     ui.aneSub.textContent = 'Experimental: VSR on the ANE via WebNN';
+  } else {
+    ui.aneSub.textContent = 'Experimental: Low and Medium on the ANE via the Core ML host';
   }
-  ui.aneFlagsRow.hidden = webnn && !(fallback && /flags/.test(fallback));
+  ui.aneFlagsRow.hidden = available && !(fallback && /flags/.test(fallback));
+}
+
+let screenKey = '';
+let scope = '';
+
+function effective(): UserSettings | null {
+  return settings && scope ? { ...settings, ...settings.profiles[scope] } : settings;
 }
 
 function render(): void {
-  const videos = tabState ? tabState.frames.flatMap((f) => f.videos) : [];
-  renderStatus(videos);
+  const raw = settings;
+  const videos = tabState ? tabState.frames.flatMap(f => f.videos) : [];
+  const live = videos.find(v => v.state === 'active' && v.telemetry)?.telemetry;
+  if (live?.displayHz) screenKey = displayKey(live.displayHz, screen.width, screen.height, devicePixelRatio);
+  scope = raw ? activeProfile(raw, host(), screenKey) : '';
+  const selected = effective();
+  renderStatus(videos, selected);
+  const rate = live?.playbackRate ?? 1;
+  const hz = live?.displayHz ? ' · ' + Math.round(live.displayHz) + ' Hz' : '';
+  $('live-rate').textContent = live ? `${live.inputHeight}p → ${live.outputHeight}p · ${rate}× · ${live.fps.toFixed(1)} fps${hz}` : 'Waiting for video';
+  const ane = live?.aneP95Ms ? ` · ANE job ${live.aneP95Ms.toFixed(1)} ms` : '';
+  $('live-timing').textContent = live ? `P95 · Real frame ${(live.realP95Ms ?? 0).toFixed(1)} ms${ane} · ${live.droppedFrames} drops` : '';
+  $<HTMLButtonElement>('export').disabled = !live;
+  $('profile-name').textContent = scope ? 'Editing ' + scope.replace(':', ' · ')
+    : isChromium() ? 'Quality lock, auto ANE & profiles' : 'Quality lock & profiles';
+  $('scope-label').textContent = (screenKey || 'Play video to detect display') + ' · Site overrides screen. Master, VSR and HUD switches are global.';
+  $<HTMLButtonElement>('save-site').disabled = !host();
+  $<HTMLButtonElement>('save-screen').disabled = !live?.displayHz;
+  $<HTMLButtonElement>('forget').disabled = !scope;
+  renderControls(selected, videos);
+}
+
+function renderControls(settings: UserSettings | null, videos: VideoReport[]): void {
+  $<HTMLInputElement>('quality-lock').checked = settings?.qualityLock ?? false;
   if (settings) {
     const h = host();
     ui.enabled.checked = settings.enabled;
@@ -309,16 +372,28 @@ function render(): void {
 }
 
 async function update(patch: SettingsPatch): Promise<void> {
+  if (scope && settings && !patch.profiles && patch.enabled === undefined && patch.vsrEnabled === undefined &&
+      patch.hudEnabled === undefined && !patch.siteOverrides) {
+    patch = { profiles: { [scope]: captureProfile(applySettingsPatch(effective()!, patch)) } };
+  }
+  // A profile edit writes a whole snapshot, so the next edit must already see this one.
+  if (settings) {
+    settings = applySettingsPatch(settings, patch);
+    render();
+  }
   pendingWrites++;
+  writes++;
+  let saved: UserSettings | null = null;
   try {
-    const response = await sendRequest({ type: 'UPDATE_SETTINGS', patch });
-    settings = response.settings;
+    saved = (await sendRequest({ type: 'UPDATE_SETTINGS', patch })).settings;
     showError(null);
   } catch (err) {
     showError(`Could not save settings: ${err instanceof Error ? err.message : String(err)}`);
-    settings = await loadSettings().catch(() => settings);
+    saved = await loadSettings().catch(() => null);
   } finally {
     pendingWrites--;
+    // An earlier response does not contain the writes still on their way.
+    if (pendingWrites === 0 && saved) settings = saved;
     render();
   }
 }
@@ -326,9 +401,10 @@ async function update(patch: SettingsPatch): Promise<void> {
 async function refreshTabState(): Promise<void> {
   if (tabId === null) return;
   try {
+    const writesBefore = writes;
     const response = await sendRequest({ type: 'GET_TAB_STATE', tabId });
     tabState = response.state;
-    if (pendingWrites === 0) settings = response.settings;
+    if (pendingWrites === 0 && writes === writesBefore) settings = response.settings;
     render();
   } catch (err) {
     console.warn(`${LOG_PREFIX} tab state unavailable`, err);
@@ -354,7 +430,48 @@ async function resolveTab(): Promise<void> {
   }
 }
 
+function saveProfile(key: string): void {
+  const current = effective();
+  if (!key || !current) return;
+  if (!current.profiles[key] && Object.keys(current.profiles).length >= PROFILE_LIMIT) {
+    showError('Profile limit reached. Forget an existing profile first.');
+    return;
+  }
+  void update({ profiles: { [key]: captureProfile(current) } });
+}
+
 function bind(): void {
+  $('quality-lock').onchange = () => void update({ qualityLock: $<HTMLInputElement>('quality-lock').checked });
+  $('auto-ane').onchange = () => void update({ autoAne: $<HTMLInputElement>('auto-ane').checked });
+  $('save-site').onclick = () => { if (host()) saveProfile('site:' + host()); };
+  $('save-screen').onclick = () => saveProfile(screenKey);
+  $('forget').onclick = () => { if (scope) void update({ profiles: { [scope]: null } }); };
+  $('export').onclick = () => {
+    const samples = tabState?.frames.flatMap(f => f.videos.flatMap(v => {
+      if (!v.telemetry) return [];
+      const t = { ...v.telemetry };
+      delete t.aneFallback;
+      return [t];
+    }));
+    const a = document.createElement('a');
+    a.download = 'vsr-playback.json';
+    a.href = URL.createObjectURL(new Blob([JSON.stringify(samples, null, 2)], { type: 'application/json' }));
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+  const preset = $<HTMLSelectElement>('preset');
+  preset.onchange = () => {
+    const mode = preset.value;
+    preset.value = '';
+    if (!mode) return;
+    void update({
+      qualityLevel: mode === 'eco' ? 1 : 2,
+      modelProfile: mode === 'film' ? 'highbitrate' : 'streaming',
+      sharpness: mode === 'animation' ? 0.15 : 0.25,
+      qualityLock: true, vfgEnabled: mode === 'smooth', fastFp16: false,
+      ...(mode === 'eco' ? { trueHdrEnabled: false } : {}),
+    });
+  };
   ui.enabled.addEventListener('change', () => void update({ enabled: ui.enabled.checked }));
   ui.hud.addEventListener('change', () => void update({ hudEnabled: ui.hud.checked }));
   ui.site.addEventListener('change', () => {
@@ -449,8 +566,21 @@ function bind(): void {
   });
 }
 
+/** The host answers an empty setup with an error and exits; Chrome rejects if none is registered. */
+async function probeNativeHost(): Promise<void> {
+  if (!isChromium() || 'ml' in navigator || !chrome.runtime.sendNativeMessage) return;
+  try {
+    await chrome.runtime.sendNativeMessage(CORE_ML_HOST, {});
+    nativeHost = true;
+    render();
+  } catch {
+    // Not installed: the switches keep pointing at the WebNN flags.
+  }
+}
+
 async function init(): Promise<void> {
   bind();
+  void probeNativeHost();
   try {
     settings = (await sendRequest({ type: 'GET_SETTINGS' })).settings;
   } catch (err) {

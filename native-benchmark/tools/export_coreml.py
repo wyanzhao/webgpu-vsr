@@ -78,10 +78,12 @@ class Weights:
 
 def build_program(model: dict, w0: int, h0: int, cut: str):
     W = Weights(model)
-    cin = model["input_channels"]
+    cin = 12 if cut == "packed" else model["input_channels"]
 
     def conv(x, cid, elu: bool, bias: bool = True):
         w, b = W.conv(cid)
+        if cut == "packed" and cid in ("rb0.c0", "rb0.projection"):
+            w = np.ascontiguousarray(w[:, [i for i in range(16) if i % 4 != 3]])
         pad = (w.shape[2] - 1) // 2
         kwargs = dict(x=x, weight=w, strides=[1, 1], pad_type="custom", pad=[pad] * 4, name=cid.replace(".", "_"))
         if bias:
@@ -112,7 +114,7 @@ def build_program(model: dict, w0: int, h0: int, cut: str):
             u = conv(u, f"tb{j}.u", elu=True)
             cat = mb.concat(values=[u, skips[3 - j]], axis=1, name=f"tb{j}_cat")
             d = rb(cat, f"tb{j}")
-        if cut == "d3":
+        if cut in ("d3", "packed"):
             return mb.identity(x=d, name="d3")
         h = conv(d, "head.c0", elu=True)
         return mb.identity(x=conv(h, "head.c1", elu=False), name="logits")

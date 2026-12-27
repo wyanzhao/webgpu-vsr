@@ -10,6 +10,9 @@
 
 export const LOG_PREFIX = '[webgpu-vsr]';
 
+/** Native messaging name of the optional Core ML host (native-benchmark/Host). */
+export const CORE_ML_HOST = 'com.metalvsr.coreml';
+
 /** True when `chrome.runtime` is reachable and the extension context has not been invalidated. */
 export function hasExtensionContext(): boolean {
   try {

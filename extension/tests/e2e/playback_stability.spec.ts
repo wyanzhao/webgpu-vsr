@@ -9,6 +9,7 @@ import {
   openPage,
   openPageWithExtensionWorld,
   patchSettings,
+  pictureHidden,
   playerPage,
   servePage,
   serviceWorker,
@@ -99,4 +100,51 @@ test.describe('playback stability', () => {
     expect((await onlyVideo(worker, tabId))?.state).toBe('active');
     expect(errors).toEqual([]);
   });
+});
+
+test('2× keeps Medium locked and holds the native picture until Option Shift B is released', async ({ context }) => {
+  const worker = await serviceWorker(context);
+  await patchSettings(worker, { qualityLevel: 2, qualityLock: true, vfgEnabled: true });
+  const url = await servePage(context, 'double-rate', playerPage([
+    { id: 'double', width: 1440, height: 810, clip: 'clip_540p30.webm', loop: true },
+  ]));
+  const { page, errors } = await openPage(context, url);
+  const tabId = await tabIdFor(worker, url);
+  await page.evaluate(() => { document.querySelector('video')!.playbackRate = 2; });
+  const t = await waitForTelemetry(worker, tabId, s => s.playbackRate === 2 && !!s.displayHz && s.presentedFrames > 35);
+  expect(t.activeModel).toContain('medium');
+  expect(t.queueP95Ms).toBeGreaterThan(0);
+  expect(t.realP95Ms).toBeGreaterThan(0);
+  expect(t.droppedFrames).toBe(t.aneDrops! + t.callbackDrops! + t.ringDrops!);
+  await expect.poll(() => pictureHidden(page)).toBe(true);
+  await page.keyboard.down('Alt');
+  await page.keyboard.down('Shift');
+  await page.keyboard.down('KeyB');
+  await expect.poll(() => pictureHidden(page)).toBe(false);
+  await page.waitForTimeout(150);
+  expect(await pictureHidden(page)).toBe(false);
+  await page.keyboard.up('KeyB');
+  await page.keyboard.up('Shift');
+  await page.keyboard.up('Alt');
+  await expect.poll(() => pictureHidden(page)).toBe(true);
+  expect(errors).toEqual([]);
+  await patchSettings(worker, { vfgEnabled: false });
+  await waitForTelemetry(worker, tabId, v => v.activeStages?.vfg === 'off' && v.pipelineInits > 1);
+  await page.evaluate(() => document.querySelector('video')!.pause());
+  const strip = () => page.screenshot({ clip: { x: 719, y: 0, width: 1, height: 810 } });
+  await page.waitForTimeout(250);
+  const normal = await strip();
+  await page.keyboard.down('Alt');
+  await page.keyboard.down('Shift');
+  await page.keyboard.down('KeyS');
+  await expect.poll(async () => (await strip()).equals(normal)).toBe(false);
+  expect(await pictureHidden(page)).toBe(true);
+  await page.keyboard.up('KeyS');
+  await expect.poll(async () => (await strip()).equals(normal)).toBe(true);
+  await page.keyboard.press('KeyH');
+  await expect(page.locator('.webgpu-vsr-hud .panel')).toBeVisible();
+  await page.keyboard.up('Shift');
+  await page.keyboard.up('Alt');
+  expect(errors).toEqual([]);
+  console.log('[2x]', JSON.stringify(t));
 });
