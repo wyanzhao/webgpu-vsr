@@ -34,7 +34,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/host'
 WEIGHTS = ROOT.parent / 'extension/public/weights'
 # Part of every file name. Change it together with FORMAT in Host/main.swift.
-FORMAT = 'c1'
+FORMAT = 'c2'
 MODELS = ['streaming-low', 'streaming-medium', 'low', 'medium', 'highbitrate-low', 'highbitrate-medium', 'high']
 # 16:9, 4:3, 2.35:1, 2:1 and vertical sources of the sizes video sites serve.
 SIZES = ['640x360', '854x480', '960x540', '1280x720', '1920x1080',
@@ -191,18 +191,19 @@ def flow(bundle, width, height):
         y = mb.conv(x=x, weight=tensor(name + '_weight'), bias=tensor(name + '_bias'), strides=[stride] * 2, **pad(padding))
         return mb.prelu(x=y, alpha=tensor(prelu + '_weight')) if prelu else y
 
-    def linear(x, name, bias=True):
+    def linear(x, name):
         weight = tensor(name + '_weight')
-        extra = {'bias': tensor(name + '_bias')} if bias else {}
-        return mb.conv(x=x, weight=weight.reshape(*weight.shape, 1, 1), **extra)
+        return mb.conv(x=x, weight=weight.reshape(*weight.shape, 1, 1), bias=tensor(name + '_bias'))
 
-    def rms_norm(x, name, dim):
+    def norm_linear(x, norm, name, dim, bias=True, gain=1):
+        # RMS norm and a projection, whose weights contain those of the norm and the output gain.
         # The sum of squares is taken at 1/16 scale to stay inside FP16.
         x = mb.mul(x=x, y=half(1 / 16))
         total = mb.reduce_sum(x=mb.mul(x=x, y=x), axes=[1], keep_dims=True)
-        weight = tensor(name + '_weight').astype(np.float32) * np.sqrt(dim)
-        return mb.mul(x=mb.mul(x=x, y=mb.rsqrt(x=total, epsilon=half(2 ** -21))),
-                      y=weight.astype(half).reshape(1, dim, 1, 1))
+        x = mb.mul(x=x, y=mb.rsqrt(x=total, epsilon=half(2 ** -21)))
+        weight = tensor(name + '_weight').astype(np.float32) * tensor(norm + '_weight').astype(np.float32) * np.sqrt(dim) * gain
+        extra = {'bias': tensor(name + '_bias')} if bias else {}
+        return mb.conv(x=x, weight=weight.astype(half).reshape(*weight.shape, 1, 1), **extra)
 
     def attention_block(x, h, w, dim, heads, shift, name):
         padded_h, padded_w = ((n + 2 * shift + 7) // 8 * 8 for n in (h, w))
@@ -212,26 +213,36 @@ def flow(bundle, width, height):
         y = x
         if crop:
             y = mb.pad(x=x, pad=[shift, padded_h - h - shift, shift, padded_w - w - shift], mode='replicate')
-        # One row of 64 tokens per window. Projecting after this split is ten times faster on
-        # the Neural Engine than projecting the picture and splitting the result.
-        y = mb.reshape(x=mb.pixel_unshuffle(x=y, downscale_factor=np.uint32(8)), shape=[1, dim, 64, n])
-        y = linear(rms_norm(y, name + '_window_norm_norm', dim), name + '_window_attention_to_qkv', bias=False)
-        q, k, v = mb.split(x=mb.reshape(x=y, shape=[3 * heads, dim // heads, 64, n]), num_splits=3, axis=0)
-        q, k, v = mb.transpose(x=q, perm=[0, 3, 2, 1]), mb.transpose(x=k, perm=[0, 3, 1, 2]), mb.transpose(x=v, perm=[0, 3, 2, 1])
-        position = tensor(name + '_window_attention_pos_embedding').astype(np.float32) * .5 * np.sqrt(32)
-        scores = mb.add(x=mb.matmul(x=q, y=k), y=position.astype(half).reshape(heads, 1, 64, 64))
+
         # The network's exponential is 2^(32 u (c - u^2)) with linear segments between powers of two.
-        # Softmax of the smooth curve gives the same picture in fewer operations.
-        u = mb.clip(x=mb.mul(x=scores, y=half(0.097223173358222 / np.sqrt(32))), alpha=half(-.55615234375), beta=half(.55615234375))
-        scale = 32 * np.log(2)
-        scores = mb.mul(x=u, y=mb.sub(x=half(.92724609375 * scale), y=mb.mul(x=mb.mul(x=u, y=u), y=half(scale))))
-        y = mb.matmul(x=mb.softmax(x=scores, axis=-1), y=v)
-        y = linear(mb.reshape(x=mb.transpose(x=y, perm=[0, 3, 2, 1]), shape=[1, dim, 64, n]), name + '_window_attention_to_out')
-        y = mb.pixel_shuffle(x=mb.reshape(x=y, shape=[1, dim * 64, rows, columns]), upscale_factor=8)
+        # Softmax of the smooth curve gives the same picture in fewer operations. In units of
+        # v = k u with k^3 = 32 ln 2 it is v (c k^2 - v^2). Queries and keys carry half of the scale each.
+        k = np.cbrt(32 * np.log(2))
+        scale = 0.097223173358222 / np.sqrt(32) * k
+        limit = half(.55615234375 * k)
+        gain = np.repeat([np.sqrt(scale), np.sqrt(scale), 1], dim).reshape(-1, 1)
+        y = norm_linear(y, name + '_window_norm_norm', name + '_window_attention_to_qkv', dim, bias=False, gain=gain)
+
+        # [1, windows, 64 tokens, channels]. On the Neural Engine these two transposes and one small
+        # product per head take a third less time than pixel_unshuffle and one product of all heads.
+        y = mb.transpose(x=mb.reshape(x=y, shape=[3 * dim * rows, 8, columns, 8]), perm=[0, 2, 1, 3])
+        y = mb.transpose(x=mb.reshape(x=y, shape=[1, 3 * dim, n, 64]), perm=[0, 2, 3, 1])
+        qkv = mb.split(x=y, num_splits=3 * heads, axis=3)
+        position = tensor(name + '_window_attention_pos_embedding').astype(np.float32) * .5 * np.sqrt(32) * scale
+        position = position.astype(half).reshape(heads, 1, 1, 64, 64)
+        out = []
+        for q, key, value, offset in zip(qkv[:heads], qkv[heads:2 * heads], qkv[2 * heads:], position):
+            v = mb.clip(x=mb.add(x=mb.matmul(x=q, y=key, transpose_y=True), y=offset), alpha=-limit, beta=limit)
+            scores = mb.mul(x=v, y=mb.sub(x=half(.92724609375 * k * k), y=mb.mul(x=v, y=v)))
+            out.append(mb.matmul(x=mb.softmax(x=scores, axis=-1), y=value))
+        y = mb.reshape(x=mb.concat(values=out, axis=3), shape=[rows, columns, 8, 8 * dim])
+        y = mb.reshape(x=mb.transpose(x=y, perm=[0, 2, 1, 3]), shape=[1, padded_h, padded_w, dim])
+        y = linear(mb.transpose(x=y, perm=[0, 3, 1, 2]), name + '_window_attention_to_out')
         if crop:
             y = mb.slice_by_index(x=y, begin=[0, 0, shift, shift], end=[1, dim, shift + h, shift + w])
         x = mb.add(x=y, y=x)
-        y = linear(rms_norm(x, name + '_ff_norm_norm', dim), name + '_feed_forward_net_0')
+
+        y = norm_linear(x, name + '_ff_norm_norm', name + '_feed_forward_net_0', dim)
         u = mb.clip(x=y, alpha=half(-2), beta=half(2))
         gate = mb.mul(x=u, y=mb.sub(x=half(.412109375), y=mb.mul(x=mb.abs(x=u), y=half(.0810546875))))
         y = mb.mul(x=y, y=mb.add(x=gate, y=half(.5)))
@@ -257,7 +268,7 @@ def flow(bundle, width, height):
     @program((1, 6, h, w), (1, 6, h // 4, w // 4))
     def net(pair, small):
         def unit(x):
-            return mb.add(x=mb.mul(x=mb.dequantize(input=x, scale=half(1)), y=half(1 / 255)), y=half(128 / 255))
+            return mb.dequantize(input=x, scale=half(1 / 255), zero_point=np.int8(-128))
         x, levels = unit(pair), []
         for level in (1, 2, 3):
             if level > 1:

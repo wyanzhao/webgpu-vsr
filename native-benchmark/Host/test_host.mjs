@@ -208,6 +208,23 @@ async function checkParts(path) {
   assert.ok((await run([1, 0, 0]))[0].equals(all[0]));
   assert.ok((await run([1, 0, 1]))[2].equals(all[2]));
   assert.ok((await run([1, 1, 0]))[1].equals(all[1]));
+
+  // Two frames do not take turns between their networks: one has all its outputs before the other
+  // has its second.
+  const pair = [client, await new Client(host.port).ready(host.token)];
+  const input = frame(message(bytes, [1, 1, 1], 1));
+  for (let round = 0; round < 8; round++) {
+    const order = [];
+    for (const c of pair) c.socket.write(input);
+    await Promise.all(pair.map(async (c, i) => {
+      for (const y of all) {
+        assert.ok((await c.message()).payload.equals(y), 'concurrent output differs');
+        order.push(i);
+      }
+    }));
+    const last = order.at(-1);
+    assert.ok(order.lastIndexOf(1 - last) < order.indexOf(last, order.indexOf(last) + 1), `frames took turns: ${order}`);
+  }
   host.stop();
   await host.exited;
 

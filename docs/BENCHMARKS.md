@@ -797,29 +797,50 @@ and GPU and not total savings. Delay is the p95 from the video callback to the c
 | 1080p30 | VSR | 30.0 | 0.0 + 32.6 | 35 | 29.9 | 1.5 + 0.4 | 37 |
 | 1080p60 | VSR | 48.3 | 0.1 + 59.9 | 35 | 59.8 | 3.5 + 1.0 | 31 |
 | 1080p30 at 2x | VSR | 48.1 | 0.0 + 60.1 | 35 | 60.6 | 3.7 + 1.0 | 36 |
-| 480p30 | VSR, VFG | 59.8 | 0.2 + 3.9 | 64 | 59.9 | 0.8 + 0.2 | 71 |
-| 720p30 | VSR, VFG | 59.6 | 0.3 + 14.0 | 63 | 60.0 | 1.2 + 0.3 | 88 |
-| 1080p24 | VSR, VFG | 48.2 | 0.0 + 30.5 | 70 | 48.0 | 1.8 + 0.6 | 88 |
-| 1080p30 | VSR, VFG | 59.6 | 0.1 + 38.1 | 61 | 59.7 | 2.8 + 2.9 (flow on the GPU) | 72 |
-| 1080p30 | VSR Low, VFG | — | — | — | 59.9 | 2.1 + 0.7 | 87 |
-| 1080p30 | VSR, Auto HDR, VFG | 60.3 | 0.2 + 44.9 | 60 | 59.6 | 3.2 + 4.7 (flow on the GPU) | 75 |
+| 480p30 | VSR, VFG | 59.8 | 0.2 + 3.9 | 64 | 61.4 | 0.8 + 0.6 | 70 |
+| 720p30 | VSR, VFG | 59.6 | 0.3 + 14.0 | 63 | 62.0 | 1.3 + 0.5 | 70 |
+| 1080p24 | VSR, VFG | 48.2 | 0.0 + 30.5 | 70 | 49.6 | 1.7 + 0.7 | 77 |
+| 1080p30 | VSR, VFG | 59.6 | 0.1 + 38.1 | 61 | 62.1 | 2.5 + 1.2 | 78 |
+| 1080p30 | VSR, Auto HDR, VFG | 60.3 | 0.2 + 44.9 | 60 | 60.1 | 2.8 + 2.3 | 90 |
 
 Rates come from coalesced reports and vary by a few percent. The 720p60 runs lost video callbacks
-in the browser, with either backend.
+in the browser, with either backend. The host rows with VFG use the `c2` flow network below, over 7 to
+8 s. All of them ran every network on the Neural Engine and dropped no frame.
 
-**Load limit.** At 1080p30 the Medium networks predict for 25 ms of every 33 ms. With a limit of
-80 % the flow started on the Neural Engine, and 4 frames were dropped before it moved to the GPU,
-in both of two runs. With 70 % it starts on the GPU, with 0 and 1 dropped frames, a delay of 72
-and 73 ms instead of 84 and 92, and 0.4 to 0.6 W more GPU power.
+**Load limit.** The limit of 70 % was set with the earlier flow network (`c1`), when the Medium
+networks predicted for 25 ms of every 33 ms at 1080p30. With 80 % the flow started on the Neural
+Engine, and 4 frames were dropped before it moved to the GPU, in both of two runs. With 70 % it
+started on the GPU, with 0 and 1 dropped frames. The networks now take 21 ms and stay on the Neural
+Engine.
+
+**Flow network.** `c2` computes the same function as `c1`, with less data movement in the window
+attention. Prediction times in ms, median of 40:
+
+| Size | 960x544 | 864x480 | 720x544 | 640x368 | 544x960 |
+|---|---:|---:|---:|---:|---:|
+| `c1` | 12.5 | 10.7 | 11.7 | 6.2 | 14.7 |
+| `c2` | 8.4 | 6.3 | 6.0 | 3.3 | 8.4 |
+
+In `c1` the eight attention blocks took 10 of the 12.5 ms. Most of the gain comes from cutting the
+windows with two transposes instead of `pixel_unshuffle` and from one matrix product per head. On
+two pictures with synthetic motion the flows of the two differ by at most 0.03 pixels of the
+240x136 flow grid, on a hard cut between them by at most 0.6 where the flow reaches 26. Replacing
+the network's activation by the built-in GELU would save another 1.1 ms, but changes the flows by
+0.06 pixels RMS, 20 times the rounding difference, and is not used.
 
 **Transfer.** `node scripts/bench_host.mjs` measures the exchange of a 1080p frame alone, in ms per
-frame. The predictions take 11.5 ms (VSR), 12.5 ms (flow) and 0.9 ms (debander):
+frame. The predictions take 11.7 ms (VSR), 8.4 ms (flow) and 1.0 ms (debander):
 
 | Networks | 1 in flight | 2 in flight | 3 in flight |
 |---|---:|---:|---:|
-| VSR | 20.0 | 12.0 | 12.2 |
-| VSR, debander | 20.1 | 16.1 | 15.7 |
-| VSR, flow, debander | 30.6 | 29.2 | 28.5 |
+| VSR | 20.4 | 12.1 | 12.2 |
+| VSR, debander | 20.9 | 13.1 | 13.3 |
+| VSR, flow, debander | 26.6 | 21.4 | 21.7 |
+
+The host finishes all networks of a frame before it starts the next frame. When frames took turns
+after each network, VSR with debander needed 16.0 instead of 13.0 ms per frame at 2 in flight, and
+all three with the `c1` flow 28.8 instead of 25.8: both frames ended together, and the Neural Engine
+waited for the next one to arrive.
 
 **Debander input.** On the Neural Engine path the debander sees the source picture instead of the
 VSR output. On nine 960x540 pictures and a banded gradient, the HDR pictures of the two variants
@@ -829,7 +850,8 @@ differ by 66.6 to 93.6 dB PSNR, with a maximum difference of 0.015 of SDR white.
 28.844 dB with the exact network and 28.843 dB with the 8-bit exchange. On nine clips, midpoints
 scored 26.748 dB when VSR ran before the warp and 26.691 dB when it ran after.
 
-The last two paragraphs report single checks without a script in the repository.
+The last two paragraphs, the flow comparison and the ordering comparison report single checks
+without a script in the repository.
 
 ### Native Core ML host transport (previous protocol)
 

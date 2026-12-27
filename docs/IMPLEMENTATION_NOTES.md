@@ -779,6 +779,8 @@ documents the tensors.
 - **One exchange per frame.** The request holds a 256-byte header, whose byte `i` says whether the
   frame uses part `i`, and the inputs of all installed parts. The reply holds only the outputs of
   the parts used. `CompactLayout` gives the offsets. Tensors are 8-bit except for the FP16 flow.
+- **Order:** the host runs all networks of a frame before those of the next frame. Alternating would
+  leave the Neural Engine idle, because both frames would end together.
 - **VSR** reads and returns YCbCr 4:2:0: 4 luma phases, Cb and Cr of the source, and the residual
   `T - 0.5` as 16 luma, 4 Cb and 4 Cr phases (`COMPACT_T` in `sr_head_unfolded.wgsl`, for every
   model). The FP16 baseline of the head is unchanged.
@@ -790,7 +792,7 @@ documents the tensors.
   Debander and flow need their exact size. A missing optional part stays on the GPU. A missing VSR
   network, for example High above 1280x736, leads to WebNN or an error.
 - **Compatibility:** host, models and extension must come from the same revision. The format tag
-  (`c1`) is part of every model name.
+  (`c2`) is part of every model name.
 - **Tests:** `make -C native-benchmark host-test` for the protocol and each network,
   `tests/unit/ane_compact.test.ts` for the conversions on a real GPU, `native_ane.test.ts` for the
   client.

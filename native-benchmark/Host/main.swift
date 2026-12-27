@@ -66,7 +66,7 @@ final class Tensor {
 /// One Core ML network and the size it was exported for.
 final class Network {
     /// Part of every model file name. Change it together with FORMAT in tools/export_host.py.
-    static let format = "c1"
+    static let format = "c2"
     static let vsr: Set = ["low", "medium", "streaming-low", "streaming-medium", "highbitrate-low", "highbitrate-medium", "high"]
     let model: MLModel
     let width: Int, height: Int
@@ -150,15 +150,23 @@ final class Engine {
         }
     }
     func slots() throws -> [Slot?] { try networks.map { try $0.map(Slot.init) } }
-    /// Only the prediction itself is serialised. Socket reads and writes stay outside.
-    func predict(_ slot: Slot) throws {
+    /// Runs the networks of one frame without another frame in between. If two frames took turns,
+    /// both would end together and the Neural Engine would wait for the next one to arrive. Socket
+    /// reads and writes stay outside.
+    func run(_ slots: [Slot], done: (Slot) -> Void) throws {
         try queue.sync {
-            try autoreleasepool {
-                let result = try slot.network.model.prediction(from: slot.provider, options: slot.options)
-                for (name, tensor) in zip(slot.network.outputs, slot.outputs) {
-                    guard result.featureValue(for: name)?.multiArrayValue === tensor.array
-                    else { throw HostError("output backing not used") }
-                }
+            for slot in slots {
+                try predict(slot)
+                done(slot)
+            }
+        }
+    }
+    func predict(_ slot: Slot) throws {
+        try autoreleasepool {
+            let result = try slot.network.model.prediction(from: slot.provider, options: slot.options)
+            for (name, tensor) in zip(slot.network.outputs, slot.outputs) {
+                guard result.featureValue(for: name)?.multiArrayValue === tensor.array
+                else { throw HostError("output backing not used") }
             }
         }
     }
@@ -364,11 +372,13 @@ func serve(_ socket: Socket, _ engine: Engine) throws {
     while true {
         try fill(inputs[...], [header]) { try socket.receive(into: $0) }
         guard header[0] == 1 else { throw HostError("bad frame") }
+        let used = try slots.enumerated().filter { header[$0.offset] == 1 }.map { _, slot -> Slot in
+            guard let slot else { throw HostError("bad frame") }
+            return slot
+        }
         // One output leaves while the next network runs.
         var failure: Error?
-        for (i, slot) in slots.enumerated() where header[i] == 1 {
-            guard let slot else { throw HostError("bad frame") }
-            try engine.predict(slot)
+        try engine.run(used) { slot in
             sender.async {
                 do {
                     for output in slot.outputs {
