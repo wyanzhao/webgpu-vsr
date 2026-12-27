@@ -8,7 +8,7 @@ const model = 'streaming-medium';
 const width = 960,
   height = 544;
 const digest = JSON.parse(readFileSync('public/weights/' + model + '_manifest.json')).bundle_sha256;
-const host = spawn('../native-benchmark/build/host/metal-vsr-host', [], { stdio: ['pipe', 'pipe', 'inherit'] });
+const host = spawn(process.env.VSR_HOST || '../native-benchmark/build/host/metal-vsr-host', [], { stdio: ['pipe', 'pipe', 'inherit'] });
 const payload = Buffer.from(JSON.stringify({ model, width, height, digest }));
 const header = Buffer.alloc(4);
 header.writeUInt32LE(payload.length);

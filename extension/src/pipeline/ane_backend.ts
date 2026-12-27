@@ -94,7 +94,25 @@ export type NeuralEngineProbe =
   /** 'npu' runs with different compute units than 'gpu' (the explicit-NPU flag is on). */
   | 'neural-engine'
   /** 'npu' and 'gpu' produce identical results: Core ML picks the device (flag off). */
-  | 'not-selected';
+  | 'not-selected'
+  /** Chrome compiled the 'npu' graph for other devices only, in practice the CPU. */
+  | 'not-placed';
+
+/** The devices Chrome reports for a compiled graph; undefined where it does not report them. */
+function graphDevices(graph: MLGraphLike): readonly string[] | undefined {
+  return (graph as { devices?: readonly string[] }).devices;
+}
+
+/**
+ * True when the browser reports a placement without the NPU. Sandboxed Chrome 159 compiles every
+ * 'npu' graph for the CPU, where Medium takes over ten times as long as on the Neural Engine.
+ */
+function missesNpu(graph: MLGraphLike): boolean {
+  const devices = graphDevices(graph);
+  return !!devices && devices.length > 0 && !Array.from(devices).includes('npu');
+}
+
+const NOT_PLACED = 'Chrome did not compile the network for the NPU; install the Core ML host or use WebGPU';
 
 /** Shape of the probe graph: large enough that Core ML keeps it off the CPU. */
 const PROBE_SHAPE = [1, 32, 96, 96];
@@ -115,7 +133,8 @@ function probeHalves(count: number, seed: number): Uint16Array {
   return out;
 }
 
-async function runProbe(api: WebNnApi, deviceType: 'npu' | 'gpu'): Promise<Uint16Array> {
+/** The probe graph's output, or null when an 'npu' graph was not placed on the NPU. */
+async function runProbe(api: WebNnApi, deviceType: 'npu' | 'gpu'): Promise<Uint16Array | null> {
   const ctx = await api.createContext({ deviceType });
   try {
     const [, C, H, W] = PROBE_SHAPE;
@@ -125,6 +144,7 @@ async function runProbe(api: WebNnApi, deviceType: 'npu' | 'gpu'): Promise<Uint1
     const w1 = b.constant({ dataType: 'float16', shape: [C, C, 3, 3] }, probeHalves(C * C * 9, 0x85ebca6b));
     const h = b.elu(b.conv2d(x, w0, { padding: [1, 1, 1, 1] }), { alpha: 1 });
     const graph = await b.build({ y: b.conv2d(h, w1, { padding: [1, 1, 1, 1] }) });
+    if (deviceType === 'npu' && missesNpu(graph)) return null;
     const n = C * H * W;
     const inT = await ctx.createTensor({ dataType: 'float16', shape: PROBE_SHAPE, writable: true });
     const outT = await ctx.createTensor({ dataType: 'float16', shape: PROBE_SHAPE, readable: true });
@@ -143,7 +163,9 @@ async function runProbe(api: WebNnApi, deviceType: 'npu' | 'gpu'): Promise<Uint1
 /** Decides whether 'npu' reaches the Neural Engine (see the module comment). */
 export async function probeNeuralEngine(api: WebNnApi): Promise<NeuralEngineProbe> {
   const npu = await runProbe(api, 'npu');
-  const gpu = await runProbe(api, 'gpu');
+  // CPU results differ from GPU results too, so the comparison below cannot detect this case.
+  if (!npu) return 'not-placed';
+  const gpu = (await runProbe(api, 'gpu'))!;
   if (npu.length !== gpu.length) return 'neural-engine';
   for (let i = 0; i < npu.length; i++) if (npu[i] !== gpu[i]) return 'neural-engine';
   return 'not-selected';
@@ -365,7 +387,7 @@ interface RingSlot {
 
 class WebNnUnet implements AneNetwork {
   get graphDevices(): readonly string[] | undefined {
-    return (this.graph as { devices?: readonly string[] }).devices;
+    return graphDevices(this.graph);
   }
 
   readonly maxConcurrency: number;
@@ -450,6 +472,7 @@ export async function createWebNnUnet(api: WebNnApi, bundle: WeightBundle, level
     const b = api.createGraphBuilder(ctx);
     const built = buildUnetGraph(b, bundle, level0);
     const graph = await b.build({ [built.outputName]: built.d3 });
+    if (missesNpu(graph)) throw new AneUnavailableError(NOT_PLACED);
     const input: MLTensorDescriptorLike = {
       dataType: 'float16', shape: [1, built.inputChannels, level0.height, level0.width], writable: true,
     };
@@ -512,10 +535,12 @@ export function defaultAneNetworkFactory(scope: unknown = globalThis): AneNetwor
     } catch (err) {
       throw new AneUnavailableError(`WebNN probe failed (${err instanceof Error ? err.message : String(err)})`);
     }
+    if (probe === 'not-placed') throw new AneUnavailableError(NOT_PLACED);
     if (probe !== 'neural-engine') throw new AneUnavailableError('npu not selected (enable chrome://flags/#webnn-coreml-explicit-gpu-or-npu)');
     try {
       return await createWebNnUnet(api, bundle, level0, depth);
     } catch (err) {
+      if (err instanceof AneUnavailableError) throw err;
       throw new AneUnavailableError(`WebNN graph build failed (${err instanceof Error ? err.message : String(err)})`);
     }
   };

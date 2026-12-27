@@ -891,10 +891,10 @@ export class ComposedPipeline {
         return;
       }
 
-      // If uploadBuf is pre-mapped, pass its mapped view straight to WebNN readTensor BYOB so
-      // Core ML writes directly into the GPU upload staging buffer with zero extra CPU memcpy.
+      // If uploadBuf is pre-mapped, pass its mapped view straight to WebNN readTensor BYOB, or to
+      // the native host's relay, so the output is written directly into the GPU upload staging buffer.
       let uploadView: Uint8Array | undefined;
-      if (!net.native && this.aneUploadMapped[d3Slot]) {
+      if (this.aneUploadMapped[d3Slot]) {
         try {
           uploadView = this.uploadViews[d3Slot] ??= new Uint8Array(uploadBuf.getMappedRange());
         } catch {

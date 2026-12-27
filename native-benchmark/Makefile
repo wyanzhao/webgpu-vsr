@@ -68,12 +68,16 @@ coreml: all
 	$(COREML_PY) tools/export_coreml.py $(BUILD) --models low,medium --sizes $(COREML_SIZES) --cut logits
 	for p in $(BUILD)/coreml/*.mlpackage; do xcrun coremlcompiler compile "$$p" $(BUILD)/coreml > /dev/null || exit 1; done
 
-.PHONY: host host-models
+.PHONY: host host-models host-test
 host: $(BUILD)/host/metal-vsr-host
 
 $(BUILD)/host/metal-vsr-host: Host/main.swift
 	@mkdir -p $(BUILD)/host
-	$(SWIFTC) -O -swift-version 5 $< -o $@ -framework CoreML -framework Network
+	$(SWIFTC) -O -swift-version 5 $< -o $@ -framework CoreML
 
 host-models: $(SPECS)
 	$(COREML_PY) tools/export_host.py
+
+# Wire protocol and tensor checks on the built host. Needs the 640x360 Streaming Low model.
+host-test: host
+	node Host/test_host.mjs

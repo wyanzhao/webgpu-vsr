@@ -238,8 +238,10 @@ GPU completion after the video callback. Display scanout and decoder time are ou
     leaving GPU headroom for VFG 2× and Auto HDR. Requires Chrome flags
     `chrome://flags/#web-machine-learning-neural-network` and
     `chrome://flags/#webnn-coreml-explicit-gpu-or-npu` enabled.
-    Check the popup for the compiled graph's reported device. A CPU, GPU or slow-path warning
-    leaves the manual choice intact. The NPU label alone cannot establish per-operator placement.
+    Some Chrome versions compile these graphs for the CPU, for example 159.0.8154.113 with its
+    sandbox. The extension then reports an error instead of running many times slower. The
+    [native Core ML host](docs/IMPLEMENTATION_NOTES.md#visible-playback-checks) does not depend on
+    WebNN. A slow-path warning in the popup leaves the manual choice intact. The NPU label alone cannot establish per-operator placement.
     At 1.75× and above with VFG off, the ANE session checks for new video timestamps on display
     refresh and presents at most one queued result per tick. A high callback gap count alone
     no longer means that those frames were missed. For a 60 Hz display and a 60 fps source

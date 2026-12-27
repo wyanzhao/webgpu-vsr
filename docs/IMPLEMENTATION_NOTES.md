@@ -699,8 +699,10 @@ quantization and zero CPU pixel readbacks.
   (`#web-machine-learning-neural-network` and `#webnn-coreml-explicit-gpu-or-npu`). On first use
   per content-script lifetime, `probeNeuralEngine()` compares a small FP16 conv+ELU graph on
   `deviceType: 'npu'` (`powerPreference: 'high-performance'`) vs `'gpu'`; if their outputs are
-  bit-identical the probe cannot establish NPU selection. Manual mode reports an error,
-  while Auto can switch to WebGPU. This probe does not verify placement of individual operations.
+  bit-identical the probe cannot establish NPU selection. Where the browser reports
+  `MLGraph.devices`, an `npu` graph whose list lacks `npu` is rejected too, for the probe and for
+  the compiled network, because CPU output also differs from GPU output. Manual mode reports an
+  error, while Auto can switch to WebGPU. This does not verify placement of individual operations.
 - **ANE cut points & throughput optimizations:**
   - **Zero-channel stripping (bit-exact):** Strips the constant-zero alpha/padding channels before
     crossing into WebNN — folded `low`/`medium` pack `[12, H/2, W/2]` instead of 16 channels (25%
@@ -885,5 +887,12 @@ The optional local Swift host is a separate path. On macOS, run
 extension. Repeat with `--remove` to unregister. A registered host is tried first for matching
 Low and Medium weights, and the popup enables its switches even without WebNN. The compiled package must match the model, padded dimensions and weight
 digest. Setup travels over native messaging. The extension frame redeems a single-use ticket and
-sends FP16 tensors via three authenticated loopback sockets. This path adds process transfers and
+sends FP16 tensors via three authenticated loopback sockets. Each socket owns one input and one
+output IOSurface. The host reads the socket into the input and writes the output to the socket
+without intermediate copies, and only the predictions are serialized, so one frame can be
+transferred while the Neural Engine works on another. The extension asks for output messages of
+at most 2 MiB (`chunk` in the setup message) and copies each part into the mapped GPU upload
+buffer as it arrives. It accepts any division of the output, and a host sends a single message
+when `chunk` is absent, so either side can be older. `make -C native-benchmark host-test` checks
+framing, limits and tensor isolation of the built host. This path adds process transfers and
 does not provide hardware verification. Safari omits the native messaging permission and relay.

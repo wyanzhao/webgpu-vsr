@@ -770,3 +770,56 @@ frame. It also moves work to the GPU that composites the display. In a visible 5
 Chrome 162 test with two seeks, the 60 Hz screen capture recorded 43.41 distinct source
 timestamps/s with this cut versus 57.26 with the default. Keep these experiments separate
 from the shipping pipeline. GPU completion and display composition need separate measurements.
+
+### Native Core ML host transport
+
+M5 Max, macOS 27.3, installed Chrome 159.0.8154.113 with its sandbox, Streaming Medium,
+1080p to 4K. Build the extension, the host and its models first, then run from `extension`:
+
+```sh
+node scripts/bench_host.mjs
+node scripts/bench_native_playback.mjs
+```
+
+`VSR_HOST` selects another host binary with its models next to it. Do not use Playwright for
+this path. It subscribes to network events, so Chrome also sends it every tensor as base64.
+
+`bench_host.mjs` measures socket round trips from a page, without the extension or the GPU:
+
+| Host | 1 in flight | 2 in flight | 3 in flight |
+|---|---:|---:|---:|
+| Network.framework, copies on the prediction queue | 35.6 ms per frame | 18.5 | 16.7 |
+| POSIX sockets on the tensors' IOSurfaces | 25.2 ms per frame | 12.4 | 11.5 |
+
+The prediction alone takes 9.8 ms, so three requests in flight nearly saturate the Neural Engine.
+The two hosts return identical bytes on the inputs of `Host/test_host.mjs --reference`.
+
+`bench_native_playback.mjs` plays a 1080p30 VP9 clip at 2x through the built extension, so 60
+frames/s arrive. Each cell lists separate runs of 8 s, or the median and
+range of seven runs for the default. Latencies are means of the rolling reports:
+
+| Build | Submissions/s | Replaced frames | Host round trip ms | Real-frame p95 ms |
+|---|---:|---:|---:|---:|
+| Network.framework host | 43.4, 39.1 | 134, 156 | 56.0, 58.6 | 114.0, 120.4 |
+| POSIX host, whole outputs | 52.7, 50.8 | 64, 79 | 41.6, 43.2 | 94.1, 96.7 |
+| POSIX host, 4 MiB parts | 54.7, 55.2 | 25, 33 | 39.5, 40.2 | 78.3, 83.7 |
+| POSIX host, 2 MiB parts (default) | 57.2 (56.0–61.1) | 17 (4–40) | 39.5 (38.1–41.3) | 78.4 (73.6–85.2) |
+| POSIX host, 1 MiB parts | 55.1 | 5 | 37.6 | 73.4 |
+
+Rates come from coalesced reports and can slightly exceed the source rate. The runs with other
+part sizes are too few to rank the sizes reliably. These are headless
+runs on a synthetic clip and do not measure display scanout.
+
+Two alternatives did not help. Sending the same tensors with `fetch` took about 320 ms per frame.
+Folding each nearest-neighbour upsampling and its 3x3 convolution into one low-resolution
+convolution with a pixel shuffle gave identical Neural Engine output and prediction time.
+
+### CPU placement in sandboxed Chrome
+
+The slow sandboxed WebNN results above are CPU inference. On Chrome 159.0.8154.113 with its
+sandbox, `MLGraph.devices` is `['cpu']` for every `npu` graph, even a single convolution, and
+Streaming Medium takes 268 ms. The same binary without the sandbox, and sandboxed Chrome for
+Testing 156.0.8078.4, report `['npu']`. The latter takes 15.7 ms at depth 1 and 9.8 ms per frame
+at depth 2. During graph compilation the system log of Chrome 159 shows failed sandbox extensions
+for the Core ML compile cache (`com.apple.e5rt.e5bundlecache`), and that of version 156 does not.
+The extension now rejects such graphs. The native host is not affected.

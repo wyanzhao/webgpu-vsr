@@ -2,7 +2,19 @@ import type { AneNetwork, AneNetworkFactory } from './ane_backend';
 import { MODEL_CHANNELS } from '../weights/types';
 
 interface Endpoint { ticket: string }
-type Pending = { resolve: (data: ArrayBuffer) => void; reject: (err: Error) => void; timer: ReturnType<typeof setTimeout> };
+type Pending = {
+  resolve: (data: ArrayBufferView) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+  target: Uint8Array;
+  received: number;
+};
+
+/**
+ * Asks the host to divide each output into messages of this size. A part then crosses the socket,
+ * the relay frame and the copy into GPU memory while the next one is still on its way.
+ */
+const OUTPUT_CHUNK_BYTES = 2 * 1024 * 1024;
 
 // Chrome's native messaging channel carries only the short-lived capability.
 // Each socket holds at most one outstanding frame. No site or media URL is sent.
@@ -10,6 +22,7 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
   const { width, height } = level0;
   const model = bundle.model;
   const channels = MODEL_CHANNELS[model][0];
+  const outputBytes = width * height * channels * 2;
   const port = chrome.runtime.connect({ name: 'vsr-coreml' });
   const frame = document.createElement('iframe');
   frame.style.cssText = 'display:none!important';
@@ -47,7 +60,7 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
           reject(Error(msg.error || 'Bad Core ML endpoint'));
         } else resolve(msg);
       });
-      port.postMessage({ model, width, height, digest: bundle.manifest.bundle_sha256 });
+      port.postMessage({ model, width, height, digest: bundle.manifest.bundle_sha256, chunk: OUTPUT_CHUNK_BYTES });
     });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('Core ML relay timeout')), 5000);
@@ -55,14 +68,22 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
         clearTimeout(timer);
         if (message === 'ready') { resolve(); return; }
         const job = pending[message?.slot];
-        if (!job || !(message.data instanceof ArrayBuffer) || message.data.byteLength !== width * height * channels * 2) {
+        // Any division of the output is accepted. Hosts that ignore `chunk` send it whole.
+        const data: unknown = message?.data;
+        if (!job || !(data instanceof ArrayBuffer) || data.byteLength === 0 || job.received + data.byteLength > outputBytes) {
           reject(Error('Core ML relay failed'));
           destroy();
           return;
         }
+        // Destroying the GPU buffer detaches its mapped range. The rest of the output still has
+        // to be received before the slot can take another frame.
+        if (job.target.byteLength === outputBytes) job.target.set(new Uint8Array(data), job.received);
+        job.received += data.byteLength;
+        if (job.received < outputBytes) return;
         clearTimeout(job.timer);
         pending[message.slot] = undefined;
-        job.resolve(message.data);
+        if (job.target.byteLength === outputBytes) job.resolve(job.target);
+        else job.reject(Error('Core ML output buffer was released'));
       };
       frame.src = chrome.runtime.getURL('relay.html');
       frame.addEventListener('load', () => {
@@ -72,12 +93,17 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
     });
     const net: AneNetwork = {
       native: true, level0, outputChannels: channels, maxConcurrency: 3, synchronousWrite: true,
-      run(input, slot = 0) {
+      run(input, slot = 0, outputTarget) {
         if (closed || pending[slot] || !Number.isInteger(slot) || slot < 0 || slot > 2 || input.byteLength !== width * height * 24) {
           return Promise.reject(Error('Invalid Core ML request'));
         }
-        return new Promise<ArrayBuffer>((resolve, reject) => {
-          pending[slot] = { resolve, reject, timer: setTimeout(destroy, 5000) };
+        if (outputTarget && outputTarget.byteLength !== outputBytes) return Promise.reject(Error('Invalid Core ML output'));
+        const target = outputTarget instanceof Uint8Array ? outputTarget
+          : outputTarget ? new Uint8Array(outputTarget.buffer, outputTarget.byteOffset, outputTarget.byteLength)
+          : new Uint8Array(outputBytes);
+        return new Promise<ArrayBufferView>((resolve, reject) => {
+          const timer = setTimeout(destroy, 5000);
+          pending[slot] = { resolve: () => resolve(outputTarget ?? target), reject, timer, target, received: 0 };
           try {
             // GPU mapped ranges are non-transferable. Snapshot before the caller unmaps.
             const bytes = input instanceof ArrayBuffer ? input.slice(0)

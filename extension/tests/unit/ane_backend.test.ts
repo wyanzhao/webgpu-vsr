@@ -79,10 +79,14 @@ class FakeWebNnHarness {
     dispatches: number;
     lose: (info?: { message?: string }) => void;
   }> = [];
+  private readonly made: MLContextLike[] = [];
   readonly ops: RecordedOp[] = [];
   /** Output returned per deviceType on dispatch+readTensor. */
   outputFor: (deviceType: 'npu' | 'gpu' | 'cpu', input: Uint16Array) => Uint16Array = (_dev, input) => input.slice();
   failBuild = false;
+  /** Placement reported by compiled graphs; undefined where the browser does not report it. */
+  devicesFor: (deviceType: 'npu' | 'gpu' | 'cpu', build: number) => string[] | undefined = () => undefined;
+  private builds = 0;
   byobUnsupported = false;
   byobReads = 0;
 
@@ -143,9 +147,11 @@ class FakeWebNnHarness {
             rec.destroyed = true;
           },
         };
+        this.made.push(ctx);
         return ctx;
       },
-      createGraphBuilder: (): MLGraphBuilderLike => {
+      createGraphBuilder: (context): MLGraphBuilderLike => {
+        const { deviceType } = this.contexts[this.made.indexOf(context)]!;
         const makeOp = (op: string, options?: unknown): MLOperandLike => {
           this.ops.push({ op, options });
           return { op };
@@ -163,7 +169,7 @@ class FakeWebNnHarness {
           concat: (_inputs, axis) => makeOp('concat', { axis }),
           build: async () => {
             if (this.failBuild) throw new Error('simulated WebNN build failure');
-            return {};
+            return { devices: this.devicesFor(deviceType, this.builds++) };
           },
         };
       },
@@ -274,6 +280,44 @@ describe('ane_backend', () => {
     };
     expect(await probeNeuralEngine(diff.api())).toBe('neural-engine');
     expect(diff.contexts.every((c) => c.destroyed)).toBe(true);
+  });
+
+  it('rejects npu graphs that Chrome compiled for the CPU, in the probe and in the network', async () => {
+    const differs = (dev: string) => new Uint16Array(32 * 96 * 96).fill(dev === 'npu' ? 0x3c01 : 0x3c00);
+    const bundle = await nodeBundle('low');
+    const scope = (h: FakeWebNnHarness) => {
+      const api = h.api();
+      return {
+        navigator: { ml: { createContext: api.createContext } },
+        MLGraphBuilder: function (ctx: MLContextLike) { return api.createGraphBuilder(ctx); },
+      };
+    };
+
+    // CPU output differs from GPU output, which alone looks like the Neural Engine.
+    const cpu = new FakeWebNnHarness();
+    cpu.outputFor = differs;
+    cpu.devicesFor = () => ['cpu'];
+    expect(await probeNeuralEngine(cpu.api())).toBe('not-placed');
+    await expect(defaultAneNetworkFactory(scope(cpu))!(bundle, { width: 16, height: 16 })).rejects.toThrow(/did not compile the network for the NPU/);
+    expect(cpu.contexts.every((c) => c.destroyed && c.dispatches === 0)).toBe(true);
+
+    // The probe reaches the NPU, the network does not.
+    resetNeuralEngineProbeForTests();
+    const late = new FakeWebNnHarness();
+    late.outputFor = differs;
+    late.devicesFor = (dev, build) => [build < 2 ? dev : 'cpu'];
+    await expect(defaultAneNetworkFactory(scope(late))!(bundle, { width: 16, height: 16 })).rejects.toThrow(/^Neural Engine unavailable: Chrome did not compile/);
+    expect(late.contexts).toHaveLength(3);
+    expect(late.contexts.every((c) => c.destroyed)).toBe(true);
+
+    // Partial and unreported placements stay usable.
+    for (const devices of [['cpu', 'npu'], [], undefined]) {
+      const h = new FakeWebNnHarness();
+      h.outputFor = differs;
+      h.devicesFor = () => devices;
+      expect(await probeNeuralEngine(h.api())).toBe('neural-engine');
+      (await createWebNnUnet(h.api(), bundle, { width: 16, height: 16 })).destroy();
+    }
   });
 
   it('releases every successful allocation if one WebNN tensor fails mid-pair', async () => {

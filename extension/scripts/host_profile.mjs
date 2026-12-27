@@ -4,7 +4,7 @@ export function registerTestHost(dir, id) {
   if (!process.env.VSR_NATIVE) return;
   const folder = join(dir, 'NativeMessagingHosts');
   const name = 'com.metalvsr.coreml';
-  const path = resolve('../native-benchmark/build/host/metal-vsr-host');
+  const path = resolve(process.env.VSR_HOST || '../native-benchmark/build/host/metal-vsr-host');
   if (!existsSync(path)) throw Error('Build native host first');
   mkdirSync(folder, { recursive: true });
   writeFileSync(
