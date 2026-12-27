@@ -28,9 +28,9 @@ VSR networks (plus high and ultra) natively. The project is for personal use; se
 | `extension/tests/reference/`, `extension/tests/harness/` | CPU reference networks (VSR, TrueHDR, VFG) and the GPU test harness |
 | `extension/scripts/` | `real_site_check.mjs`: loads the build into installed Chrome and prints per-video reports from real sites |
 | `safari/` | Xcode project of the Safari container app (references `extension/dist-safari`), `build.sh` |
-| `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile |
+| `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile; `Host/` and `tools/export_host.py`: optional native Core ML host (VSR, VFG flow and debander on the Neural Engine) |
 | `tools/` | Weight conversion/extraction (`convert_weights.py`, `verify_weights.py`, `extract_videofx_weights.py`, `extract_truehdr_weights.py`, `extract_vfg_weights.py`) and fixture generation; `make_quality_set.sh` for `vsr-bench --quality` |
-| `docs/` | `IMPLEMENTATION_NOTES.md` (binding contracts), `BENCHMARKS.md`, `NATIVE_BENCHMARK.md`, `VALIDATION.md` |
+| `docs/` | `ARCHITECTURE.md` (design and backend selection), `IMPLEMENTATION_NOTES.md` (binding contracts), `BENCHMARKS.md`, `NATIVE_BENCHMARK.md`, `VALIDATION.md` |
 
 ## Commands
 
@@ -61,6 +61,14 @@ Native benchmark (from `native-benchmark/`; needs Xcode's Metal toolchain):
 ```sh
 export RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research   # used to export the high/ultra models
 make && make validate && make bench
+```
+
+Native Core ML host for Chrome (from the repository root; macOS 26, needs uv):
+
+```sh
+make -C native-benchmark host host-models        # binary and networks, ARGS="--sizes 1920x1080" for a subset
+make -C native-benchmark host-test               # protocol and networks
+python3 native-benchmark/Host/install.py EXTENSION_ID
 ```
 
 Weight bundles (from the repository root; the research dataset and NVIDIA SDK binaries are not part of the repository):
@@ -100,8 +108,9 @@ editing. The most important ones:
   `toneMapping: { mode: 'extended' }` using extended sRGB OETF and `clipMax = max(1.0, hdrMax)`.
   VSR hands off FP16 directly to TrueHDR without 8-bit quantization. TrueHDR suspends on SDR
   displays (`(dynamic-range: high)` false) and never processes native HDR (PQ/HLG) video.
-- **VFG (2× Frame Generation):** `FGX_Small` evaluates optical flow at 540p scale, runs a 1-frame
-  lookahead scheduler with midpoint `rAF` and GPU-side `uncertainty_p95` shot-cut fallback (4-byte
+- **VFG (2× Frame Generation):** every source frame is enhanced (VSR, TrueHDR) once, and midpoints
+  warp the enhanced frames. `FGX_Small` evaluates optical flow at 540p scale from the source frames,
+  a timeline with a constant delay paces both kinds of picture, with GPU-side `uncertainty_p95` shot-cut fallback (4-byte
   ring piggyback, zero CPU pixel readback), auto-bypasses `>60.5 fps` / 60 Hz-on-60 fps / extreme
   `playbackRate`, flushes on pause/seek/hide/resize/device-loss, and degrades adaptively only on
   real overload signals (`ringDrops`, `missedMidpoints`, queue latency) — never raw DVFS timestamps.

@@ -6,9 +6,9 @@ resolutions. Model operation counts and allocation accounting are identified sep
 Basic and Quality 0 measurements predate the removal of the filter pipeline.
 Commit `7de0d1c` contains the historical Basic A/B tests.
 
-## RTX Video Suite: TrueHDR, VFG 2× and Composed Stack (2026-12-02)
+## RTX Video Suite: TrueHDR, VFG 2× and Composed Stack (2026-12-27)
 
-Measured on Apple M5 Max (40-core GPU), macOS 27.2, Playwright Chromium WebGPU (`apple metal-3`,
+Measured on Apple M5 Max (40-core GPU), macOS 27.3, Playwright Chromium WebGPU (`apple metal-3`,
 `rgba16float` Display-P3 `extended` HDR canvas, GPU timestamps, 200 frames after 40 warm-up frames;
 `tests/e2e/gpu_bench.spec.ts`):
 
@@ -16,20 +16,21 @@ Measured on Apple M5 Max (40-core GPU), macOS 27.2, Playwright Chromium WebGPU (
 |---|---|---:|---:|---:|
 | VSR Low (Exact F32 / Fast FP16) | 960x540 → 1920x1080 | 1.352 / 0.992 | — | 19.300 |
 | VSR Low (Exact F32 / Fast FP16) | 1920x1080 → 3840x2160 | 4.892 / 3.627 | — | 74.527 |
-| TrueHDR (deband OFF) | 1920x1080 → 1920x1080 | 0.195 | — | — |
-| TrueHDR (deband ON) | 1920x1080 → 1920x1080 | 1.414 | 1.437 | 21.06 |
-| TrueHDR (deband OFF) | 3840x2160 → 3840x2160 | 0.376 | — | — |
-| TrueHDR (deband ON) | 3840x2160 → 3840x2160 | 1.720 | 1.761 | 21.06 |
-| VFG `FGX_Small` | 1280x720 → 1280x720 | 2.052 | — | — |
-| VFG `FGX_Small` | 1920x1080 → 1920x1080 | 2.153 | 2.165 | 23.64 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1280x720 → 1920x1080 | real 3.677 / interp 5.829 | 5.861 | 132.13 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1280x720 → 1920x1080 | real 3.073 / interp 5.218 | 5.251 | 132.13 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1920x1080 → 3840x2160 | real 6.127 / interp 8.370 | 8.622 | 235.35 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1920x1080 → 3840x2160 | real 5.014 / interp 7.368 | 7.503 | 235.35 |
+| TrueHDR (deband OFF) | 1920x1080 → 1920x1080 | 0.193 | 0.205 | 21.06 |
+| TrueHDR (deband ON) | 1920x1080 → 1920x1080 | 1.415 | 1.455 | 21.06 |
+| TrueHDR (deband OFF) | 3840x2160 → 3840x2160 | 0.217 | 0.392 | 21.06 |
+| TrueHDR (deband ON) | 3840x2160 → 3840x2160 | 1.716 | 1.768 | 21.06 |
+| VFG `FGX_Small` | 1280x720 → 1280x720 | 2.044 | 2.053 | 23.64 |
+| VFG `FGX_Small` | 1920x1080 → 1920x1080 | 2.134 | 2.146 | 23.64 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Exact F32) | 1280x720 → 1920x1080 | source 3.666 / midpoint 2.214 | — | 174.53 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Fast FP16) | 1280x720 → 1920x1080 | source 3.063 / midpoint 2.218 | — | 174.53 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Exact F32) | 1920x1080 → 3840x2160 | source 6.081 / midpoint 2.452 | — | 417.82 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Fast FP16) | 1920x1080 → 3840x2160 | source 4.757 / midpoint 2.465 | — | 417.82 |
 
-VSR baseline times show zero regression against the earlier roofline table below. Under Fast FP16,
-the full `VFG + VSR-low + TrueHDR` 1080p → 4K stack runs in **7.368 ms** median (**7.503 ms** p95),
-fitting within a 120 Hz (8.33 ms) frame budget.
+The two VSR Low rows are from 2026-12-02. Before each frame was enhanced only once, midpoints went
+through VSR and TrueHDR too. The 1080p → 4K midpoint took 8.370 ms (Exact F32) and 7.368 ms (Fast
+FP16), and the stack allocated 235.35 MB. The finished frames that midpoints now warp take the
+additional memory.
 
 ```sh
 cd extension
@@ -584,7 +585,7 @@ bytes. Eligible shapes use a smaller product table in the current build.
 | (j) VSR `texture2d → fp16-texture` inter-stage handoff (Chromium & WebKit) | max \|Δ\| 1.95e-3, mean 1.11e-4, 80.2 % of values off the 8-bit grid (zero 8-bit quantization round-trip) |
 | (k) TrueHDR on real `rgba16float` `display-p3` `extended` canvas (Chromium & WebKit) | 650 nit deband ON: max \|Δ\| 9.77e-4, mean 1.77e-4; 1600 nit `skipDeband`: max \|Δ\| 1.92e-3, peak 2.426 |
 | (l) VFG `FGX_Small` optical flow + synthesis + shot-cut (Chromium & WebKit) | 256x256 PSNR(GT) 48.94 dB; 140x84 non-16-aligned PSNR(CPU) 69.66 dB; 384x384 hard cut `flag=1`, `p95=10.42`, max \|out − I0\| 0.00e+0 |
-| (m) `ComposedPipeline` end-to-end (Chromium & WebKit) | Combo #4 (`VSR + TrueHDR`) max \|Δ\| 0.00e+0, peak 1.995; Combo #7 (`VFG + VSR + TrueHDR`) `peakInterp=1.658`, `peakSlot=1.658`, 8.13 MB |
+| (m) `ComposedPipeline` end-to-end (Chromium & WebKit) | Combo #4 (`VSR + TrueHDR`) max \|Δ\| 0.00e+0, peak 1.995; Combo #7 (`VSR + TrueHDR + VFG`) source frame equal to the pipeline without VFG, `peakInterp=1.645`, `peakSlot=1.658`, 9.57 MB |
 
 Tolerance used for the full VSR network: max ≤ 2^-8, p99.9 ≤ 2^-9, mean ≤ 2^-12. All 21/21 GPU
 parity checks pass identically on both Chromium and Playwright WebKit (`npm run test:e2e:safari`).
@@ -771,10 +772,73 @@ Chrome 162 test with two seeks, the 60 Hz screen capture recorded 43.41 distinct
 timestamps/s with this cut versus 57.26 with the default. Keep these experiments separate
 from the shipping pipeline. GPU completion and display composition need separate measurements.
 
-### Native Core ML host transport
+### One enhancement per frame and the compact host protocol
+
+M5 Max, macOS 27.3, installed Chrome 159.0.8154.113 with its sandbox, headless at 60 Hz, Streaming
+Medium with double output size unless noted, synthetic VP9 clips, 4 to 6 s per case. Run from
+`extension` after `npm run build` and `make -C ../native-benchmark host host-models`:
+
+```sh
+clang -O2 -fobjc-arc -framework Foundation ../native-benchmark/tools/playback_power.m -o ../native-benchmark/build/playback-power
+export VSR_POWER=../native-benchmark/build/playback-power
+VSR_CASES=1920x1080@60x1,1920x1080@30x2 node scripts/bench_native_playback.mjs
+VSR_VFG=1 VSR_CASES=1280x720@30x1,1920x1080@30x1 node scripts/bench_native_playback.mjs
+VSR_VFG=1 VSR_HDR=1 VSR_CASES=1920x1080@30x1 node scripts/bench_native_playback.mjs   # VSR_GPU=1 for WebGPU
+```
+
+Power is the CPU power of the browser and the host plus the GPU power of the whole Mac. **It does
+not include the Neural Engine**, whose power needs root to read, so the columns show the load on CPU
+and GPU and not total savings. Delay is the p95 from the video callback to the completed picture.
+
+| Source | Features | WebGPU: fps | CPU + GPU W | Delay ms | Host: fps | CPU + GPU W | Delay ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| 480p30 | VSR | 29.6 | 0.1 + 2.4 | 16 | 30.1 | 0.2 + 0.1 | 20 |
+| 720p60 | VSR | 53.0 | 0.3 + 21.9 | 12 | 57.0 | 1.7 + 0.4 | 20 |
+| 1080p30 | VSR | 30.0 | 0.0 + 32.6 | 35 | 29.9 | 1.5 + 0.4 | 37 |
+| 1080p60 | VSR | 48.3 | 0.1 + 59.9 | 35 | 59.8 | 3.5 + 1.0 | 31 |
+| 1080p30 at 2x | VSR | 48.1 | 0.0 + 60.1 | 35 | 60.6 | 3.7 + 1.0 | 36 |
+| 480p30 | VSR, VFG | 59.8 | 0.2 + 3.9 | 64 | 59.9 | 0.8 + 0.2 | 71 |
+| 720p30 | VSR, VFG | 59.6 | 0.3 + 14.0 | 63 | 60.0 | 1.2 + 0.3 | 88 |
+| 1080p24 | VSR, VFG | 48.2 | 0.0 + 30.5 | 70 | 48.0 | 1.8 + 0.6 | 88 |
+| 1080p30 | VSR, VFG | 59.6 | 0.1 + 38.1 | 61 | 59.7 | 2.8 + 2.9 (flow on the GPU) | 72 |
+| 1080p30 | VSR Low, VFG | — | — | — | 59.9 | 2.1 + 0.7 | 87 |
+| 1080p30 | VSR, Auto HDR, VFG | 60.3 | 0.2 + 44.9 | 60 | 59.6 | 3.2 + 4.7 (flow on the GPU) | 75 |
+
+Rates come from coalesced reports and vary by a few percent. The 720p60 runs lost video callbacks
+in the browser, with either backend.
+
+**Load limit.** At 1080p30 the Medium networks predict for 25 ms of every 33 ms. With a limit of
+80 % the flow started on the Neural Engine, and 4 frames were dropped before it moved to the GPU,
+in both of two runs. With 70 % it starts on the GPU, with 0 and 1 dropped frames, a delay of 72
+and 73 ms instead of 84 and 92, and 0.4 to 0.6 W more GPU power.
+
+**Transfer.** `node scripts/bench_host.mjs` measures the exchange of a 1080p frame alone, in ms per
+frame. The predictions take 11.5 ms (VSR), 12.5 ms (flow) and 0.9 ms (debander):
+
+| Networks | 1 in flight | 2 in flight | 3 in flight |
+|---|---:|---:|---:|
+| VSR | 20.0 | 12.0 | 12.2 |
+| VSR, debander | 20.1 | 16.1 | 15.7 |
+| VSR, flow, debander | 30.6 | 29.2 | 28.5 |
+
+**Debander input.** On the Neural Engine path the debander sees the source picture instead of the
+VSR output. On nine 960x540 pictures and a banded gradient, the HDR pictures of the two variants
+differ by 66.6 to 93.6 dB PSNR, with a maximum difference of 0.015 of SDR white.
+
+**Quality.** PSNR against the originals: 18 decoded H.264 frames upscaled from 540p to 1080p scored
+28.844 dB with the exact network and 28.843 dB with the 8-bit exchange. On nine clips, midpoints
+scored 26.748 dB when VSR ran before the warp and 26.691 dB when it ran after.
+
+The last two paragraphs report single checks without a script in the repository.
+
+### Native Core ML host transport (previous protocol)
+
+These measurements are from commit `f2bae66`, which sent FP16 tensors for VSR only. The section
+above replaces them.
+
 
 M5 Max, macOS 27.3, installed Chrome 159.0.8154.113 with its sandbox, Streaming Medium,
-1080p to 4K. Build the extension, the host and its models first, then run from `extension`:
+1080p to 4K, measured from `extension` with the scripts of that commit:
 
 ```sh
 node scripts/bench_host.mjs

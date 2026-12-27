@@ -25,10 +25,10 @@ source; otherwise the page's own picture is left as is.
 
 ## Features
 
-- **RTX Video Super Resolution (VSR):** Low, Medium, and High networks across **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)** (including the unfolded `high` model), with roofline-optimized WebGPU compute shaders, opt-in **Fast FP16**, and optional **Apple Neural Engine (WebNN)** offloading in Chrome (runs VSR on ANE while VFG and Auto HDR stay on GPU).
+- **RTX Video Super Resolution (VSR):** Low, Medium, and High networks across **Streaming (VSR 1.3, default)** for compressed YouTube/Bilibili streams, **High-Bitrate (VSR 1.3)** for clean/high-bitrate sources, and **Standard (Classic)** (including the unfolded `high` model), with roofline-optimized WebGPU compute shaders, opt-in **Fast FP16**, and optional **Apple Neural Engine** offloading in Chrome. The native Core ML host runs VSR, the VFG flow and the Auto HDR debander there. WebNN runs VSR only.
 - **RTX Video Auto HDR (TrueHDR):** Real-time SDR-to-HDR expansion targeting extended-dynamic-range `rgba16float` Display-P3 canvases (`toneMapping: 'extended'`), with NVIDIA's 4-layer **DL-Debander**, polar-jitter debanding LUTs, and live Peak Luminance / Contrast / Saturation / Middle Gray tuning. Receives VSR output in FP16 with zero 8-bit quantization round-trip, suspends cleanly on SDR displays, and never touches native HDR (PQ/HLG) video.
 - **2× Video Frame Generation (VFG):** Optical-flow midpoint interpolation (`FGX_Small`) with a 1-frame lookahead `rAF` scheduler, GPU-side `uncertainty_p95` shot-cut fallback, automatic bypass for `>60 fps` / 60 Hz-on-60 fps / extreme playback speeds, and DVFS-safe adaptive degradation that protects real frames.
-- **Unified `VFG → VSR → TrueHDR → Canvas` composition:** All 8 feature combinations work seamlessly, including 1:1 native-resolution TrueHDR and/or VFG when upscaling is not needed.
+- **Unified `VSR → TrueHDR → VFG → Canvas` composition:** Every source frame is enhanced once, and generated frames warp the enhanced ones ([architecture](docs/ARCHITECTURE.md)). All 8 feature combinations work seamlessly, including 1:1 native-resolution TrueHDR and/or VFG when upscaling is not needed.
 - GPU processing driven by decoded video frames with synchronous `VideoFrame.close()` (`maxOpen === 0`) and zero CPU pixel readbacks.
 - Picture-only hiding that preserves native controls, WebVTT captions and pointer input.
 - Player resize, theater mode and container fullscreen support, with a 4K (3840x2160) output ceiling.
@@ -240,8 +240,8 @@ GPU completion after the video callback. Display scanout and decoder time are ou
     `chrome://flags/#webnn-coreml-explicit-gpu-or-npu` enabled.
     Some Chrome versions compile these graphs for the CPU, for example 159.0.8154.113 with its
     sandbox. The extension then reports an error instead of running many times slower. The
-    [native Core ML host](docs/IMPLEMENTATION_NOTES.md#visible-playback-checks) does not depend on
-    WebNN. A slow-path warning in the popup leaves the manual choice intact. The NPU label alone cannot establish per-operator placement.
+    [native Core ML host](#native-core-ml-host) does not depend on
+    WebNN and uses far less power. A slow-path warning in the popup leaves the manual choice intact. The NPU label alone cannot establish per-operator placement.
     At 1.75× and above with VFG off, the ANE session checks for new video timestamps on display
     refresh and presents at most one queued result per tick. A high callback gap count alone
     no longer means that those frames were missed. For a 60 Hz display and a 60 fps source
@@ -275,6 +275,21 @@ picture to be at least 1.15× larger than the source on both axes; TrueHDR (on a
 and VFG 2× also run at 1:1 source resolution when upscaling is not needed. The VSR target is the
 video's rendered region in CSS pixels multiplied by `devicePixelRatio`, capped at 4K.
 
+## Native Core ML host
+
+An optional local program for Chrome on macOS 26 or later. It runs the networks on the Neural
+Engine without browser flags. Build it, export the networks (needs [uv](https://docs.astral.sh/uv/)
+and Xcode) and register it for the ID that `chrome://extensions` shows for the unpacked extension:
+
+```sh
+make -C native-benchmark host host-models
+python3 native-benchmark/Host/install.py EXTENSION_ID
+```
+
+Then reload the extension and turn on **Run VSR on Neural Engine**. Rebuild the host and its
+networks after every update of the extension. `install.py EXTENSION_ID --remove` unregisters it.
+High runs there for sources up to 1280x720.
+
 ## How it works
 
 1. Discovery tracks ordinary `<video>` elements, including dynamically inserted players.
@@ -282,16 +297,16 @@ video's rendered region in CSS pixels multiplied by `devicePixelRatio`, capped a
    (VSR upscale, TrueHDR on HDR display, or VFG), native HDR (PQ/HLG), user / site settings and
    WebGPU availability.
 3. `requestVideoFrameCallback` drives `VideoFrame` creation, `importExternalTexture({ colorSpace: 'srgb' })`,
-   and immediate synchronous `frame.close()`. `ComposedPipeline` chains `VFG → VSR → TrueHDR → Canvas`
+   and immediate synchronous `frame.close()`. `ComposedPipeline` chains `VSR → TrueHDR → VFG warp → Canvas`
    in FP16 without intermediate 8-bit quantization, writing to `bgra8unorm` (SDR) or `rgba16float`
-   `display-p3` `extended` (HDR). When VFG 2× is active, a 1-frame lookahead scheduler synthesizes
-   the midpoint frame on GPU and presents it on the midpoint `requestAnimationFrame`.
+   `display-p3` `extended` (HDR). When VFG 2× is active, a timeline shows
+   frames and midpoints at even intervals with a constant delay.
 4. The canvas sits immediately before and underneath the video. Once a frame is validated,
    `VideoPictureGuard` moves only the video picture out of view with `object-position`
    and clears its background. Controls and captions stay above the canvas; input reaches
    the video. Teardown restores the original presentation.
 5. VSR stays on the user's selected quality tier; when VFG 2× is overloaded (ring drops or missed
-   midpoints), an adaptive degrader steps down midpoint debanding first and then pauses VFG to keep
+   midpoints), an adaptive degrader turns off debanding first and then pauses VFG to keep
    100% of real frames protected.
 
 The networks use FP16 weights and stored activations with f32 convolution accumulation
@@ -332,24 +347,26 @@ identical GPU timings.
 
 #### RTX Video Suite (TrueHDR, VFG 2×, and Full Composed Stack on M5 Max)
 
-Measured on 2026-12-02 in Chromium WebGPU (`apple metal-3`, `rgba16float` Display-P3 extended HDR
+Measured on 2026-12-27 in Chromium WebGPU (`apple metal-3`, `rgba16float` Display-P3 extended HDR
 canvas, GPU timestamps, 200 frames after 40 warm-up frames; `tests/e2e/gpu_bench.spec.ts`):
 
 | Pipeline | Source → output | Median / p95 (ms) | Allocated MB |
 |---|---|---:|---:|
-| TrueHDR (deband OFF) | 1920x1080 → 1920x1080 | 0.195 / — | — |
-| TrueHDR (deband ON) | 1920x1080 → 1920x1080 | 1.414 / 1.437 | 21.06 |
-| TrueHDR (deband OFF) | 3840x2160 → 3840x2160 | 0.376 / — | — |
-| TrueHDR (deband ON) | 3840x2160 → 3840x2160 | 1.720 / 1.761 | 21.06 |
-| VFG `FGX_Small` | 1280x720 → 1280x720 | 2.052 / — | — |
-| VFG `FGX_Small` | 1920x1080 → 1920x1080 | 2.153 / 2.165 | 23.64 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1280x720 → 1920x1080 | real 3.677 / interp 5.829 (p95 5.861) | 132.13 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1280x720 → 1920x1080 | real 3.073 / interp 5.218 (p95 5.251) | 132.13 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Exact F32) | 1920x1080 → 3840x2160 | real 6.127 / interp 8.370 (p95 8.622) | 235.35 |
-| Full Stack (`VFG + VSR-low + TrueHDR`, Fast FP16) | 1920x1080 → 3840x2160 | real 5.014 / interp 7.368 (p95 7.503) | 235.35 |
+| TrueHDR (deband OFF) | 1920x1080 → 1920x1080 | 0.193 / 0.205 | 21.06 |
+| TrueHDR (deband ON) | 1920x1080 → 1920x1080 | 1.415 / 1.455 | 21.06 |
+| TrueHDR (deband OFF) | 3840x2160 → 3840x2160 | 0.217 / 0.392 | 21.06 |
+| TrueHDR (deband ON) | 3840x2160 → 3840x2160 | 1.716 / 1.768 | 21.06 |
+| VFG `FGX_Small` | 1280x720 → 1280x720 | 2.044 / 2.053 | 23.64 |
+| VFG `FGX_Small` | 1920x1080 → 1920x1080 | 2.134 / 2.146 | 23.64 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Exact F32) | 1280x720 → 1920x1080 | source 3.666 / midpoint 2.214 | 174.53 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Fast FP16) | 1280x720 → 1920x1080 | source 3.063 / midpoint 2.218 | 174.53 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Exact F32) | 1920x1080 → 3840x2160 | source 6.081 / midpoint 2.452 | 417.82 |
+| Full Stack (`VSR-low + TrueHDR + VFG`, Fast FP16) | 1920x1080 → 3840x2160 | source 4.757 / midpoint 2.465 | 417.82 |
 
-With Fast FP16, the full `VFG + VSR-low + TrueHDR` 1080p → 4K stack completes in 7.368 ms median
-(7.503 ms p95), fitting inside a 120 Hz (8.33 ms) frame budget.
+A midpoint warps two finished frames, so it costs about the same with and without VSR and Auto
+HDR. A source frame and its midpoint together take 8.5 ms (Exact F32) or 7.2 ms (Fast FP16) at
+1080p → 4K. [Playback with the Neural Engine](docs/BENCHMARKS.md#one-enhancement-per-frame-and-the-compact-host-protocol)
+is measured separately.
 
 ### Apple M6 base (12-core GPU)
 

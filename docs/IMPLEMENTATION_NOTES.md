@@ -589,11 +589,17 @@ Before its first inline-style write to a video, the overlay records whether a st
 already existed. Once owned declarations are removed, it removes an empty attribute only if
 none existed originally, preserving page-owned empty attributes and any remaining declarations.
 
-## 7. Unified RTX Video Suite contracts (`VFG → VSR → TrueHDR → Canvas`)
+## 7. Unified RTX Video Suite contracts (`VSR → TrueHDR → VFG warp → Canvas`)
 
 `ComposedPipeline` (`extension/src/pipeline/composed_pipeline.ts`) composes all 8 combinations of
 `(VSR × TrueHDR × VFG)` inside a single GPU command stream per submit with zero intermediate 8-bit
-quantization and zero CPU pixel readbacks.
+quantization and zero CPU pixel readbacks. [ARCHITECTURE.md](ARCHITECTURE.md) explains the design.
+
+- **One enhancement per source frame:** with VFG on, VSR and TrueHDR write each source slot into
+  the final texture of that slot once (`encodeEnhance`, a no-op until the next ingest of the slot).
+  The flow is estimated from the source slots and warps the final textures. Presenting a frame or
+  a midpoint copies a texture to the canvas. With VFG as the only feature, the source slots are the
+  final textures and presentation is the FP16-to-SDR blit.
 
 ### 7.1 TrueHDR (Auto HDR) contract
 
@@ -630,45 +636,55 @@ quantization and zero CPU pixel readbacks.
 - **Model & flow scale:** `VfgPipeline` (`extension/src/pipeline/vfg_pipeline.ts`) runs NVIDIA
   VideoFX SDK 1.3 `FGX_Small` (`NoviNarwhaleFp16`, 130 tensors in `vfg-small.{bin,json}`) at a
   540p-capped optical-flow grid (aligned to 16 px; bilinear down/upsample when source exceeds
-  540p), synthesizing `I_{N-0.5}` at `t = 0.5` into an `rgba16float` intermediate texture.
+  540p), and warps the enhanced frames at output size into `I_{N-0.5}` at `t = 0.5`, in the format
+  of the final textures. `encodeFlow` and `encodeWarp` are separate so that another backend can
+  supply the flow.
 - **Strict `VideoFrame` lifetime (`maxOpen === 0`):** Every `rVFC` callback creates a `VideoFrame`,
-  ingests it into GPU `rgba16float` slot `0` or `1` (`encodeIngest`), and closes the `VideoFrame`
+  ingests it into a free GPU `rgba16float` slot (`encodeIngest`, two slots, three with the Neural
+  Engine), and closes the `VideoFrame`
   synchronously in `finally` before returning. No `VideoFrame` is ever retained across callbacks.
-- **1-frame lookahead scheduler (`session.ts`):**
-  - States: `idle → primed → steady`. On the first frame (or any bypass/still frame), `I_N` is
-    ingested into `slot[0]` and presented directly (zero startup blank frame).
-  - In `primed` / `steady` states, each `rVFC` triggers **Submit A** (ingest `I_N` into `slot[curr]`
-    and present `slot[prev]` = `I_{N-1}` through VSR/TrueHDR immediately so real frames are never
-    delayed by interpolation) and **Submit B** (`encodeInterpolate(prev, curr, t=0.5)` into
-    `interpTex` with a 4-byte `shotCutBuffer` copy piggybacked onto the 3-stage `FrameRing`
-    readback buffer). Once Submit B completes and the midpoint `rAF` reaches `now + medianDtMs / 2`,
-    **Submit C** runs `encodePresentInterp` through VSR/TrueHDR to the canvas.
+- **Presentation timeline (`session.ts`):** both backends share it.
+  - `ingestVfg` copies the frame into a slot that no network, waiting warp or preceding frame uses,
+    or drops the frame. `advanceVfg` submits frames in arrival order once their networks are done:
+    enhancement, flow (unless the Neural Engine supplied it) and warp in one command buffer, with
+    the 4-byte `shotCutBuffer` copy on the `FrameRing` readback.
+  - Frame `N` is due at `T_N = A_N + D` and its midpoint at `T_N - dt/2`. `A_N` is the arrival on a
+    clock that follows media timestamps, because rVFC times are rounded to refreshes. `D` is the
+    measured time to the end of the GPU work plus `dt/2` and 2 ms. It rises at once and falls by 3 %
+    per frame.
+  - One `requestAnimationFrame` loop shows the picture due nearest to the refresh. A picture is
+    skipped only if the next one is more than half a refresh late, and after 60 late pictures in a
+    row one midpoint is skipped to end the delay.
+  - There is one midpoint texture. The next warp waits until its picture has been shown.
+  - Stills, the first frame and frames under a bypass are presented on completion.
 - **GPU-side shot-cut fallback:** When `vfgShotCutDetection` is enabled (default true), the VFG
   synthesis pass computes `uncertainty_p95` entirely on GPU; above threshold it sets `shotCutBuf[0] = 1`
-  and outputs `I_{N-1}` verbatim (`max |out − I0| == 0`), avoiding ghosted frames across hard cuts
+  and outputs the enhanced `I_{N-1}` verbatim (`max |out − I0| == 0`), avoiding ghosted frames across hard cuts
   with zero CPU pixel readback.
 - **Automatic bypasses & flush guarantees:** `CadenceEstimator` and `DisplayRefreshEstimator`
   (probed exclusively via back-to-back `rAF`s so midpoint intervals cannot skew measured display Hz)
   collect a burst of four intervals every three seconds during playback. The old sample stays
-  active until the next burst completes. At speeds above 1×, regular media deltas divided by
-  playback rate reduce vsync quantisation. Closely spaced samples are averaged to avoid a
-  33/34 ms timestamp sequence exceeding the 60.5 fps gate at 2×. A display interval above
+  active until the next burst completes. Regular media deltas divided by the playback rate avoid
+  vsync quantisation. Closely spaced samples are averaged to avoid a 33/34 ms timestamp sequence
+  exceeding the 60.5 fps gate at 2×, or a 16/17 ms one at 1×. A display interval above
   0.52 times the source interval bypasses accelerated playback interpolation (0.78 at 1×).
   The estimators automatically bypass VFG for sources `> 60.5 fps` (`bypassed-high-fps`), displays without
   refresh headroom such as 60 fps on 60 Hz (`bypassed-display-hz`), `playbackRate` outside
-  `[0.25, 2.0]` (`bypassed-rate`), rebuffer stalls (`> 120 ms`), or frame-index gaps. Armed
-  midpoints and lookahead state flush immediately (and any pending refresh probe `rAF` is
+  `[0.25, 2.0]` (`bypassed-rate`), rebuffer stalls (`> 120 ms`), or frame-index gaps. Waiting
+  frames and pictures flush immediately (and any pending refresh probe `rAF` is
   cancelled) on `pause`, `seeking`, `seeked`, `ended`, `ratechange`, `visibilitychange(hidden)`,
   `detach`, `sourceChanged`, `onDeviceLost`, resize, canvas mode change, or VFG toggle.
 - **DVFS-safe adaptive degradation (`AdaptiveDegrader`):** Driven strictly by real overload
   signals (`ringDrops >= 2`, `missedMidpoints >= 4`, or queue latency over budget — never raw
   Apple Silicon DVFS-stretched GPU timestamps):
   - When quality lock is active, sustained pressure goes directly from level 0 to level 2.
-    Missed ANE midpoint deadlines count towards that decision. Late pending ANE interpolation
-    requests are discarded before dispatch. Manual ANE stays selected under pressure.
+    Skipped midpoints on the ANE count towards that decision. Manual ANE stays selected under
+    pressure.
+  - With the flow on the Neural Engine, three frames dropped within a short time first move the
+    flow to the GPU, at this and higher playback rates, until the pipeline is rebuilt. Only later
+    drops count here.
   - Level 0: full requested pipeline on real and interpolated frames.
-  - Level 1: skips TrueHDR DL-Debander on interpolated midpoint frames (`skipDeband: true`) when
-    debanding is enabled.
+  - Level 1: skips the TrueHDR DL-Debander (`skipDeband: true`) when debanding is enabled.
   - Level 2: pauses VFG midpoint generation (`vfg: 'degraded'`) so 100% of real frames stay
     protected with VSR + TrueHDR.
   - Recovery uses exponential cooldown hysteresis (`5 s → 10 s → 20 s`).
@@ -738,20 +754,13 @@ quantization and zero CPU pixel readbacks.
     The session tags jobs with increasing sequence numbers and presents them in FIFO order,
     recording amortized per-frame ANE time (`finishedAt - max(startedAt, aneLastCompleteAtMs)`) so
     overlapped queue waits are not double-counted.
-  - **Hybrid VFG (GPU) + VSR (ANE) [+ TrueHDR (GPU)] (depth-3 with real-frame prefetch):**
-    `ComposedPipeline` reuses VFG's `slot[0/1]` textures, allocates two interpolated textures
-    (`interp0`, `interp1`) and three `d3`/residual buffers (`slot 0 ↔ d3[0]`, `slot 1 ↔ d3[2]`,
-    `interp ↔ d3[1]`). Each steady `rVFC` ingests `I_N`, runs GPU VFG (`I_{N-1}, I_N -> interp[k]`),
-    and fuses `fold_pack` for `interp[k]` and `I_N` in a single command buffer. Because `I_{N-1}`
-    was already prefetched on ANE during the prior frame, it presents immediately on `rVFC` with
-    zero ANE wait while ANE runs `interp[k]` (`d3[1]`) and prefetches `I_N` (`d3[0|2]`)
-    back-to-back. Midpoint presentation is paced by `rAF`; `d3[1]` and `interp[k]` are guarded
-    while a ready midpoint awaits presentation, and `aneVfgLastRealEpoch` discards any late stale
-    `interp` completion after a newer real frame presents.
+  - **VFG ON:** section 7.2. Source slot `i` runs on ring slot `i`, and `fold_pack` shares the
+    command buffer of the ingest. The network runs once per source frame, never for a midpoint.
 - **Numerics:** Like `fastFp16`, the ANE path is an opt-in tolerance-validated mode (native ANE vs
   exact Metal: 66–67 dB PSNR, ≤ 2 RGBA8 codes; `ane_bridge.wgsl` `fold_pack`, `PLANAR_D3` reads,
   and zero-channel stripping are bit-exact). Exact WebGPU parity tests remain unchanged.
 - **Backend selection and recovery:**
+  - A registered native host (section 7.5) is tried first for every model, then WebNN.
   - Zero sharpness skips `aneRunNetwork` (`aneNeedsNetwork() === false`).
   - Manual ANE keeps the selected backend under load. Hard failures restore the original picture
     and report an error. Changing backend settings permits a retry.
@@ -761,11 +770,36 @@ quantization and zero CPU pixel readbacks.
   - `seeked`, `pause`, `visibilitychange(hidden)`, `detach`, `sourceChanged`, canvas mode switch,
     pipeline rebuild, and `onDeviceLost` bump `aneEpoch` and discard any in-flight/waiting ANE job.
 
+### 7.5 Native Core ML host
+
+The host runs up to three networks per source frame on the Neural Engine: VSR, the VFG flow and
+the TrueHDR debander. `tools/export_host.py` builds them from the bundled weights, and its header
+documents the tensors.
+
+- **One exchange per frame.** The request holds a 256-byte header, whose byte `i` says whether the
+  frame uses part `i`, and the inputs of all installed parts. The reply holds only the outputs of
+  the parts used. `CompactLayout` gives the offsets. Tensors are 8-bit except for the FP16 flow.
+- **VSR** reads and returns YCbCr 4:2:0: 4 luma phases, Cb and Cr of the source, and the residual
+  `T - 0.5` as 16 luma, 4 Cb and 4 Cr phases (`COMPACT_T` in `sr_head_unfolded.wgsl`, for every
+  model). The FP16 baseline of the head is unchanged.
+- **Debander:** its input is sampled from the source picture, not from the VSR output that the GPU
+  path uses, so that one exchange is enough.
+- **Flow:** requested when the frame will be interpolated and the measured prediction times of all
+  requested networks fill at most 70 % of the frame interval. Transfer takes part of the rest. The host measures them at start-up.
+- **Sizes:** the host pads a source into the smallest installed VSR network that contains it.
+  Debander and flow need their exact size. A missing optional part stays on the GPU. A missing VSR
+  network, for example High above 1280x736, leads to WebNN or an error.
+- **Compatibility:** host, models and extension must come from the same revision. The format tag
+  (`c1`) is part of every model name.
+- **Tests:** `make -C native-benchmark host-test` for the protocol and each network,
+  `tests/unit/ane_compact.test.ts` for the conversions on a real GPU, `native_ane.test.ts` for the
+  client.
+
 
 ### Playback telemetry and comparison
 
-The real frame timestamp travels with the source texture slot through VFG lookahead, ANE
-prefetch and ordered presentation. For prepared images, `realP95Ms` ends when both the image
+The real frame timestamp travels with the source texture slot through the VFG timeline, the ANE
+and ordered presentation. For prepared images, `realP95Ms` ends when both the image
 handoff and the GPU completion callback have occurred. `queueP95Ms` covers the GPU submission
 from the head to its completion fence. Neither includes a measurement of physical scanout. These overlapping statistics cannot be
 added. The ANE job window records full elapsed times (`aneP95Ms`) and amortized intervals
@@ -884,15 +918,15 @@ This does not establish panel scanout. Use a separate instrument for optical mea
 The optional local Swift host is a separate path. On macOS, run
 `make -C native-benchmark host host-models` at the repository root, then
 `python3 native-benchmark/Host/install.py EXTENSION_ID` to register it for the selected Chrome
-extension. Repeat with `--remove` to unregister. A registered host is tried first for matching
-Low and Medium weights, and the popup enables its switches even without WebNN. The compiled package must match the model, padded dimensions and weight
-digest. Setup travels over native messaging. The extension frame redeems a single-use ticket and
-sends FP16 tensors via three authenticated loopback sockets. Each socket owns one input and one
-output IOSurface. The host reads the socket into the input and writes the output to the socket
+extension. Repeat with `--remove` to unregister. A registered host is tried first, and the popup
+enables its switches even without WebNN. The host needs macOS 26 for its 8-bit tensors. A compiled
+package must match the model and weight digest. Setup travels over native messaging. The extension
+frame redeems a single-use ticket and sends the tensors via three authenticated loopback sockets.
+Each socket owns the input and output IOSurfaces of one frame. The host reads the socket into the input and writes the output to the socket
 without intermediate copies, and only the predictions are serialized, so one frame can be
-transferred while the Neural Engine works on another. The extension asks for output messages of
+transferred while the Neural Engine works on another. The output of a network leaves while the
+next network of the frame runs. The extension asks for output messages of
 at most 2 MiB (`chunk` in the setup message) and copies each part into the mapped GPU upload
-buffer as it arrives. It accepts any division of the output, and a host sends a single message
-when `chunk` is absent, so either side can be older. `make -C native-benchmark host-test` checks
+buffer as it arrives. It accepts any division of an output. `make -C native-benchmark host-test` checks
 framing, limits and tensor isolation of the built host. This path adds process transfers and
 does not provide hardware verification. Safari omits the native messaging permission and relay.
