@@ -1,15 +1,25 @@
+// Socket round trips of a 1080p frame through the native host, from a page without the extension or
+// the GPU. VSR_HOST selects another host binary with its models next to it.
 import { spawn } from 'node:child_process';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-const model = 'streaming-medium';
-const width = 960,
-  height = 544;
-const digest = JSON.parse(readFileSync('public/weights/' + model + '_manifest.json')).bundle_sha256;
+const digest = (file) => JSON.parse(readFileSync(`public/weights/${file}.json`)).bundle_sha256;
+const parts = [
+  { model: 'streaming-medium', width: 1920, height: 1088, digest: digest('streaming-medium_manifest') },
+  { model: 'flow', width: 960, height: 544, digest: digest('vfg-small') },
+  { model: 'deband', width: 960, height: 544, digest: digest('truehdr-deband') },
+];
+// Bytes in and out of each part, see tools/export_host.py.
+const bytes = parts.map(({ width: w, height: h }, i) => [
+  [w * h * 1.5, w * h * 6],
+  [w * h * 6.375, w * h * 1.5],
+  [w * h * 3, w * h * 2],
+][i]);
 const host = spawn(process.env.VSR_HOST || '../native-benchmark/build/host/metal-vsr-host', [], { stdio: ['pipe', 'pipe', 'inherit'] });
-const payload = Buffer.from(JSON.stringify({ model, width, height, digest }));
+const payload = Buffer.from(JSON.stringify({ parts, chunk: 2 << 20 }));
 const header = Buffer.alloc(4);
 header.writeUInt32LE(payload.length);
 host.stdin.write(Buffer.concat([header, payload]));
@@ -21,41 +31,47 @@ const setup = await new Promise((resolve, reject) => {
   });
   host.once('exit', () => reject(Error('Host failed')));
 });
-const benchmark = async ({ port, token, width, height }) => {
-  const input = new Uint16Array(width * height * 12).fill(0x3400);
-  const sockets = await Promise.all(
-    [0, 1, 2, 3, 4, 5].map(
-      () =>
-        new Promise((resolve, reject) => {
-          const ws = new WebSocket('ws://127.0.0.1:' + port + '/');
-          ws.binaryType = 'arraybuffer';
-          ws.onerror = reject;
-          ws.onopen = () => ws.send(token);
-          ws.onmessage = () => resolve(ws);
-        }),
-    ),
-  );
+if (setup.error || setup.parts.some((part) => !part)) throw Error(setup.error ?? 'Run make host-models first');
+console.log('Prediction ms:', Object.fromEntries(parts.map((part, i) => [part.model, setup.parts[i][2]])));
+const benchmark = async ({ port, token, bytes }) => {
+  const HEADER = 256;
+  const sockets = await Promise.all([0, 1, 2].map(() => new Promise((resolve, reject) => {
+    const ws = new WebSocket('ws://127.0.0.1:' + port + '/');
+    ws.binaryType = 'arraybuffer';
+    ws.onerror = reject;
+    ws.onopen = () => ws.send(token);
+    ws.onmessage = () => resolve(ws);
+  })));
   const results = [];
-  for (const depth of [1, 2, 3, 4, 5, 6]) {
-    const times = [];
-    const run = async (ws, n) => {
-      for (let i = 0; i < n; i++) {
-        const t = performance.now();
-        const bytes = await new Promise((resolve, reject) => {
-          ws.onclose = () => reject(Error('Disconnected'));
-          ws.onmessage = (e) => resolve(e.data);
-          ws.send(input);
-        });
-        if (bytes.byteLength !== width * height * 64) throw Error('Wrong result length');
-        times.push(performance.now() - t);
-      }
-    };
-    const batch = (n) => Promise.all(sockets.slice(0, depth).map((ws) => run(ws, n / depth)));
-    await batch(6);
-    times.length = 0;
-    const start = performance.now();
-    await batch(60);
-    results.push({ depth, ms: (performance.now() - start) / 60, median: times.sort((a, b) => a - b)[30] });
+  for (const used of [[0], [0, 2], [0, 1, 2]]) {
+    const input = new Uint8Array(HEADER + bytes.reduce((sum, [n]) => sum + n, 0)).fill(20, HEADER);
+    for (const i of used) input[i] = 1;
+    const expected = used.reduce((sum, i) => sum + bytes[i][1], 0);
+    for (const depth of [1, 2, 3]) {
+      const times = [];
+      const run = async (ws, n) => {
+        for (let i = 0; i < n; i++) {
+          const t = performance.now();
+          await new Promise((resolve, reject) => {
+            let received = 0;
+            ws.onclose = () => reject(Error('Disconnected'));
+            ws.onmessage = (e) => {
+              received += e.data.byteLength;
+              if (received >= expected) resolve();
+            };
+            ws.send(input);
+          });
+          times.push(performance.now() - t);
+        }
+      };
+      const batch = (n) => Promise.all(sockets.slice(0, depth).map((ws) => run(ws, n / depth)));
+      await batch(6);
+      times.length = 0;
+      const start = performance.now();
+      await batch(60);
+      results.push({ networks: used.map((i) => ['vsr', 'flow', 'deband'][i]).join('+'), inFlight: depth,
+        msPerFrame: +((performance.now() - start) / 60).toFixed(1), medianMs: +times.sort((a, b) => a - b)[30].toFixed(1) });
+    }
   }
   return results;
 };
@@ -83,7 +99,7 @@ const local = createServer((req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/html');
     res.end(
-      `<script>(${benchmark})(${JSON.stringify({ ...setup, width, height })}).then(x=>fetch(location.pathname,{method:'POST',body:JSON.stringify(x)}))</script>`,
+      `<script>(${benchmark})(${JSON.stringify({ ...setup, bytes })}).then(x=>fetch(location.pathname,{method:'POST',body:JSON.stringify(x)}))</script>`,
     );
   } else res.writeHead(403).end();
 });
