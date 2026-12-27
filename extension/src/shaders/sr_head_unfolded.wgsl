@@ -8,6 +8,10 @@
 // Precomputed ANE mode (!BASELINE_ONLY && PRECOMPUTED_T):
 //   T is read directly from planar [12, in_h, in_w] FP16 buffer RESIDUAL_T computed on ANE.
 //
+// Compact ANE mode (!BASELINE_ONLY && PRECOMPUTED_T && COMPACT_T), for every model:
+//   255 (T - 0.5) is read as 8-bit YCbCr 4:2:0 planes [24, in_h, in_w], see tools/export_host.py.
+//   One plane pixel covers 4x4 output pixels: 16 luma planes, then 2x2 phases of Cb and of Cr.
+//
 // Baseline & composition (all modes):
 //   B = vertical D of four horizontal D over the clamped original source, N = H(H(I+1)*0.5)
 //   out = H(H(B + T) - 0.5) (gain 1) | B + g*(T - 0.5) in f32 (other gains) | B (BASELINE_ONLY)
@@ -33,7 +37,23 @@ const DTILE_N: u32 = DW * DH * K04;
 #if !BASELINE_ONLY
 @group(0) @binding(1) var<uniform> FR: FrameParams;
 #if PRECOMPUTED_T
+#if COMPACT_T
+@group(0) @binding(3) var<storage, read> RESIDUAL_T: array<u32>;
+
+fn residual(plane: u32, x: u32, y: u32) -> f32 {
+  let i = (plane * P.in_h + y) * P.in_w + x;
+  return f32(extractBits(bitcast<i32>(RESIDUAL_T[i >> 2u]), 8u * (i & 3u), 8u)) / 255.0;
+}
+
+// Cb and Cr of the residual at source pixel (x, y), replicated at the borders.
+fn residual_chroma(x: i32, y: i32) -> vec2<f32> {
+  let p = vec2<u32>(clamp(vec2<i32>(x, y), vec2<i32>(0), vec2<i32>(i32(P.src_w), i32(P.src_h)) - 1));
+  let phase = (p.y & 1u) * 2u + (p.x & 1u);
+  return vec2<f32>(residual(16u + phase, p.x >> 1u, p.y >> 1u), residual(20u + phase, p.x >> 1u, p.y >> 1u));
+}
+#else
 @group(0) @binding(3) var<storage, read> RESIDUAL_T: array<f16>;
+#endif
 #else
 @group(0) @binding(2) var<storage, read> WT: array<vec4<f16>>;
 @group(0) @binding(3) var<storage, read> FEAT: array<vec4<f16>>;
@@ -191,6 +211,22 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
   var Tb: vec4<f32>;
 
 #if PRECOMPUTED_T
+#if COMPACT_T
+  var chroma: array<vec2<f32>, 9>;
+  for (var i = 0u; i < 9u; i++) {
+    chroma[i] = residual_chroma(i32(fx) + i32(i % 3u) - 1, i32(fy) + i32(i / 3u) - 1);
+  }
+  for (var k = 0u; k < 4u; k++) {
+    let dx = k & 1u;
+    let dy = k >> 1u;
+    let y = residual((2u * (fy & 1u) + dy) * 4u + 2u * (fx & 1u) + dx, fx >> 1u, fy >> 1u);
+    // Output pixels lie a quarter of a chroma pixel away from its centre.
+    let c = (9.0 * chroma[4] + 3.0 * (chroma[3u + 2u * dx] + chroma[1u + 6u * dy]) + chroma[6u * dy + 2u * dx]) / 16.0;
+    Tr[k] = 0.5 + y + 1.5748 * c.y;
+    Tg[k] = 0.5 + y - 0.187324 * c.x - 0.468124 * c.y;
+    Tb[k] = 0.5 + y + 1.8556 * c.x;
+  }
+#else
   // Planar [12, in_h, in_w] T: channel k = 4*color + 2*dy + dx.
   let px = fy * P.in_w + fx;
   let plane = P.in_w * P.in_h;
@@ -212,6 +248,7 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) l
     f32(RESIDUAL_T[10u * plane + px]),
     f32(RESIDUAL_T[11u * plane + px]),
   );
+#endif
 #else
   // 3x3 conv (32 -> 16) + ELU in registers
   var h: array<vec4<f16>, 4>;

@@ -173,9 +173,9 @@ export class CadenceEstimator {
     };
 
     if (validInterval) {
-      // At 2×, rVFC is often quantised to alternating display ticks (e.g. 48 on
-      // 120 Hz). Use the decoded timeline for regular frames, wall time for stalls.
-      const stableMedia = playbackRate > 1 && dtMediaMs !== null && dtMediaMs > 0 &&
+      // rVFC is quantised to display ticks, which alternate e.g. for 24 fps on 60 Hz.
+      // Use the decoded timeline for regular frames, wall time for stalls.
+      const stableMedia = dtMediaMs !== null && dtMediaMs > 0 &&
         dtMediaMs <= MAX_VALID_WALL_DT_MS && Math.abs(dtWallMs - dtMediaMs) <= 0.55 * dtMediaMs;
       this.dtWindow.push(stableMedia ? dtMediaMs : dtWallMs);
       if (this.dtWindow.length > this.windowSize) this.dtWindow.shift();
@@ -192,10 +192,10 @@ export class CadenceEstimator {
   /** Robust playback interval in ms, or null until the first valid pair. */
   get medianDtMs(): number | null {
     // Millisecond WebM timestamps alternate between 33 and 34 ms. A median of
-    // 33 at double speed falsely trips the 60.5 fps gate. Average only tightly
+    // 33 at double speed, or of 16 for 60 fps, falsely trips the 60.5 fps gate. Average only tightly
     // clustered samples, retaining the median for discontinuities and stalls.
     const d = this.dtWindow;
-    if (this.prev && this.prev.playbackRate > 1 && d.length >= 3 &&
+    if (this.prev && this.prev.playbackRate > 0 && d.length >= 3 &&
         Math.max(...d) - Math.min(...d) <= 1.01 / this.prev.playbackRate) {
       return d.reduce((total, dt) => total + dt, 0) / d.length;
     }

@@ -1,10 +1,14 @@
 /**
- * Unified GPU pipeline composition: `Ingest -> VFG (2x) -> VSR (2x + Resample) -> TrueHDR -> Canvas`.
+ * Unified pipeline composition: `Ingest -> VSR (2x + Resample) -> TrueHDR -> VFG warp -> Canvas`.
  *
  * Orchestrates all 7 active combinations of `(VSR, TrueHDR, VFG)`:
  * - VFG OFF (Combos #1, #2, #4): zero-copy external texture fast path (`encodeDirect`).
- * - VFG ON  (Combos #3, #5, #6, #7): persistent `rgba16float` ping-pong slots (`slot[0]`, `slot[1]`)
- *   and `interpTex` so `VideoFrame` is closed synchronously in `finally` (`maxOpen === 0`).
+ * - VFG ON  (Combos #3, #5, #6, #7): persistent `rgba16float` source slots, so `VideoFrame` is
+ *   closed synchronously in `finally` (`maxOpen === 0`). Every source frame is enhanced once, into
+ *   the final texture of its slot. The flow comes from the source slots and warps the final
+ *   textures, and presenting either kind of frame is a copy to the canvas.
+ * - Neural Engine: a network of the VSR stage, and with the native host also the debander and the
+ *   flow network, run between the ingest and the enhancement of a slot (see ane_backend.ts).
  * - VSR + TrueHDR (Combos #4, #7): unquantized `rgba16float` `vsrOutTex` intermediate (zero 8-bit
  *   quantization round-trip before inverse tone mapping).
  * - Persistent view bind-group pre-baking on `VsrPipeline`, `TrueHdrPipeline`, and `VfgPipeline`.
@@ -14,9 +18,12 @@ import compareWgsl from '../shaders/compare.wgsl';
 import ingestBlitWgsl from '../shaders/ingest_blit.wgsl';
 import commonWgsl from '../shaders/common.wgsl';
 import aneBridgeWgsl from '../shaders/ane_bridge.wgsl';
+import aneCompactWgsl from '../shaders/ane_compact.wgsl';
 import { loadTrueHdrBundle, type TrueHdrBundle } from '../weights/truehdr_loader';
 import { loadVfgWeightBundle, type VfgWeightBundle } from '../weights/vfg_loader';
 import type { WeightBundle } from '../weights/types';
+import { loadWeightBundle } from '../weights/loader';
+import { computeVfgGeometry } from '../weights/vfg_loader';
 import { preprocess } from './shader_source';
 import {
   computeTrueHdrNetSize,
@@ -34,14 +41,26 @@ import {
   aneOutputKind,
   type AneNetwork,
   type AneNetworkFactory,
+  type AneOutputKind,
+  type CompactRequest,
+  type CompactUse,
 } from './ane_backend';
-import type { Size } from './geometry';
+import { levelSizes, type Size } from './geometry';
 import { RollingWindow } from './timing';
 
 export type ComposedStage = 'vfg' | 'vsr' | 'trueHdr';
 
 /** Persistent source texture slot readable by the Neural Engine VSR path. */
-export type AneSourceSlot = 0 | 1 | 2 | 3 | 'interp0' | 'interp1';
+export type AneSourceSlot = 0 | 1 | 2 | 3;
+
+/** Source and final texture slot with VFG on. The Neural Engine uses a third one and runs slot i on ring slot i. */
+export type VfgSlot = 0 | 1 | 2;
+
+/**
+ * Share of the time between two frames that the predictions of one frame may take on the Neural
+ * Engine. The transfer to the host needs a part of the rest.
+ */
+const ANE_LOAD_LIMIT = 0.7;
 
 /** ANE ring slot index (depth-3 pipelining: 0, 1, or 2). */
 export type AnePipeSlot = 0 | 1 | 2;
@@ -90,9 +109,12 @@ export interface ComposedPipelineConfig {
 
 export interface ComposedPresentOptions {
   split?: boolean;
-  /** Level-1 adaptive degradation: skip TrueHDR DL-Debander on interpolated frames. */
+  /** Level-1 adaptive degradation: skip the TrueHDR DL-Debander. */
   skipDeband?: boolean;
-  /** Per-stage compute pass timestamp writes provider (`'vsr' | 'trueHdr'`). */
+  /**
+   * Per-stage compute pass timestamp writes provider (`'vsr' | 'trueHdr'`). Called only for the
+   * stages this command buffer records: with VFG on, a frame that is already enhanced records none.
+   */
   timestampWrites?: (stage: 'vsr' | 'trueHdr') => GPUComputePassTimestampWrites | undefined;
   /** Optional timestamp writes for the VFG-only SDR blit pass (when both VSR and TrueHDR are off). */
   blitTimestampWrites?: GPUComputePassTimestampWrites;
@@ -101,8 +123,6 @@ export interface ComposedPresentOptions {
 export interface ComposedInterpolateOptions {
   /** Interpolation timestep in (0, 1), default 0.5. */
   t?: number;
-  /** Target interpolated texture slot (0 by default; slot 1 is available when VFG + ANE overlap). */
-  interpSlot?: 0 | 1;
   /** Override automatic shot-cut detection for this frame (defaults to pipeline setting). */
   shotCutDetection?: boolean;
   /** Optional per-frame shot-cut threshold override (default 8.8). */
@@ -116,6 +136,20 @@ export interface ComposedInterpolateOptions {
   startTimestampWrites?: GPUComputePassTimestampWrites;
   /** Explicit timestamp writes for VFG's final warp pass (overrides `timestampWrites`). */
   endTimestampWrites?: GPUComputePassTimestampWrites;
+  /** Options of the enhancement of the current frame, which this call records first. */
+  enhance?: Pick<ComposedPresentOptions, 'skipDeband' | 'timestampWrites'>;
+}
+
+/** What one Neural Engine frame carries beside the VSR network. */
+export interface AneFrameOptions {
+  /** Slot of the preceding frame when the pair will be interpolated. */
+  prev?: VfgSlot;
+  /** Source frames per second, to see whether the flow network still fits. */
+  fps?: number;
+  /** The Neural Engine is overloaded: leave the flow to the GPU. */
+  gpuFlow?: boolean;
+  /** Adaptive degradation: do not run the debander. */
+  skipDeband?: boolean;
 }
 
 type AuxKernelKind =
@@ -123,7 +157,11 @@ type AuxKernelKind =
   | { kind: 'ingest_tex2d' }
   | { kind: 'blit_sdr'; storageFormat: GPUTextureFormat }
   | { kind: 'ane_fold_pack_folded' }
-  | { kind: 'ane_fold_pack_unfolded' };
+  | { kind: 'ane_fold_pack_unfolded' }
+  | { kind: CompactKernel };
+
+const COMPACT_KERNELS = ['pack_vsr', 'pack_deband', 'pack_flow', 'unpack_mask', 'unpack_flow'] as const;
+type CompactKernel = (typeof COMPACT_KERNELS)[number];
 
 export function buildIngestBlitShader(spec: AuxKernelKind): string {
   switch (spec.kind) {
@@ -134,6 +172,14 @@ export function buildIngestBlitShader(spec: AuxKernelKind): string {
     case 'ane_fold_pack_folded':
     case 'ane_fold_pack_unfolded':
       return `enable f16;\n${commonWgsl}\n${aneBridgeWgsl}`;
+    case 'pack_vsr':
+    case 'pack_deband':
+    case 'pack_flow':
+    case 'unpack_mask':
+    case 'unpack_flow': {
+      const defines = Object.fromEntries(COMPACT_KERNELS.map((k) => [k.toUpperCase(), k === spec.kind]));
+      return `enable f16;\n${preprocess(aneCompactWgsl, defines)}`;
+    }
     case 'blit_sdr': {
       if (spec.storageFormat !== 'bgra8unorm' && spec.storageFormat !== 'rgba8unorm') {
         throw new Error(`unsupported SDR blit storage format ${spec.storageFormat}`);
@@ -191,7 +237,9 @@ function ceilDiv(n: number, d: number): number {
   return Math.ceil(n / d);
 }
 
-const RGBA16F_BYTES_PER_PIXEL = 8;
+function textureBytes(t: GPUTexture): number {
+  return t.width * t.height * (t.format === 'rgba16float' ? 8 : 4);
+}
 
 export class ComposedPipeline {
   readonly features: ComposedFeatures;
@@ -229,10 +277,14 @@ export class ComposedPipeline {
   private linearSampler: GPUSampler | null = null;
 
   // Persistent rgba16float intermediate textures owned by ComposedPipeline
-  private slotTextures: [GPUTexture, GPUTexture] | null = null;
-  private slotViews: [GPUTextureView, GPUTextureView] | null = null;
-  private interpTextures: GPUTexture[] | null = null;
-  private interpViews: GPUTextureView[] | null = null;
+  private slotTextures: GPUTexture[] | null = null;
+  private slotViews: GPUTextureView[] | null = null;
+  /** Enhanced frames in the canvas format. The source slots themselves when only VFG is on. */
+  private finalTextures: GPUTexture[] | null = null;
+  private finalViews: GPUTextureView[] | null = null;
+  private readonly finalReady: boolean[] = [];
+  private interpTex: GPUTexture | null = null;
+  private interpView: GPUTextureView | null = null;
   private vsrOutTex: GPUTexture | null = null;
   private vsrOutView: GPUTextureView | null = null;
 
@@ -241,12 +293,16 @@ export class ComposedPipeline {
   private initGen = 0;
 
   // One extra source for the latest pending real frame. VFG uses its own textures.
-  // Two slots saturated Medium in the queue benchmark. VFG needs slot 2 for prefetch.
+  // Two slots saturated Medium in the queue benchmark. VFG pins the preceding frame in the third.
   private readonly paceAne: boolean;
   private readonly stagedOutputs: GPUTexture[] = [];
   private readonly aneFactory: AneNetworkFactory | null;
   private aneNet: AneNetwork | null = null;
-  private aneNetModel: ModelId | null = null;
+  private aneNetKey = '';
+  /** Conversions to and from the 8-bit messages of a 'compact' network, with their parameters. */
+  private compactPipes: Partial<Record<CompactKernel | 'pack_flow_small', { pipeline: GPUComputePipeline; params: GPUBuffer; size: Size }>> = {};
+  /** Optional networks in the frame each ring slot carries. */
+  private readonly aneUse: (CompactUse & { prev?: VfgSlot })[] = [{}, {}, {}];
   private aneSrcTextures: GPUTexture[] | null = null;
   private aneSrcViews: GPUTextureView[] | null = null;
   private aneFoldPackPipe: GPUComputePipeline | null = null;
@@ -324,6 +380,7 @@ export class ComposedPipeline {
     return {
       mapMs: this.mapWait.mean, webnnMs: this.webnnWait.mean,
       devices: this.aneNet?.graphDevices, native: this.aneNet?.native === true,
+      flow: this.aneUse.some((use) => use.flow),
       samples: this.webnnWait.length, lowerQuartileMs: this.webnnWait.percentile(0.25),
     };
   }
@@ -359,6 +416,7 @@ export class ComposedPipeline {
     if (this.features.vfg) {
       if (inW !== this.inW || inH !== this.inH) return false;
       if (!this.vfgPipe?.canResizeInPlace(inW, inH)) return false;
+      if (this.finalTextures && (outW !== this.outW || outH !== this.outH)) return false;
     }
     if (this.features.vsr) {
       if (!this.vsrPipe?.canResizeInPlace(inW, inH, outW, outH)) return false;
@@ -409,31 +467,29 @@ export class ComposedPipeline {
 
     // 2. Allocate/reuse persistent intermediate rgba16float textures (only what enabled stages need).
     let mutatedTextures = false;
-    const wantedInterps = vfg ? (this.aneMode ? 2 : 1) : 0;
-    if (
-      vfg &&
-      (deviceChanged || !this.slotTextures || (this.interpTextures?.length ?? 0) !== wantedInterps || this.inW !== inW || this.inH !== inH)
-    ) {
+    const slotCount = this.aneMode ? 3 : 2;
+    const hasFinals = vsr || trueHdr;
+    const finalFormat = trueHdr ? 'rgba16float' : ctx.storageFormat;
+    const sourceChanged = deviceChanged || this.inW !== inW || this.inH !== inH;
+    const outputChanged = deviceChanged || this.outW !== outW || this.outH !== outH;
+    if (vfg && (!this.slotTextures || sourceChanged || (hasFinals && outputChanged))) {
       this.destroyVfgTextures();
-      const s0 = device.createTexture({ label: 'composed-vfg-slot0', size: [inW, inH], format: 'rgba16float', usage: texUsage });
-      const s1 = device.createTexture({ label: 'composed-vfg-slot1', size: [inW, inH], format: 'rgba16float', usage: texUsage });
-      const interps: GPUTexture[] = [];
-      for (let i = 0; i < wantedInterps; i++) {
-        interps.push(
-          device.createTexture({
-            label: i === 0 ? 'composed-vfg-interp' : `composed-vfg-interp${i}`,
-            size: [inW, inH],
-            format: 'rgba16float',
-            usage: texUsage,
-          }),
-        );
+      const make = (label: string, size: [number, number], format: GPUTextureFormat, usage: number): GPUTexture =>
+        device.createTexture({ label, size, format, usage });
+      const slots = Array.from({ length: slotCount }, (_, i) => i);
+      this.slotTextures = slots.map((i) => make(`composed-vfg-slot${i}`, [inW, inH], 'rgba16float', texUsage));
+      this.slotViews = this.slotTextures.map((t) => t.createView());
+      if (hasFinals) {
+        this.finalTextures = slots.map((i) => make(`composed-final${i}`, [outW, outH], finalFormat, texUsage));
+        this.finalViews = this.finalTextures.map((t) => t.createView());
       }
-      this.slotTextures = [s0, s1];
-      this.slotViews = [s0.createView(), s1.createView()];
-      this.interpTextures = interps;
-      this.interpViews = interps.map((t) => t.createView());
+      this.interpTex = hasFinals
+        ? make('composed-vfg-interp', [outW, outH], finalFormat, texUsage)
+        : make('composed-vfg-interp', [inW, inH], 'rgba16float', texUsage);
+      this.interpView = this.interpTex.createView();
       mutatedTextures = true;
     }
+    this.finalReady.fill(false);
 
     if (vsr && trueHdr && (deviceChanged || !this.vsrOutTex || this.outW !== outW || this.outH !== outH)) {
       this.vsrOutTex?.destroy();
@@ -455,7 +511,7 @@ export class ComposedPipeline {
       this.aneSrcViews = this.aneSrcTextures.map(t => t.createView());
       mutatedTextures = true;
     }
-    this.recomputeIntermediateBytes(inW, inH, outW, outH);
+    this.recomputeIntermediateBytes();
 
     // 3. Compile auxiliary ingest / SDR blit shaders and initialize enabled sub-pipelines in parallel.
     const tasks: Promise<unknown>[] = [];
@@ -495,22 +551,15 @@ export class ComposedPipeline {
       }
     }
 
-    const aneExpectedOutputKind = this.aneMode ? aneOutputKind(this.vsrModel) : 'd3';
-
-    if (this.aneMode) {
-      const foldPackKind = isUnfoldedModel(this.vsrModel) ? 'ane_fold_pack_unfolded' : 'ane_fold_pack_folded';
-      if (!this.aneFoldPackPipe || deviceChanged) {
-        tasks.push(
-          getAuxPipeline(device, { kind: foldPackKind }).then((p) => {
-            if (gen === this.initGen) this.aneFoldPackPipe = p;
-          }),
-        );
-      }
-    }
+    // The VSR head depends on what the network returns, so the network comes first.
+    const aneReady = this.aneMode ? this.connectAne(device, gen, inW, inH, outW, outH, trueHdrBundle, vfgBundle) : null;
 
     if (vsr) {
-      if (!this.vsrPipe) {
-        this.vsrPipe = new VsrPipeline({
+      tasks.push((async () => {
+        const kind = await aneReady;
+        if (gen !== this.initGen) return;
+        const compact = kind === 'compact' ? this.aneNet!.level0 : undefined;
+        this.vsrPipe ??= new VsrPipeline({
           model: this.vsrModel,
           storageFormat: ctx.storageFormat,
           weights: this.vsrWeightsArg,
@@ -519,21 +568,14 @@ export class ComposedPipeline {
           sharpness: this.sharpness,
           fastFp16: this.vsrFastFp16,
           headOnly: this.aneMode,
-          precomputedResidual: this.aneMode && aneExpectedOutputKind === 'residual',
-          planarD3: this.aneMode && aneExpectedOutputKind === 'd3',
+          precomputedResidual: kind === 'residual',
+          planarD3: kind === 'd3',
+          compactResidual: compact,
         });
-      }
-      const persistentViews =
-        vfg || trueHdr || this.aneMode
-          ? {
-              inputViews:
-                vfg && this.slotViews && this.interpViews
-                  ? [this.slotViews[0], this.slotViews[1], ...this.interpViews]
-                  : this.aneSrcViews ?? undefined,
-              outputView: trueHdr && this.vsrOutView ? this.vsrOutView : undefined,
-            }
-          : undefined;
-      tasks.push(this.vsrPipe.initialize(device, inW, inH, outW, outH, persistentViews));
+        await this.vsrPipe.initialize(device, inW, inH, outW, outH, vfg || trueHdr || this.aneMode
+          ? { inputViews: this.slotViews ?? this.aneSrcViews ?? undefined, outputView: this.vsrOutView ?? undefined }
+          : undefined);
+      })());
     }
 
     if (trueHdr) {
@@ -558,13 +600,14 @@ export class ComposedPipeline {
       tasks.push(
         this.vfgPipe.initialize(ctx, inW, inH, vfgBundle!, {
           targetHeight: this.vfgTargetHeight,
+          output: hasFinals ? { width: outW, height: outH, format: finalFormat } : undefined,
         }),
       );
     }
 
     try {
       await Promise.all(tasks);
-      if (gen === this.initGen && this.aneMode) await this.prepareAne(device, gen, inW, inH, outW, outH);
+      if (gen === this.initGen && this.aneMode) await this.prepareAne(device, gen, inW, inH, outW);
     } catch (err) {
       if (gen === this.initGen && mutatedTextures) {
         this.inW = 0;
@@ -658,8 +701,10 @@ export class ComposedPipeline {
    * Zero-VideoFrame-leak VFG-ON ingest: copies `GPUExternalTexture` into persistent
    * `rgba16float` `slot[slotIndex]` so the caller can close `VideoFrame` synchronously in `finally`.
    */
-  encodeIngest(encoder: GPUCommandEncoder, extTex: GPUExternalTexture, slotIndex: 0 | 1): void {
+  encodeIngest(encoder: GPUCommandEncoder, extTex: GPUExternalTexture, slotIndex: VfgSlot): void {
     this.assertVfgReady('encodeIngest');
+    this.finalReady[slotIndex] = false;
+    this.aneUse[slotIndex] = {};
     const device = this.ctx!.device;
     const pipe = this.ingestExtPipe!;
     const bg = device.createBindGroup({
@@ -681,8 +726,9 @@ export class ComposedPipeline {
    * Texture2D ingest variant (copies a `texture_2d<f32>` view into `slot[slotIndex]`).
    * Used by Dawn/Node GPU tests where `GPUExternalTexture` is unavailable.
    */
-  encodeIngestTexture2d(encoder: GPUCommandEncoder, srcView: GPUTextureView, slotIndex: 0 | 1): void {
+  encodeIngestTexture2d(encoder: GPUCommandEncoder, srcView: GPUTextureView, slotIndex: VfgSlot): void {
     this.assertVfgReady('encodeIngestTexture2d');
+    this.finalReady[slotIndex] = false;
     const device = this.ctx!.device;
     const pipe = this.ingestTex2dPipe!;
     const bg = device.createBindGroup({
@@ -701,28 +747,28 @@ export class ComposedPipeline {
   }
 
   /**
-   * VFG-ON real-frame presentation (Combos #3, #5, #6, #7): runs `slot[slotIndex]`
-   * through `[VSR] -> [TrueHDR] | blit` into `canvasView`.
+   * VFG-ON real-frame presentation (Combos #3, #5, #6, #7): copies the enhanced frame of
+   * `slotIndex` to the canvas, enhancing it first if {@link encodeInterpolate} has not done so.
    */
   encodePresentSlot(
     encoder: GPUCommandEncoder,
-    slotIndex: 0 | 1,
-    canvasView: GPUTextureView,
+    slotIndex: VfgSlot,
+    canvas: GPUTexture,
     opts?: ComposedPresentOptions,
   ): void {
     this.assertVfgReady('encodePresentSlot');
-    this.encodePresentView(encoder, this.slotViews![slotIndex], canvasView, opts);
-    if (opts?.split) this.compare(encoder, this.slotViews![slotIndex], canvasView);
+    this.encodeEnhance(encoder, slotIndex, opts);
+    this.encodeShow(encoder, this.finalTextures?.[slotIndex] ?? null, this.slotViews![slotIndex], slotIndex, canvas, opts);
   }
 
   /**
-   * VFG-ON midpoint synthesis: runs `VfgPipeline(slot[prevSlot], slot[currSlot]) -> interpTex`
-   * with GPU-resident `shotCutBuf[0]` fallback (zero CPU stall).
+   * VFG-ON midpoint synthesis: enhances `currSlot`, estimates the flow between the two source
+   * pictures and warps the two enhanced ones with it. The shot-cut fallback stays on the GPU.
    */
   encodeInterpolate(
     encoder: GPUCommandEncoder,
-    prevSlot: 0 | 1,
-    currSlot: 0 | 1,
+    prevSlot: VfgSlot,
+    currSlot: VfgSlot,
     opts?: ComposedInterpolateOptions,
   ): void {
     this.assertVfgReady('encodeInterpolate');
@@ -737,38 +783,84 @@ export class ComposedPipeline {
       (ts && ts.endOfPassWriteIndex !== undefined
         ? { querySet: ts.querySet, endOfPassWriteIndex: ts.endOfPassWriteIndex }
         : undefined);
-    const interpIdx = opts?.interpSlot ?? 0;
-    const interpView = this.interpViews![interpIdx];
-    if (!interpView) {
-      throw new RangeError(`ComposedPipeline.encodeInterpolate: invalid interpSlot ${interpIdx}`);
+    const vfgOpts = {
+      t: opts?.t ?? 0.5,
+      shotCutDetection: opts?.shotCutDetection ?? this.vfgShotCutDetection,
+      threshold: opts?.threshold,
+      startTimestampWrites,
+      endTimestampWrites,
+    };
+    this.encodeEnhance(encoder, prevSlot, { skipDeband: opts?.enhance?.skipDeband });
+    this.encodeEnhance(encoder, currSlot, opts?.enhance);
+    const vfg = this.vfgPipe!;
+    const slots = this.slotViews!;
+    const use = this.aneMode ? this.aneUse[currSlot] : undefined;
+    if (use?.flow && use.prev === prevSlot && vfgOpts.t === 0.5) {
+      this.encodeCompact(encoder, 'unpack_flow', this.aneBuffers!.d3[currSlot]!, vfg.flowBuffers().flow);
+      vfg.encodeShotCut(encoder, vfgOpts);
+    } else {
+      vfg.encodeFlow(encoder, slots[prevSlot]!, slots[currSlot]!, vfgOpts);
     }
-    this.vfgPipe!.encode(
-      encoder,
-      this.slotViews![prevSlot],
-      this.slotViews![currSlot],
-      interpView,
-      {
-        t: opts?.t ?? 0.5,
-        shotCutDetection: opts?.shotCutDetection ?? this.vfgShotCutDetection,
-        threshold: opts?.threshold,
-        startTimestampWrites,
-        endTimestampWrites,
-      },
-    );
+    const finals = this.finalViews ?? slots;
+    vfg.encodeWarp(encoder, finals[prevSlot]!, finals[currSlot]!, this.interpView!, vfgOpts);
   }
 
   /**
-   * VFG-ON interpolated-frame presentation (Combos #3, #5, #6, #7): runs `interpTex`
-   * through the exact same `[VSR] -> [TrueHDR] | blit` chain into `canvasView`.
+   * VFG-ON interpolated-frame presentation. With `split`, the left half shows the source frame
+   * that the page would show at this time, `prevSlot`.
    */
   encodePresentInterp(
     encoder: GPUCommandEncoder,
-    canvasView: GPUTextureView,
+    canvas: GPUTexture,
     opts?: ComposedPresentOptions,
+    prevSlot: VfgSlot = 0,
   ): void {
     this.assertVfgReady('encodePresentInterp');
-    this.encodePresentView(encoder, this.interpViews![0]!, canvasView, opts);
-    if (opts?.split) this.compare(encoder, this.interpViews![0]!, canvasView);
+    this.encodeShow(encoder, this.finalTextures ? this.interpTex : null, this.interpView!, prevSlot, canvas, opts);
+  }
+
+  /** Copies a picture in the canvas format, or converts one that only VFG has touched. */
+  private encodeShow(
+    encoder: GPUCommandEncoder,
+    final: GPUTexture | null,
+    source: GPUTextureView,
+    compareSlot: VfgSlot,
+    canvas: GPUTexture,
+    opts?: ComposedPresentOptions,
+  ): void {
+    if (final) encoder.copyTextureToTexture({ texture: final }, { texture: canvas }, [this.outW, this.outH]);
+    else this.encodeBlitSdr(encoder, source, canvas.createView(), opts?.blitTimestampWrites);
+    if (opts?.split) this.compare(encoder, this.slotViews![compareSlot]!, canvas.createView());
+  }
+
+  /** Runs VSR and TrueHDR for a source slot, once per ingested frame. */
+  encodeEnhance(encoder: GPUCommandEncoder, slot: VfgSlot, opts?: ComposedPresentOptions): void {
+    this.assertVfgReady('encodeEnhance');
+    if (!this.finalViews || this.finalReady[slot]) return;
+    const source = this.slotViews![slot]!;
+    const target = this.finalViews[slot]!;
+    this.finalReady[slot] = true;
+    if (this.aneMode) {
+      this.encodeAneFrame(encoder, source, target, slot, opts);
+      return;
+    }
+    let hdrSource = source;
+    if (this.features.vsr) {
+      const hdr = this.features.trueHdr;
+      hdrSource = this.vsrOutView!;
+      this.vsrPipe!.encodeFrame(
+        encoder,
+        { kind: 'texture2d', view: source },
+        // Unquantized FP16 between VSR and TrueHDR.
+        hdr ? { kind: 'fp16-texture', view: hdrSource } : { kind: 'canvas', view: target },
+        opts?.timestampWrites?.('vsr'),
+      );
+      if (!hdr) return;
+    }
+    this.trueHdrPipe!.encode(encoder, hdrSource, target, {
+      skipDeband: opts?.skipDeband,
+      timestampWrites: opts?.timestampWrites?.('trueHdr'),
+    });
   }
 
   /**
@@ -812,18 +904,64 @@ export class ComposedPipeline {
    * shares the ingest / VFG command buffer with zero extra `queue.submit()` round-trips.
    * Callers that invoke this pass `preEncoded = true` to {@link aneRunNetwork}.
    */
-  aneEncodeFoldPack(encoder: GPUCommandEncoder, source: AneSourceSlot, d3Slot: AnePipeSlot = 0): void {
+  aneEncodeFoldPack(encoder: GPUCommandEncoder, source: AneSourceSlot, d3Slot: AnePipeSlot = 0, frame?: AneFrameOptions): void {
     this.assertAneReady('aneEncodeFoldPack');
     if (!Number.isInteger(d3Slot) || d3Slot < 0 || d3Slot >= this.aneDepth) {
       throw new RangeError(`ComposedPipeline.aneEncodeFoldPack: invalid d3Slot ${d3Slot}`);
     }
     const buffers = this.aneBuffers!;
-    const foldPackGroup = this.aneFoldPackGroups?.get(`${source}:${d3Slot}`);
-    if (!foldPackGroup) throw new RangeError(`ComposedPipeline.aneEncodeFoldPack: invalid source ${String(source)}`);
     const x0Buf = buffers.x0[d3Slot]!;
-    const readback = buffers.readback[d3Slot]!;
-    this.encodeBridge(encoder, this.aneFoldPackPipe!, foldPackGroup, `composed-ane-fold-pack-${d3Slot}`);
-    encoder.copyBufferToBuffer(x0Buf, 0, readback, 0, x0Buf.size);
+    this.encodePack(encoder, source, d3Slot, frame);
+    encoder.copyBufferToBuffer(x0Buf, 0, buffers.readback[d3Slot]!, 0, x0Buf.size);
+  }
+
+  /** Converts a source slot into the network input of a ring slot. */
+  private encodePack(encoder: GPUCommandEncoder, source: AneSourceSlot, d3Slot: AnePipeSlot, frame?: AneFrameOptions): void {
+    const layout = this.aneNet!.compact;
+    if (!layout) {
+      const group = this.aneFoldPackGroups!.get(`${source}:${d3Slot}`);
+      if (!group) throw new RangeError(`ComposedPipeline: invalid Neural Engine source ${source}`);
+      this.encodeBridge(encoder, this.aneFoldPackPipe!, group, `composed-ane-fold-pack-${d3Slot}`);
+      return;
+    }
+    const x0 = this.aneBuffers!.x0[d3Slot]!;
+    const view = this.aneSourceView(source);
+    const deband = !!layout.deband && this.trueHdrParams.debanding && !frame?.skipDeband;
+    const ms = layout.ms.vsr + layout.ms.flow + (deband ? layout.ms.deband : 0);
+    const flow = !!layout.flow && frame?.prev !== undefined && !frame.gpuFlow && ms * (frame.fps ?? 30) <= 1000 * ANE_LOAD_LIMIT;
+    this.aneUse[d3Slot] = { flow, deband, prev: frame?.prev };
+    this.encodeCompact(encoder, 'pack_vsr', view, x0);
+    if (deband) this.encodeCompact(encoder, 'pack_deband', view, x0);
+    if (flow) {
+      this.vfgPipe!.encodeInputs(encoder, this.slotViews![frame!.prev!]!, view);
+      const { full, quarter } = this.vfgPipe!.flowBuffers();
+      this.encodeCompact(encoder, 'pack_flow', full, x0);
+      this.encodeCompact(encoder, 'pack_flow_small', quarter, x0);
+    }
+  }
+
+  private encodeCompact(
+    encoder: GPUCommandEncoder,
+    kind: CompactKernel | 'pack_flow_small',
+    from: GPUTextureView | GPUBuffer,
+    to: GPUBuffer,
+  ): void {
+    const { pipeline, params, size } = this.compactPipes[kind]!;
+    const group = this.ctx!.device.createBindGroup({
+      label: `composed-ane-${kind}`,
+      layout: pipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: params } },
+        { binding: 1, resource: 'size' in from ? { buffer: from } : from },
+        { binding: 2, resource: { buffer: to } },
+      ],
+    });
+    const pass = encoder.beginComputePass({ label: `composed-ane-${kind}` });
+    pass.setPipeline(pipeline);
+    pass.setBindGroup(0, group);
+    // One word is four bytes or two halves.
+    pass.dispatchWorkgroups(ceilDiv(size.width, kind === 'unpack_flow' ? 16 : 32), ceilDiv(size.height, 8));
+    pass.end();
   }
 
   /**
@@ -832,7 +970,13 @@ export class ComposedPipeline {
    * run concurrently when `aneMaxConcurrency() >= 3`), and upload the planar output tensor directly
    * into `d3[d3Slot]` via pre-mapped `MAP_WRITE` BYOB staging (zero JS->WebGPU CPU copy).
    */
-  async aneRunNetwork(source: AneSourceSlot, d3Slot: AnePipeSlot = 0, preEncoded = false, deferUpload = false): Promise<void> {
+  async aneRunNetwork(
+    source: AneSourceSlot,
+    d3Slot: AnePipeSlot = 0,
+    preEncoded = false,
+    deferUpload = false,
+    frame?: AneFrameOptions,
+  ): Promise<void> {
     this.assertAneReady('aneRunNetwork');
     if (!Number.isInteger(d3Slot) || d3Slot < 0 || d3Slot >= this.aneDepth) {
       throw new RangeError(`ComposedPipeline.aneRunNetwork: invalid d3Slot ${d3Slot}`);
@@ -841,8 +985,7 @@ export class ComposedPipeline {
       throw new Error(`ComposedPipeline.aneRunNetwork: slot ${d3Slot} already has a network run in flight`);
     }
     const buffers = this.aneBuffers!;
-    const foldPackGroup = this.aneFoldPackGroups?.get(`${source}:${d3Slot}`);
-    if (!foldPackGroup) throw new RangeError(`ComposedPipeline.aneRunNetwork: invalid source ${String(source)}`);
+    this.aneSourceView(source); // throws for an invalid source
     const x0Buf = buffers.x0[d3Slot]!;
     const readback = buffers.readback[d3Slot]!;
     const uploadBuf = buffers.upload[d3Slot]!;
@@ -856,7 +999,7 @@ export class ComposedPipeline {
       if (!preEncoded) {
         if (validateFold) device.pushErrorScope('validation');
         const encoder = device.createCommandEncoder({ label: `composed-ane-fold-pack-${d3Slot}` });
-        this.encodeBridge(encoder, this.aneFoldPackPipe!, foldPackGroup, `composed-ane-fold-pack-${d3Slot}`);
+        this.encodePack(encoder, source, d3Slot, frame);
         encoder.copyBufferToBuffer(x0Buf, 0, readback, 0, x0Buf.size);
         device.queue.submit([encoder.finish()]);
       }
@@ -907,7 +1050,7 @@ export class ComposedPipeline {
       if (net.synchronousWrite) {
         let runPromise: Promise<ArrayBufferView | ArrayBuffer>;
         try {
-          runPromise = net.run(new Uint8Array(readback.getMappedRange()), d3Slot, uploadView);
+          runPromise = net.run(new Uint8Array(readback.getMappedRange()), d3Slot, uploadView, this.aneUse[d3Slot]);
         } finally {
           readback.unmap();
         }
@@ -915,7 +1058,7 @@ export class ComposedPipeline {
       } else {
         const x0 = readback.getMappedRange().slice(0);
         readback.unmap();
-        out = await net.run(x0, d3Slot, uploadView);
+        out = await net.run(x0, d3Slot, uploadView, this.aneUse[d3Slot]);
       }
       if (gen !== this.initGen) return;
       this.mapWait.push(dispatchStart - mapStart);
@@ -983,7 +1126,20 @@ export class ComposedPipeline {
     if (!Number.isInteger(d3Slot) || d3Slot < 0 || d3Slot >= this.aneDepth) {
       throw new RangeError(`ComposedPipeline.aneEncodePresent: invalid d3Slot ${d3Slot}`);
     }
-    const src: FrameSource = { kind: 'texture2d', view: this.aneSourceView(source) };
+    const view = this.aneSourceView(source);
+    this.encodeAneFrame(encoder, view, canvasView, d3Slot, opts);
+    if (opts?.split) this.compare(encoder, view, canvasView);
+  }
+
+  /** VSR head and TrueHDR of a frame whose network results are in ring slot `d3Slot`. */
+  private encodeAneFrame(
+    encoder: GPUCommandEncoder,
+    source: GPUTextureView,
+    target: GPUTextureView,
+    d3Slot: AnePipeSlot,
+    opts?: ComposedPresentOptions,
+  ): void {
+    const src: FrameSource = { kind: 'texture2d', view: source };
     const bypass = this.vsrPipe!.bypassesNetwork;
     if (!bypass && this.pendingUpload[d3Slot]) {
       const upload = this.aneBuffers!.upload[d3Slot]!;
@@ -995,26 +1151,20 @@ export class ComposedPipeline {
       encoder.copyBufferToBuffer(upload, 0, dst, 0, dst.size);
       this.uploadEncoded.add(d3Slot);
     }
-    const featureBuf = bypass ? undefined : this.aneBuffers!.d3[d3Slot]!;
+    const features = bypass ? undefined : this.aneBuffers!.d3[d3Slot]!;
+    const vsrWrites = opts?.timestampWrites?.('vsr');
     if (!this.features.trueHdr) {
-      this.vsrPipe!.encodeFrame(encoder, src, { kind: 'canvas', view: canvasView }, opts?.timestampWrites?.('vsr'), undefined, 'head', featureBuf);
-      if (opts?.split) this.compare(encoder, src.view, canvasView);
+      this.vsrPipe!.encodeFrame(encoder, src, { kind: 'canvas', view: target }, vsrWrites, undefined, 'head', features);
       return;
     }
-    this.vsrPipe!.encodeFrame(
-      encoder,
-      src,
-      { kind: 'fp16-texture', view: this.vsrOutView! },
-      opts?.timestampWrites?.('vsr'),
-      undefined,
-      'head',
-      featureBuf,
-    );
-    this.trueHdrPipe!.encode(encoder, this.vsrOutView!, canvasView, {
+    this.vsrPipe!.encodeFrame(encoder, src, { kind: 'fp16-texture', view: this.vsrOutView! }, vsrWrites, undefined, 'head', features);
+    const externalMask = !!features && !!this.aneUse[d3Slot]!.deband && !opts?.skipDeband;
+    if (externalMask) this.encodeCompact(encoder, 'unpack_mask', features, this.trueHdrPipe!.maskBuffer()!);
+    this.trueHdrPipe!.encode(encoder, this.vsrOutView!, target, {
       skipDeband: opts?.skipDeband,
+      externalMask,
       timestampWrites: opts?.timestampWrites?.('trueHdr'),
     });
-    if (opts?.split) this.compare(encoder, src.view, canvasView);
   }
 
   /** Live sharpness update (zero pipeline rebuild). */
@@ -1054,26 +1204,7 @@ export class ComposedPipeline {
 
   /** Detailed per-resource GPU memory breakdown in bytes. */
   memoryBreakdown(): { label: string; bytes: number }[] {
-    const items: { label: string; bytes: number }[] = [];
-    if (this.slotTextures) {
-      const slotBytes = this.inW * this.inH * RGBA16F_BYTES_PER_PIXEL;
-      items.push({ label: 'composed-vfg-slot0', bytes: slotBytes });
-      items.push({ label: 'composed-vfg-slot1', bytes: slotBytes });
-    }
-    if (this.interpTextures) {
-      const interpBytes = this.inW * this.inH * RGBA16F_BYTES_PER_PIXEL;
-      for (let i = 0; i < this.interpTextures.length; i++) {
-        items.push({ label: i === 0 ? 'composed-vfg-interp' : `composed-vfg-interp${i}`, bytes: interpBytes });
-      }
-    }
-    if (this.vsrOutTex) {
-      items.push({ label: 'composed-vsr-out-fp16', bytes: this.outW * this.outH * RGBA16F_BYTES_PER_PIXEL });
-    }
-    if (this.aneSrcTextures) {
-      this.aneSrcTextures.forEach((t, i) => {
-        items.push({ label: `composed-ane-src${i}`, bytes: t.width * t.height * RGBA16F_BYTES_PER_PIXEL });
-      });
-    }
+    const items = this.ownedTextures().map((t) => ({ label: t.label, bytes: textureBytes(t) }));
     this.stagedOutputs.forEach((t, i) => items.push({ label: `ane-output-${i}`, bytes: t.width * t.height * 4 }));
     if (this.aneBufferBytes > 0) items.push({ label: 'composed-ane-staging', bytes: this.aneBufferBytes });
     if (this.vsrPipe) items.push(...this.vsrPipe.memoryBreakdown());
@@ -1085,12 +1216,16 @@ export class ComposedPipeline {
   }
 
   /** Diagnostic / test access to persistent intermediate textures. */
-  slotTexture(index: 0 | 1): GPUTexture | null {
+  slotTexture(index: VfgSlot): GPUTexture | null {
     return this.slotTextures?.[index] ?? null;
   }
 
-  interpTexture(index: 0 | 1 = 0): GPUTexture | null {
-    return this.interpTextures?.[index] ?? null;
+  finalTexture(index: VfgSlot): GPUTexture | null {
+    return this.finalTextures?.[index] ?? null;
+  }
+
+  interpTexture(): GPUTexture | null {
+    return this.interpTex;
   }
 
   vsrOutputTexture(): GPUTexture | null {
@@ -1105,143 +1240,133 @@ export class ComposedPipeline {
     this.ctx = null;
   }
 
-  private encodePresentView(
-    encoder: GPUCommandEncoder,
-    srcView: GPUTextureView,
-    canvasView: GPUTextureView,
-    opts?: ComposedPresentOptions,
-  ): void {
-    const { vsr, trueHdr } = this.features;
-    if (!vsr && !trueHdr) {
-      // Combo #3: VFG-only -> blit rgba16float to SDR swapchain
-      this.encodeBlitSdr(encoder, srcView, canvasView, opts?.blitTimestampWrites);
-      return;
-    }
-    if (vsr && !trueHdr) {
-      // Combo #5: VFG -> VSR -> SDR canvas
-      this.vsrPipe!.encodeFrame(
-        encoder,
-        { kind: 'texture2d', view: srcView },
-        { kind: 'canvas', view: canvasView },
-        opts?.timestampWrites?.('vsr'),
-      );
-      return;
-    }
-    if (!vsr && trueHdr) {
-      // Combo #6: VFG -> TrueHDR -> HDR canvas
-      this.trueHdrPipe!.encode(encoder, srcView, canvasView, {
-        skipDeband: opts?.skipDeband,
-        timestampWrites: opts?.timestampWrites?.('trueHdr'),
-      });
-      return;
-    }
-    // Combo #7: VFG -> VSR (fp16-texture) -> vsrOutTex -> TrueHDR -> HDR canvas
-    this.vsrPipe!.encodeFrame(
-      encoder,
-      { kind: 'texture2d', view: srcView },
-      { kind: 'fp16-texture', view: this.vsrOutView! },
-      opts?.timestampWrites?.('vsr'),
-    );
-    this.trueHdrPipe!.encode(encoder, this.vsrOutView!, canvasView, {
-      skipDeband: opts?.skipDeband,
-      timestampWrites: opts?.timestampWrites?.('trueHdr'),
-    });
-  }
-
   /**
-   * (Re)compiles the Neural Engine network for the current level-0 size and binds the depth-3
-   * fused fold+pack staging bridge with pre-mapped `MAP_WRITE` BYOB upload.
+   * Compiles the Neural Engine networks for the source size, or keeps the running ones, and
+   * returns the kind of output the VSR head has to read.
    */
-  private async prepareAne(
+  private async connectAne(
     device: GPUDevice,
     gen: number,
     inW: number,
     inH: number,
     outW: number,
     outH: number,
-  ): Promise<void> {
-    const vsr = this.vsrPipe!;
-    const plan = vsr.memoryPlan;
-    const bundle = vsr.weightBundle();
-    if (!plan || !bundle) throw new Error('internal: VSR pipeline is not initialised');
-    const level0 = plan.levels[0];
-    const expectedKind = aneOutputKind(this.vsrModel);
-    const expectedInCh = aneInputChannels(this.vsrModel);
-    const expectedOutCh = aneOutputChannels(this.vsrModel);
-    const sameNet = this.aneNet && this.aneNetModel === bundle.model && this.aneLevel0 &&
-      this.aneLevel0.width === level0.width && this.aneLevel0.height === level0.height;
-    if (!sameNet) {
+    trueHdr: TrueHdrBundle | null,
+    vfg: VfgWeightBundle | null,
+  ): Promise<AneOutputKind> {
+    const bundle = await this.resolveVsrBundle();
+    const unfolded = isUnfoldedModel(this.vsrModel);
+    const level0 = levelSizes(inW, inH, unfolded ? 1 : 2, unfolded ? 16 : undefined)[0]!;
+    const request: CompactRequest = { source: { width: inW, height: inH } };
+    if (vfg) {
+      const { padW, padH } = computeVfgGeometry(inW, inH, this.vfgTargetHeight);
+      request.flow = { width: padW, height: padH, digest: vfg.manifest.bundle_sha256 };
+    }
+    if (trueHdr && this.trueHdrParams.debanding) {
+      const { netW, netH } = this.trueHdrNetSizeOverride ?? computeTrueHdrNetSize(outW, outH);
+      request.deband = { width: netW, height: netH, digest: trueHdr.manifest.bundle_sha256 };
+    }
+    const key = JSON.stringify([bundle.model, request]);
+    if (!this.aneNet || this.aneNetKey !== key) {
       this.aneNet?.destroy();
       this.aneNet = null;
-      const net = await this.aneFactory!(bundle, level0, this.aneDepth);
+      const net = await this.aneFactory!(bundle, level0, this.aneDepth, request);
       if (gen !== this.initGen) {
         net.destroy();
-        return;
+        return 'd3';
       }
-      const netKind = net.outputKind ?? 'd3';
-      const netInCh = net.inputChannels ?? expectedInCh;
-      if (netKind !== expectedKind) {
+      const fail = (what: string): never => {
         net.destroy();
-        throw new Error(`Neural Engine network outputKind is '${netKind}', expected '${expectedKind}'`);
-      }
-      if (netInCh !== expectedInCh) {
-        net.destroy();
-        throw new Error(`Neural Engine network expects ${netInCh} input channels, expected ${expectedInCh}`);
-      }
-      if (net.outputChannels !== expectedOutCh) {
-        net.destroy();
-        throw new Error(`Neural Engine network has ${net.outputChannels} output channels, expected ${expectedOutCh}`);
+        throw new Error(`Neural Engine network ${what}`);
+      };
+      const kind = net.outputKind ?? 'd3';
+      if (kind === 'compact') {
+        if (!net.compact) fail('has no tensor layout');
+      } else {
+        const expectedKind = aneOutputKind(this.vsrModel);
+        const inputs = aneInputChannels(this.vsrModel);
+        const outputs = aneOutputChannels(this.vsrModel);
+        if (kind !== expectedKind) fail(`outputKind is '${kind}', expected '${expectedKind}'`);
+        if ((net.inputChannels ?? inputs) !== inputs) fail(`expects ${net.inputChannels} input channels, expected ${inputs}`);
+        if (net.outputChannels !== outputs) fail(`has ${net.outputChannels} output channels, expected ${outputs}`);
       }
       this.aneNet = net;
-      this.aneNetModel = bundle.model;
-    }
-
-    const plane = level0.width * level0.height;
-    const sameSize =
-      this.aneBuffers &&
-      this.aneLevel0 &&
-      this.aneLevel0.width === level0.width &&
-      this.aneLevel0.height === level0.height;
-    if (!sameSize) {
+      this.aneNetKey = key;
+      // The head was built for the previous network.
+      this.vsrPipe?.destroy();
+      this.vsrPipe = null;
       this.destroyAneBuffers();
-      const x0Bytes = expectedInCh * plane * 2;
-      const d3Bytes = expectedOutCh * plane * 2;
-      const mkX0 = (i: number) =>
-        device.createBuffer({ label: `composed-ane-x0-${i}`, size: x0Bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC });
-      const mkRb = (i: number) =>
-        device.createBuffer({ label: `composed-ane-readback-${i}`, size: x0Bytes, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      const mkUpload = (i: number) =>
-        device.createBuffer({
-          label: `composed-ane-upload-${i}`,
-          size: d3Bytes,
-          usage: GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC,
-          mappedAtCreation: true,
-        });
-      const mkD3 = (i: number) =>
-        device.createBuffer({ label: `composed-ane-d3-${i}`, size: d3Bytes, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST });
-      const slots = Array.from({ length: this.aneDepth }, (_, i) => i);
-      const x0 = slots.map(mkX0);
-      const readback = slots.map(mkRb);
-      const upload = slots.map(mkUpload);
-      const d3 = slots.map(mkD3);
-      const foldPackParams = device.createBuffer({
-        label: 'composed-ane-fold-pack-params',
-        size: 16,
-        usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
-      });
-      this.aneBuffers = { foldPackParams, x0, readback, upload, d3 };
+    }
+    if (!this.aneNet.compact) {
+      const pipe = await getAuxPipeline(device, { kind: unfolded ? 'ane_fold_pack_unfolded' : 'ane_fold_pack_folded' });
+      if (gen === this.initGen) this.aneFoldPackPipe = pipe;
+    }
+    return this.aneNet?.outputKind ?? 'd3';
+  }
+
+  /** Allocates the ring of staging buffers and prepares the conversions to and from the network's tensors. */
+  private async prepareAne(device: GPUDevice, gen: number, inW: number, inH: number, outW: number): Promise<void> {
+    const net = this.aneNet!;
+    const layout = net.compact;
+    const level0 = layout ? net.level0 : this.vsrPipe!.memoryPlan!.levels[0]!;
+    if (!this.aneBuffers) {
+      const plane = level0.width * level0.height * 2;
+      const x0Bytes = layout ? layout.input.bytes : aneInputChannels(this.vsrModel) * plane;
+      const d3Bytes = layout ? layout.output.bytes : aneOutputChannels(this.vsrModel) * plane;
+      const ring = (label: string, size: number, usage: GPUBufferUsageFlags, mappedAtCreation = false): GPUBuffer[] =>
+        Array.from({ length: this.aneDepth }, (_, i) =>
+          device.createBuffer({ label: `composed-ane-${label}-${i}`, size, usage, ...(mappedAtCreation ? { mappedAtCreation } : {}) }));
+      this.aneBuffers = {
+        foldPackParams: device.createBuffer({
+          label: 'composed-ane-fold-pack-params',
+          size: 16,
+          usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        }),
+        x0: ring('x0', x0Bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
+        readback: ring('readback', x0Bytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
+        upload: ring('upload', d3Bytes, GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, true),
+        d3: ring('d3', d3Bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+      };
       this.aneBufferBytes = 16 + this.aneDepth * (2 * x0Bytes + 2 * d3Bytes);
       this.aneLevel0 = { width: level0.width, height: level0.height };
       this.aneUploadMapped = [true, true, true];
       this.aneUploadReady = [null, null, null];
-      this.aneFoldValidated = false;
+    }
+    this.aneFoldValidated = false;
+    this.recomputeIntermediateBytes();
+    if (layout) {
+      const { flow, deband, input, output } = layout;
+      const half = (s: Size): Size => ({ width: s.width / 2, height: s.height / 2 });
+      const quarter = (s: Size): Size => ({ width: s.width / 4, height: s.height / 4 });
+      const add = async (name: CompactKernel | 'pack_flow_small', size: Size, offset: number, scale = 0): Promise<void> => {
+        const pipeline = await getAuxPipeline(device, { kind: name === 'pack_flow_small' ? 'pack_flow' : name });
+        if (gen !== this.initGen) return;
+        const params = device.createBuffer({
+          label: `composed-ane-${name}-params`, size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
+        });
+        const data = new Uint32Array([size.width, size.height, offset / 4, inW, inH, 0, 0, 0]);
+        new Float32Array(data.buffer)[5] = scale;
+        device.queue.writeBuffer(params, 0, data);
+        this.compactPipes[name]?.params.destroy();
+        this.compactPipes[name] = { pipeline, params, size };
+      };
+      await Promise.all([
+        add('pack_vsr', net.level0, input.vsr),
+        ...(deband ? [add('pack_deband', half(deband), input.deband), add('unpack_mask', deband, output.deband, outW / deband.width)] : []),
+        ...(flow ? [
+          add('pack_flow', flow, input.flow),
+          add('pack_flow_small', quarter(flow), input.flowSmall),
+          add('unpack_flow', quarter(flow), output.flow),
+        ] : []),
+      ]);
+      return;
     }
 
     const buffers = this.aneBuffers!;
     device.queue.writeBuffer(buffers.foldPackParams, 0, new Uint32Array([level0.width, level0.height, inW, inH]));
 
     // Pre-bake fused fold+pack bind groups for every (source, pipeSlot) pair.
-    const sources: AneSourceSlot[] = this.features.vfg ? [0, 1, 'interp0', 'interp1'] : this.aneDepth === 2 ? [0, 1, 2] : [0, 1, 2, 3];
+    const sources: AneSourceSlot[] = this.features.vfg || this.aneDepth === 2 ? [0, 1, 2] : [0, 1, 2, 3];
     const foldPackGroups = new Map<string, GPUBindGroup>();
     const foldPackLayout = this.aneFoldPackPipe!.getBindGroupLayout(0);
     for (const source of sources) {
@@ -1262,20 +1387,11 @@ export class ComposedPipeline {
       }
     }
     this.aneFoldPackGroups = foldPackGroups;
-    this.aneFoldValidated = false;
-
-    this.recomputeIntermediateBytes(inW, inH, outW, outH);
   }
 
   private aneSourceView(source: AneSourceSlot): GPUTextureView {
-    if (source === 0 || source === 1 || source === 2 || source === 3) {
-      const view = this.features.vfg ? (source === 0 || source === 1 ? this.slotViews?.[source] : undefined) : this.aneSrcViews?.[source];
-      if (!view) throw new Error(`ComposedPipeline: missing ANE source slot ${source}`);
-      return view;
-    }
-    const idx = source === 'interp0' ? 0 : 1;
-    const view = this.interpViews?.[idx];
-    if (!view) throw new Error(`ComposedPipeline: missing ANE interp source ${source}`);
+    const view = (this.slotViews ?? this.aneSrcViews)?.[source];
+    if (!view) throw new RangeError(`ComposedPipeline: invalid Neural Engine source ${source}`);
     return view;
   }
 
@@ -1320,6 +1436,13 @@ export class ComposedPipeline {
       : { kind: 'texture2d', view: source as GPUTextureView };
   }
 
+  private async resolveVsrBundle(): Promise<WeightBundle> {
+    if (!this.vsrWeightsArg || typeof this.vsrWeightsArg === 'function') {
+      this.vsrWeightsArg = await (this.vsrWeightsArg?.() ?? loadWeightBundle(this.vsrModel, { baseUrl: defaultWeightsBaseUrl() }));
+    }
+    return this.vsrWeightsArg;
+  }
+
   private async resolveTrueHdrBundle(): Promise<TrueHdrBundle> {
     if (this.resolvedTrueHdrBundle) return this.resolvedTrueHdrBundle;
     const w = this.trueHdrWeightsArg;
@@ -1346,14 +1469,18 @@ export class ComposedPipeline {
     return this.resolvedVfgBundle;
   }
 
-  private recomputeIntermediateBytes(inW: number, inH: number, outW: number, outH: number): void {
-    let bytes = 0;
-    if (this.slotTextures) bytes += 2 * inW * inH * RGBA16F_BYTES_PER_PIXEL;
-    if (this.interpTextures) bytes += this.interpTextures.length * inW * inH * RGBA16F_BYTES_PER_PIXEL;
-    if (this.vsrOutTex) bytes += outW * outH * RGBA16F_BYTES_PER_PIXEL;
-    for (const t of this.aneSrcTextures ?? []) bytes += t.width * t.height * RGBA16F_BYTES_PER_PIXEL;
-    bytes += this.aneBufferBytes;
-    this.intermediateBytes = bytes;
+  private ownedTextures(): GPUTexture[] {
+    return [
+      ...(this.slotTextures ?? []),
+      ...(this.finalTextures ?? []),
+      ...(this.interpTex ? [this.interpTex] : []),
+      ...(this.vsrOutTex ? [this.vsrOutTex] : []),
+      ...(this.aneSrcTextures ?? []),
+    ];
+  }
+
+  private recomputeIntermediateBytes(): void {
+    this.intermediateBytes = this.ownedTextures().reduce((sum, t) => sum + textureBytes(t), this.aneBufferBytes);
   }
 
   private destroyAneTextures(): void {
@@ -1375,6 +1502,9 @@ export class ComposedPipeline {
     this.aneBuffers = null;
     this.aneBufferBytes = 0;
     this.aneFoldPackGroups = null;
+    for (const c of Object.values(this.compactPipes)) c.params.destroy();
+    this.compactPipes = {};
+    this.aneUse.fill({});
     this.aneLevel0 = null;
     this.mapWait.clear();
     this.webnnWait.clear();
@@ -1387,13 +1517,15 @@ export class ComposedPipeline {
   }
 
   private destroyVfgTextures(): void {
-    this.slotTextures?.[0].destroy();
-    this.slotTextures?.[1].destroy();
-    for (const t of this.interpTextures ?? []) t.destroy();
+    for (const t of [...(this.slotTextures ?? []), ...(this.finalTextures ?? [])]) t.destroy();
+    this.interpTex?.destroy();
     this.slotTextures = null;
     this.slotViews = null;
-    this.interpTextures = null;
-    this.interpViews = null;
+    this.finalTextures = null;
+    this.finalViews = null;
+    this.interpTex = null;
+    this.interpView = null;
+    this.finalReady.length = 0;
   }
 
   private releaseGpuResources(): void {
@@ -1402,7 +1534,7 @@ export class ComposedPipeline {
     this.destroyAneBuffers();
     this.aneNet?.destroy();
     this.aneNet = null;
-    this.aneNetModel = null;
+    this.aneNetKey = '';
     this.aneSlotBusy = [false, false, false];
     this.aneFoldPackPipe = null;
     this.vsrOutTex?.destroy();
@@ -1436,15 +1568,14 @@ export class ComposedPipeline {
 
   private assertVfgReady(method: string): void {
     this.assertReady(method);
-    if (!this.features.vfg || !this.slotViews || !this.interpViews || this.interpViews.length === 0 || !this.vfgPipe) {
+    if (!this.features.vfg || !this.slotViews || !this.interpView || !this.vfgPipe) {
       throw new Error(`ComposedPipeline.${method} requires vfg: true`);
     }
   }
 
   private assertAneReady(method: string): void {
     this.assertReady(method);
-    const hasSources = this.features.vfg ? Boolean(this.slotViews && this.interpViews && this.interpViews.length >= 2) : Boolean(this.aneSrcViews);
-    if (!this.aneMode || !hasSources || !this.aneNet || !this.aneBuffers || !this.aneFoldPackGroups || !this.vsrPipe) {
+    if (!this.aneMode || !(this.slotViews ?? this.aneSrcViews) || !this.aneNet || !this.aneBuffers || !this.vsrPipe) {
       throw new Error(`ComposedPipeline.${method} requires the Neural Engine mode`);
     }
   }

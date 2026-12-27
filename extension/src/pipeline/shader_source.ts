@@ -165,6 +165,8 @@ export interface HeadSpec {
   unfolded?: boolean;
   /** Unfolded ANE path: planar [12, H0, W0] residual T precomputed on ANE (no head convs on GPU). */
   precomputedT?: boolean;
+  /** precomputedT in the 8-bit YCbCr format of the native host. */
+  compactT?: boolean;
   /** Folded ANE path: reads planar [K0, H0, W0] d3 directly from an external buffer (skips unpack/cat0). */
   planarD3?: boolean;
   /** Optional native FP16 accumulation and baseline math (fast, visually identical mode). */
@@ -376,6 +378,7 @@ fn store_out(x: u32, y: u32, v: vec4<f32>) {
           {
             BASELINE_ONLY: baselineOnly,
             PRECOMPUTED_T: precomputedT,
+            COMPACT_T: precomputedT && !!spec.compactT,
             PACKED_WEIGHTS: packed,
             FAST_FP16: fastFp16,
             DIRECT_RGB: fastFp16 && spec.source !== 'half4',

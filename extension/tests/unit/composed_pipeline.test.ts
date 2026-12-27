@@ -341,7 +341,7 @@ describe('ComposedPipeline Dawn/Metal execution across all 7 active combinations
     const enc = ctx.device.createCommandEncoder();
     pipe.encodeIngestTexture2d(enc, f0.createView(), 0);
     pipe.encodeIngestTexture2d(enc, f1.createView(), 1);
-    pipe.encodePresentSlot(enc, 0, sdr1to1.createView());
+    pipe.encodePresentSlot(enc, 0, sdr1to1);
     pipe.encodeInterpolate(enc, 0, 1, { t: 0.5 });
     ctx.device.queue.submit([enc.finish()]);
     await ctx.device.queue.onSubmittedWorkDone();
@@ -353,7 +353,7 @@ describe('ComposedPipeline Dawn/Metal execution across all 7 active combinations
     pipe.encodeIngestTexture2d(enc2, f0.createView(), 0);
     pipe.encodeIngestTexture2d(enc2, f1.createView(), 1);
     pipe.encodeInterpolate(enc2, 0, 1, { t: 0.5 });
-    pipe.encodePresentInterp(enc2, sdrScaled.createView());
+    pipe.encodePresentInterp(enc2, sdrScaled);
     ctx.device.queue.submit([enc2.finish()]);
     await ctx.device.queue.onSubmittedWorkDone();
     assertNonBlackSdr(await readUnorm8(ctx.device, sdrScaled, 96, 96));
@@ -452,14 +452,14 @@ describe('ComposedPipeline Dawn/Metal execution across all 7 active combinations
     pipe5.encodeIngestTexture2d(enc5, f0.createView(), 0);
     pipe5.encodeIngestTexture2d(enc5, f1.createView(), 1);
     pipe5.encodeInterpolate(enc5, 0, 1);
-    pipe5.encodePresentInterp(enc5, sdrOut.createView());
+    pipe5.encodePresentInterp(enc5, sdrOut);
     ctx.device.queue.submit([enc5.finish()]);
 
     const enc6 = ctx.device.createCommandEncoder();
     pipe6.encodeIngestTexture2d(enc6, f0.createView(), 0);
     pipe6.encodeIngestTexture2d(enc6, f1.createView(), 1);
     pipe6.encodeInterpolate(enc6, 0, 1);
-    pipe6.encodePresentInterp(enc6, hdrOut.createView());
+    pipe6.encodePresentInterp(enc6, hdrOut);
     ctx.device.queue.submit([enc6.finish()]);
 
     await ctx.device.queue.onSubmittedWorkDone();
@@ -506,11 +506,23 @@ describe('ComposedPipeline Dawn/Metal execution across all 7 active combinations
     const encA = ctx.device.createCommandEncoder();
     pipe.encodeIngestTexture2d(encA, f0.createView(), 0);
     pipe.encodeIngestTexture2d(encA, f1.createView(), 1);
-    pipe.encodePresentSlot(encA, 0, hdrCanvas.createView());
-    pipe.encodeInterpolate(encA, 0, 1, { t: 0.5, timestampWrites: slotA.timestampWritesFor(0) });
-    pipe.encodePresentInterp(encA, hdrCanvas.createView(), {
-      timestampWrites: (stage) => slotA.timestampWritesFor(stage === 'vsr' ? 1 : 2),
+    pipe.encodePresentSlot(encA, 0, hdrCanvas);
+    const stages: string[] = [];
+    pipe.encodeInterpolate(encA, 0, 1, {
+      t: 0.5,
+      timestampWrites: slotA.timestampWritesFor(0),
+      enhance: {
+        timestampWrites: (stage) => {
+          stages.push(stage);
+          return slotA.timestampWritesFor(stage === 'vsr' ? 1 : 2);
+        },
+      },
     });
+    pipe.encodePresentInterp(encA, hdrCanvas);
+    // Frame 0 was enhanced by its presentation, and frame 1 will not be enhanced again.
+    pipe.encodePresentSlot(encA, 1, hdrCanvas, { timestampWrites: () => { throw new Error('enhanced twice'); } });
+    pipe.encodePresentInterp(encA, hdrCanvas);
+    expect(stages).toEqual(['vsr', 'trueHdr']);
     ring.encodeResolve(encA, slotA, { shotCutBuffer: pipe.shotCutBuffer()!, writtenStages: [0, 1, 2] });
     const timingA = await ring.submit(slotA, [encA.finish()]);
     expect(timingA.shotCut).toBe(false);
@@ -521,9 +533,10 @@ describe('ComposedPipeline Dawn/Metal execution across all 7 active combinations
     }
     assertFiniteHdr(await readRgba16f(ctx.device, hdrCanvas, OW, OH), true);
 
-    // Level-1 adaptive degradation (skipDeband: true on midpoint) produces valid EDR output
+    // Level-1 adaptive degradation (skipDeband) produces valid EDR output
     const encDegraded = ctx.device.createCommandEncoder();
-    pipe.encodePresentInterp(encDegraded, hdrCanvas.createView(), { skipDeband: true });
+    pipe.encodeIngestTexture2d(encDegraded, f1.createView(), 1);
+    pipe.encodePresentSlot(encDegraded, 1, hdrCanvas, { skipDeband: true });
     ctx.device.queue.submit([encDegraded.finish()]);
     await ctx.device.queue.onSubmittedWorkDone();
     assertFiniteHdr(await readRgba16f(ctx.device, hdrCanvas, OW, OH), true);
@@ -537,9 +550,9 @@ describe('ComposedPipeline Dawn/Metal execution across all 7 active combinations
     const timingB = await ring.submit(slotB, [encB.finish()]);
     expect(timingB.shotCut).toBe(true);
 
-    // Verify GPU-side fallback copied slot[0] verbatim into interpTex with zero CPU stall
-    const slot0Pixels = await readRgba16f(ctx.device, pipe.slotTexture(0)!, W, H);
-    const interpPixels = await readRgba16f(ctx.device, pipe.interpTexture()!, W, H);
+    // The GPU-side fallback copies the enhanced previous frame, with zero CPU stall.
+    const slot0Pixels = await readRgba16f(ctx.device, pipe.finalTexture(0)!, OW, OH);
+    const interpPixels = await readRgba16f(ctx.device, pipe.interpTexture()!, OW, OH);
     let maxDiff = 0;
     for (let i = 0; i < slot0Pixels.length; i++) {
       const d = Math.abs(slot0Pixels[i] - interpPixels[i]);

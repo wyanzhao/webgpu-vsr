@@ -10,7 +10,7 @@ import { HIDDEN_OBJECT_POSITION } from '../../src/content/overlay';
 import type { SessionTelemetry } from '../../src/shared/messages';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { GpuSessionFactory, pipelineIdForTier, type SessionPipeline } from '../../src/content/session';
-import type { ComposedFeatures, ComposedInterpolateOptions, ComposedPipelineConfig, ComposedPresentOptions } from '../../src/pipeline/composed_pipeline';
+import type { ComposedFeatures, ComposedInterpolateOptions, ComposedPipelineConfig, ComposedPresentOptions, VfgSlot } from '../../src/pipeline/composed_pipeline';
 import type { TrueHdrParams } from '../../src/pipeline/truehdr_pipeline';
 import type { CanvasMode } from '../../src/pipeline/types';
 import { ContentController, type VideoSessionContext, type VideoSessionHandle } from '../../src/content/index';
@@ -32,6 +32,8 @@ class FakeVideoFrame {
   static throwNext: Error | null = null;
   static transfer = 'bt709';
   static visibleRectOverride: { width: number; height: number } | null = null;
+  static mediaUs = 0;
+  readonly timestamp = FakeVideoFrame.mediaUs;
   readonly colorSpace = { transfer: FakeVideoFrame.transfer };
   readonly displayWidth: number;
   readonly displayHeight: number;
@@ -1489,9 +1491,10 @@ class FakeComposedPipeline implements SessionPipeline {
   readonly features: ComposedFeatures;
   readonly inits: Array<[number, number, number, number]> = [];
   readonly directCalls: Array<ComposedPresentOptions | undefined> = [];
-  readonly ingestSlots: Array<0 | 1> = [];
-  readonly presentSlots: Array<{ slot: 0 | 1; opts?: ComposedPresentOptions }> = [];
-  readonly interpolates: Array<{ prev: 0 | 1; curr: 0 | 1; opts?: ComposedInterpolateOptions }> = [];
+  readonly ingestSlots: VfgSlot[] = [];
+  readonly enhances: Array<{ slot: VfgSlot; opts?: ComposedPresentOptions }> = [];
+  readonly presentSlots: Array<{ slot: VfgSlot; opts?: ComposedPresentOptions }> = [];
+  readonly interpolates: Array<{ prev: VfgSlot; curr: VfgSlot; opts?: ComposedInterpolateOptions }> = [];
   readonly presentInterps: Array<ComposedPresentOptions | undefined> = [];
   readonly sharpnessUpdates: number[] = [];
   readonly trueHdrUpdates: Array<Partial<TrueHdrParams>> = [];
@@ -1523,20 +1526,34 @@ class FakeComposedPipeline implements SessionPipeline {
     this.directCalls.push(opts);
   }
 
-  encodeIngest(_enc: GPUCommandEncoder, _ext: GPUExternalTexture, slotIndex: 0 | 1): void {
+  encodeIngest(_enc: GPUCommandEncoder, _ext: GPUExternalTexture, slotIndex: VfgSlot): void {
     this.ingestSlots.push(slotIndex);
+    this.frames[slotIndex] = this.ingestSlots.length;
   }
 
-  encodePresentSlot(_enc: GPUCommandEncoder, slotIndex: 0 | 1, _view: GPUTextureView, opts?: ComposedPresentOptions): void {
+  /** Ingest number of the frame in each slot, and of the midpoint (half a frame earlier). */
+  private readonly frames: number[] = [];
+  private midpoint = 0;
+  /** Numbers of the pictures on the canvas. */
+  readonly shown: number[] = [];
+
+  encodeEnhance(_enc: GPUCommandEncoder, slot: VfgSlot, opts?: ComposedPresentOptions): void {
+    this.enhances.push({ slot, opts });
+  }
+
+  encodePresentSlot(_enc: GPUCommandEncoder, slotIndex: VfgSlot, _canvas: GPUTexture, opts?: ComposedPresentOptions): void {
     this.presentSlots.push({ slot: slotIndex, opts });
+    this.shown.push(this.frames[slotIndex]!);
   }
 
-  encodeInterpolate(_enc: GPUCommandEncoder, prevSlot: 0 | 1, currSlot: 0 | 1, opts?: ComposedInterpolateOptions): void {
+  encodeInterpolate(_enc: GPUCommandEncoder, prevSlot: VfgSlot, currSlot: VfgSlot, opts?: ComposedInterpolateOptions): void {
     this.interpolates.push({ prev: prevSlot, curr: currSlot, opts });
+    this.midpoint = (this.frames[prevSlot]! + this.frames[currSlot]!) / 2;
   }
 
-  encodePresentInterp(_enc: GPUCommandEncoder, _view: GPUTextureView, opts?: ComposedPresentOptions): void {
+  encodePresentInterp(_enc: GPUCommandEncoder, _canvas: GPUTexture, opts?: ComposedPresentOptions): void {
     this.presentInterps.push(opts);
+    this.shown.push(this.midpoint);
   }
 
   setSharpness(s: number): void {
@@ -1725,6 +1742,7 @@ function composedRig(
       state.clock += dtMs;
       presented += presentedDelta;
       mediaTime += mediaDeltaSec ?? (dtMs / 1000) * video.playbackRate;
+      FakeVideoFrame.mediaUs = mediaTime * 1e6;
       cb(state.clock, { presentedFrames: presented, mediaTime });
       return true;
     },
@@ -1741,6 +1759,34 @@ function composedRig(
       for (const l of visListeners) l();
     },
   };
+}
+
+/** Plays `frames` source frames on a display with `hz` and returns the shown picture of each refresh (0 for none). */
+async function play(r: ComposedRig, { fps, hz, frames, skipRaf = false }: {
+  fps: number; hz: number; frames: number; skipRaf?: boolean;
+}): Promise<number[]> {
+  const pipe = r.pipes[0]!;
+  const start = r.state.clock;
+  const pictures: number[] = [];
+  let next = 1;
+  let last = start;
+  for (let tick = 1; next <= frames; tick++) {
+    const now = start + (tick * 1000) / hz;
+    const before = pipe.shown.length;
+    // rVFC reports a frame at the first refresh after its media time.
+    if (now >= start + (next * 1000) / fps - 1e-6) {
+      r.state.clock = last;
+      r.frame(now - last, 1, r.video.playbackRate / fps);
+      last = now;
+      next++;
+    }
+    r.state.clock = now;
+    if (!skipRaf) r.fireRaf(now);
+    pictures.push(pipe.shown.length > before ? pipe.shown.at(-1)! : 0);
+    r.device.completeAll();
+    for (let i = 0; i < 3; i++) await new Promise((resolve) => setImmediate(resolve));
+  }
+  return pictures;
 }
 
 describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2x)', () => {
@@ -1816,7 +1862,7 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
     }
   });
 
-  it('runs VFG 2x 1-frame lookahead with midpoint rAF, shot-cut telemetry, and strict VideoFrame.close()', async () => {
+  it('enhances every frame once and shows midpoints and frames at even intervals', async () => {
     const r = composedRig({ vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: true });
     try {
       r.session.attach();
@@ -1824,62 +1870,48 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
       const p = r.pipes[0]!;
       r.device.completeAll();
       await flush();
-
-      // Prime 120 Hz ProMotion DisplayRefreshEstimator (8.33 ms intervals)
-      let rafTs = r.state.clock;
-      for (let i = 0; i < 6; i++) {
-        rafTs += 8.33;
-        r.fireRaf(rafTs);
-      }
-      r.state.clock = rafTs;
-
-      // Frame 1 (priming cadence at 30 fps)
-      r.frame(33.33);
-      expect(FakeVideoFrame.live).toBe(0);
-      r.device.completeAll();
-      await flush();
-
-      // Frame 2 (steady state: Submit A presents slot[prev], Submit B interpolates -> interpTex, arms midpoint rAF)
+      // The display delay settles first.
+      await play(r, { fps: 30, hz: 120, frames: 30 });
+      const enhanced = p.enhances.length + p.interpolates.length;
+      const ingested = p.ingestSlots.length;
       r.device.nextShotCut = true;
-      const beforeInterp = p.interpolates.length;
-      r.frame(33.33);
-      expect(FakeVideoFrame.live).toBe(0);
-      expect(p.interpolates.length).toBe(beforeInterp + 1);
-      expect(r.rafCount()).toBeGreaterThanOrEqual(1);
-
-      // Complete Submit A & Submit B (marks interpReady = true and records shotCut = true)
-      r.device.completeAll();
-      await flush();
-
-      // Early rAF (+6 ms < 16.67 - 2 ms): re-arms without presenting midpoint yet
-      r.fireRaf(r.state.clock + 6);
-      expect(p.presentInterps).toHaveLength(0);
-      expect(r.rafCount()).toBeGreaterThanOrEqual(1);
-
-      // Midpoint rAF (+16.67 ms): presents interpTex (Submit C)
-      r.state.clock += 16.67;
-      r.fireRaf(r.state.clock);
-      expect(p.presentInterps).toHaveLength(1);
-      r.device.completeAll();
-      await flush();
-
-      // Advance past 500ms telemetry limiter with real 30fps frames (16.66ms + 16.67ms = 33.33ms per frame)
+      await play(r, { fps: 30, hz: 120, frames: 1 });
       r.device.nextShotCut = false;
-      for (let i = 0; i < 18; i++) {
-        r.frame(16.66);
-        r.device.completeAll();
-        await flush();
-        r.state.clock += 16.67;
-        r.fireRaf(r.state.clock);
-        r.device.completeAll();
-        await flush();
+      const pictures = await play(r, { fps: 30, hz: 120, frames: 30 });
+
+      const ticks = pictures.flatMap((picture, i) => (picture ? [{ picture, i }] : []));
+      expect(ticks.length).toBeGreaterThanOrEqual(56);
+      for (let k = 1; k < ticks.length; k++) {
+        expect(ticks[k]!.picture - ticks[k - 1]!.picture).toBe(0.5);
+        expect(ticks[k]!.i - ticks[k - 1]!.i).toBe(2);
       }
+      expect(p.enhances.length + p.interpolates.length - enhanced).toBe(p.ingestSlots.length - ingested);
       const tel = r.calls.telemetry.at(-1);
       expect(tel?.activeStages).toMatchObject({ vsr: true, trueHdr: true, vfg: 'active', deband: true });
       expect(tel?.shotCuts).toBe(1);
       expect(tel?.dynamicRange).toBe('hdr-edr');
       expect(tel?.hdrPeakNits).toBe(650);
       expect(FakeVideoFrame.live).toBe(0);
+    } finally {
+      r.session.destroy();
+    }
+  });
+
+  it.each([[24, 60], [25, 60], [30, 60], [24, 120], [60, 120]])('shows every picture of %d fps video on a %d Hz display in order', async (fps, hz) => {
+    const r = composedRig({ vsrEnabled: true, vfgEnabled: true });
+    try {
+      r.session.attach();
+      await flush();
+      r.device.completeAll();
+      await flush();
+      await play(r, { fps, hz, frames: 16 });
+      const pictures = (await play(r, { fps, hz, frames: 64 })).filter(Boolean);
+      const steps = pictures.slice(1).map((n, k) => n - pictures[k]!);
+      expect(steps.every((step) => step === 0.5 || step === 1)).toBe(true);
+      // One skip may remove a lasting delay.
+      expect(steps.filter((step) => step === 1).length).toBeLessThanOrEqual(1);
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
+      expect(r.calls.telemetry.at(-1)?.droppedFrames).toBe(0);
     } finally {
       r.session.destroy();
     }
@@ -1950,7 +1982,7 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
     }
   });
 
-  it('flushes armed VFG midpoint cleanly on pause, seeking, and visibilitychange (no ghosted midpoint)', async () => {
+  it('flushes waiting pictures on pause, seeking, and visibilitychange (no ghosted midpoint)', async () => {
     const r = composedRig({ vsrEnabled: false, trueHdrEnabled: false, vfgEnabled: true });
     try {
       r.session.attach();
@@ -1958,45 +1990,31 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
       const p = r.pipes[0]!;
       r.device.completeAll();
       await flush();
-      // Prime cadence and enter steady state with armed midpoint rAF
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
+      await play(r, { fps: 30, hz: 120, frames: 6 });
       expect(r.rafCount()).toBeGreaterThanOrEqual(1);
 
-      // Pause cancels midpoint rAF and renders live current frame directly
-      const slotsBeforePause = p.presentSlots.length;
+      // Pause discards the waiting pictures and shows the current frame directly.
+      const before = p.shown.length;
       r.video.paused = true;
       r.video.dispatch('pause');
       expect(r.rafCount()).toBe(0);
-      expect(p.presentSlots.length).toBe(slotsBeforePause + 1);
-      expect(p.presentInterps).toHaveLength(0);
+      expect(p.shown.slice(before)).toEqual([p.ingestSlots.length]);
       r.device.completeAll();
       await flush();
 
-      // Resume -> re-prime -> arm midpoint -> tab hidden flushes & skips work while hidden
       r.video.paused = false;
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
+      await play(r, { fps: 30, hz: 120, frames: 6 });
       expect(r.rafCount()).toBeGreaterThanOrEqual(1);
+      r.video.dispatch('seeking');
+      expect(r.rafCount()).toBe(0);
 
+      await play(r, { fps: 30, hz: 120, frames: 6 });
       r.setHidden(true);
       expect(r.rafCount()).toBe(0);
       const submitsWhileHidden = r.device.submits;
       r.frame(33.33);
       expect(r.device.submits).toBe(submitsWhileHidden);
 
-      // Tab visible again -> resumes cleanly
       r.setHidden(false);
       r.frame(33.33);
       expect(r.device.submits).toBeGreaterThan(submitsWhileHidden);
@@ -2044,7 +2062,7 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
     }
   });
 
-  it('degrades adaptively on repeated missed midpoints: Level 1 skips midpoint deband, Level 2 pauses VFG while real frames continue', async () => {
+  it('degrades while the display cannot keep up: level 1 skips the debander, level 2 pauses VFG, and recovers', async () => {
     const r = composedRig({ vsrEnabled: true, trueHdrEnabled: true, vfgEnabled: true, trueHdrDebanding: true });
     try {
       r.session.attach();
@@ -2052,48 +2070,27 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
       const p = r.pipes[0]!;
       r.device.completeAll();
       await flush();
+      await play(r, { fps: 30, hz: 120, frames: 8 });
+      expect(p.interpolates.at(-1)?.opts?.enhance?.skipDeband).toBe(false);
 
-      // Prime 120 Hz display & 30 fps cadence
-      let ts = r.state.clock;
-      for (let i = 0; i < 6; i++) {
-        ts += 8.33;
-        r.fireRaf(ts);
-      }
-      r.state.clock = ts;
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
+      // Without display refreshes both slots stay occupied.
+      await play(r, { fps: 30, hz: 120, frames: 4, skipRaf: true });
+      await play(r, { fps: 30, hz: 120, frames: 3 });
+      expect(p.interpolates.at(-1)?.opts?.enhance?.skipDeband).toBe(true);
 
-      // Cause 4 missed midpoints (1 frame arms rAF + 4 frames arrive without midpoint rAF firing) -> Level 1
-      for (let i = 0; i < 5; i++) {
-        r.frame(33.33);
-        r.device.completeAll();
-        await flush();
-      }
-      // Next midpoint rAF fires -> should present with skipDeband: true (Level 1)
-      r.state.clock += 16.67;
-      r.fireRaf(r.state.clock);
-      expect(p.presentInterps.length).toBeGreaterThanOrEqual(1);
-      expect(p.presentInterps.at(-1)?.skipDeband).toBe(true);
-      r.device.completeAll();
-      await flush();
-
-      // Cause 4 more missed midpoints -> Level 2 (VFG degraded, real frames continue presenting)
-      for (let i = 0; i < 5; i++) {
-        r.frame(33.33);
-        r.device.completeAll();
-        await flush();
-      }
-      const interpBefore = p.interpolates.length;
-      const slotsBefore = p.presentSlots.length;
-      for (let i = 0; i < 18; i++) {
-        r.frame(33.33);
-        r.device.completeAll();
-        await flush();
-      }
-      expect(p.interpolates.length).toBe(interpBefore);
-      expect(p.presentSlots.length).toBe(slotsBefore + 18);
+      await play(r, { fps: 30, hz: 120, frames: 8, skipRaf: true });
+      await play(r, { fps: 30, hz: 120, frames: 1 });
+      const interpolated = p.interpolates.length;
+      const shown = p.presentSlots.length;
+      await play(r, { fps: 30, hz: 120, frames: 20 });
+      expect(p.interpolates.length).toBe(interpolated);
+      expect(p.presentSlots.length).toBe(shown + 20);
       expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('degraded');
+
+      // The cooldown is 5 s, and healthy frames must follow it.
+      await play(r, { fps: 30, hz: 120, frames: 170 });
+      expect(p.interpolates.length).toBeGreaterThan(interpolated);
+      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
     } finally {
       r.session.destroy();
     }
@@ -2219,124 +2216,19 @@ describe('VideoSRSession: unified ComposedPipeline (all 8 combos, TrueHDR, VFG 2
     }
   });
 
-  it('recovers VFG automatically from Level 2 (degraded) after cooldown and 16 healthy real frames', async () => {
-    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: true });
-    try {
-      r.session.attach();
-      await flush();
-      const p = r.pipes[0]!;
-      r.device.completeAll();
-      await flush();
-
-      // Prime 120 Hz display & 30 fps cadence
-      let ts = r.state.clock;
-      for (let i = 0; i < 6; i++) {
-        ts += 8.33;
-        r.fireRaf(ts);
-      }
-      r.state.clock = ts;
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
-
-      // Trigger Level 2 degradation (4 missed midpoints, no active TrueHDR debanding -> jumps straight to Level 2)
-      for (let i = 0; i < 5; i++) {
-        r.frame(33.33);
-        r.device.completeAll();
-        await flush();
-      }
-      // Run enough frames (> 500 ms telemetry interval) to observe degraded telemetry
-      for (let i = 0; i < 16; i++) {
-        r.frame(33.33);
-        r.device.completeAll();
-        await flush();
-      }
-      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('degraded');
-
-      // Advance past the 5 s cooldown and feed healthy frames (with midpoint rAF once recovered)
-      const interpWhileDegraded = p.interpolates.length;
-      r.state.clock += 5_500;
-      for (let i = 0; i < 20; i++) {
-        r.frame(33.33);
-        r.device.completeAll();
-        await flush();
-        // The refresh probe also runs after cooldown. Simulate all 120 Hz ticks.
-        r.fireRaf(r.state.clock + 8.33);
-        r.fireRaf(r.state.clock + 16.67);
-        r.device.completeAll();
-        await flush();
-      }
-      expect(p.interpolates.length).toBeGreaterThan(interpWhileDegraded);
-      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
-    } finally {
-      r.session.destroy();
-    }
-  });
-
-  it('presents 24 fps 3:2 pulldown midpoints cleanly on a 60 Hz display without degrading', async () => {
-    const r = composedRig({ vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: true });
-    try {
-      r.session.attach();
-      await flush();
-      const p = r.pipes[0]!;
-      r.device.completeAll();
-      await flush();
-
-      // Prime 60 Hz display (16.67 ms rAF)
-      let ts = r.state.clock;
-      for (let i = 0; i < 6; i++) {
-        ts += 16.67;
-        r.fireRaf(ts);
-      }
-      r.state.clock = ts;
-
-      // Feed 24 fps 3:2 pulldown (33.33 ms / 50.00 ms alternating) with 60 Hz midpoint rAF at +16.67 ms
-      const intervals = [33.33, 50.0, 33.33, 50.0, 33.33, 50.0, 33.33, 50.0, 33.33, 50.0, 33.33, 50.0];
-      for (const dt of intervals) {
-        r.frame(dt);
-        r.device.completeAll();
-        await flush();
-        // Fire midpoint rAF at +16.67 ms (nearest 60 Hz vsync to +20.83 ms midpoint)
-        r.fireRaf(r.state.clock + 16.67);
-        r.device.completeAll();
-        await flush();
-      }
-      expect(p.presentInterps.length).toBeGreaterThanOrEqual(8);
-      expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
-    } finally {
-      r.session.destroy();
-    }
-  });
-
-  it('allocates 6 ring slots for VFG sessions so concurrent real + interp + midpoint submissions do not drop', async () => {
+  it('absorbs two frames before the GPU completes any work', async () => {
     const r = composedRig({ vsrEnabled: true, trueHdrEnabled: false, vfgEnabled: true });
     try {
       r.session.attach();
       await flush();
       r.device.completeAll();
       await flush();
-
-      let ts = r.state.clock;
-      for (let i = 0; i < 6; i++) {
-        ts += 8.33;
-        r.fireRaf(ts);
-      }
-      r.state.clock = ts;
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
-
-      // Queue 2 back-to-back VFG frames (4 submissions: A1+B1+A2+B2) before completing work:
-      // 3-slot ring would drop B2 and degrade; 6-slot VFG ring absorbs all 4 cleanly.
-      r.frame(33.33);
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
-      // Advance past the 500 ms telemetry rate limit so the active snapshot is reported
-      r.state.clock += 550;
-      r.frame(33.33);
-      r.device.completeAll();
-      await flush();
+      await play(r, { fps: 30, hz: 120, frames: 6 });
+      const complete = r.device.completeAll.bind(r.device);
+      r.device.completeAll = () => undefined;
+      await play(r, { fps: 30, hz: 120, frames: 2 });
+      r.device.completeAll = complete;
+      await play(r, { fps: 30, hz: 120, frames: 20 });
       expect(r.calls.telemetry.at(-1)?.droppedFrames).toBe(0);
       expect(r.calls.telemetry.at(-1)?.activeStages?.vfg).toBe('active');
     } finally {
@@ -2355,20 +2247,10 @@ it('rechecks refresh during continuous playback across SDR screens and preserves
     await flush();
     for (const hz of [60, 120, 60]) {
       r.state.clock += 3100;
-      r.frame(16.67);
-      r.device.completeAll();
-      await flush();
-      for (let i = 1; i <= 5; i++) r.fireRaf(r.state.clock + i * 1000 / hz);
+      await play(r, { fps: 60, hz, frames: 8 });
       r.state.clock += 500;
       const before = r.pipes[0]!.interpolates.length;
-      for (let i = 0; i < 6; i++) {
-        r.frame(16.67);
-        r.device.completeAll();
-        await flush();
-        r.fireRaf(r.state.clock + 8.33);
-        r.device.completeAll();
-        await flush();
-      }
+      await play(r, { fps: 60, hz, frames: 8 });
       expect(r.calls.telemetry.at(-1)?.displayHz).toBeCloseTo(hz, 0);
       expect(r.pipes[0]!.interpolates.length > before).toBe(hz === 120);
     }

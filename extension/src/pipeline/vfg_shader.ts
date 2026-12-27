@@ -124,6 +124,7 @@ export function buildVfgUncertaintyShader(): string {
   return `enable f16;\n${uncertaintyWgsl}`;
 }
 
-export function buildVfgWarpShader(): string {
-  return `enable f16;\n${warpWgsl}`;
+/** `format` is the storage format of the warped picture. */
+export function buildVfgWarpShader(format: GPUTextureFormat = 'rgba16float'): string {
+  return `enable f16;\n${warpWgsl.replace('FORMAT', format)}`;
 }

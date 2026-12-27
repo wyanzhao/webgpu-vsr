@@ -84,6 +84,8 @@ export interface TrueHdrPipelineOptions {
 export interface TrueHdrEncodeOptions {
   /** Per-frame adaptive debander bypass (skips all 5 CNN passes & 16-tap filter). */
   skipDeband?: boolean;
+  /** The mask buffer already holds the debander's result for this picture. */
+  externalMask?: boolean;
   /** Compute pass timestamp writes (wraps the entire TrueHDR stage in one pass). */
   timestampWrites?: GPUComputePassTimestampWrites;
 }
@@ -514,7 +516,8 @@ export class TrueHdrPipeline {
       throw new Error('TrueHdrPipeline.encode called before initialize');
     }
 
-    const runDeband = this.params.debanding && !opts?.skipDeband;
+    const useMask = this.params.debanding && !opts?.skipDeband;
+    const runDeband = useMask && !opts?.externalMask;
     const passDesc: GPUComputePassDescriptor = opts?.timestampWrites
       ? { label: this.id, timestampWrites: opts.timestampWrites }
       : { label: this.id };
@@ -577,7 +580,7 @@ export class TrueHdrPipeline {
       pass.dispatchWorkgroups(ceilDiv(this.netW, 32), ceilDiv(this.netH, 16));
     }
 
-    const drtmPipeline = runDeband ? p.drtmDeband : p.drtmNoDeband;
+    const drtmPipeline = useMask ? p.drtmDeband : p.drtmNoDeband;
     const targetResource: GPUBindingResource =
       this.output === 'canvas' ? (target as GPUTextureView) : { buffer: target as GPUBuffer };
     const drtmEntries: GPUBindGroupEntry[] = [
@@ -585,14 +588,14 @@ export class TrueHdrPipeline {
       { binding: 1, resource: source },
       { binding: 2, resource: targetResource },
     ];
-    if (runDeband) {
+    if (useMask) {
       drtmEntries.push(
         { binding: 3, resource: { buffer: this.maskBuf } },
         { binding: 4, resource: { buffer: this.gpuWeights.polarOffsets } },
       );
     }
     const bgDrtm = device.createBindGroup({
-      label: runDeband ? 'truehdr-bg-drtm-deband' : 'truehdr-bg-drtm-nodeband',
+      label: useMask ? 'truehdr-bg-drtm-deband' : 'truehdr-bg-drtm-nodeband',
       layout: drtmPipeline.getBindGroupLayout(0),
       entries: drtmEntries,
     });

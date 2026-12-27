@@ -251,13 +251,13 @@ function renderAne(s: UserSettings, videos: VideoReport[]): void {
   const active = videos.filter((v) => v.telemetry?.vsrBackend === 'ane');
   const states = active.map(v => v.telemetry?.aneExecution);
   const execution = states.find(s => s === 'slow' || s === 'cpu' || s === 'gpu') ?? states[0] ?? 'unknown';
-  const runningWithVfg = videos.some((v) => v.telemetry?.vsrBackend === 'ane' && v.telemetry?.activeStages?.vfg === 'active');
+  const vfg = active.filter((v) => v.telemetry?.activeStages?.vfg === 'active');
   if (!available) {
     ui.aneSub.textContent = 'Needs WebNN: enable #web-machine-learning-neural-network and #webnn-coreml-explicit-gpu-or-npu';
   } else if (fallback) {
     ui.aneSub.textContent = `Using WebGPU: ${fallback}`;
   } else if (active.length) {
-    ui.aneSub.textContent = executionLabels[execution] + (runningWithVfg ? ' · GPU Frame Gen' : '');
+    ui.aneSub.textContent = executionLabels[execution] + (!vfg.length ? '' : vfg.every((v) => v.telemetry?.aneFlow) ? ' · with Frame Gen' : ' · GPU Frame Gen');
   } else if (s.autoAne) {
     ui.aneSub.textContent = 'Automatic selection · WebGPU for standalone Low';
   } else if (webnn) {

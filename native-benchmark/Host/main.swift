@@ -7,8 +7,10 @@ import IOSurface
 
 // Chrome owns the process lifetime via a native messaging port. Only session
 // setup travels over stdio. Raw tensors use a capability-authenticated loopback socket.
+struct Part: Decodable { let model: String; let width: Int; let height: Int; let digest: String }
 struct Setup: Decodable {
-    let model: String; let width: Int; let height: Int; let digest: String
+    /// Networks that every frame may use, in the order they run. The first one is required.
+    let parts: [Part]
     /// Largest output message in bytes. Without it each output is a single message.
     let chunk: Int?
 }
@@ -27,24 +29,29 @@ func reply(_ body: [String: Any]) {
     var len = UInt32(data.count).littleEndian
     FileHandle.standardOutput.write(Data(bytes: &len, count: 4) + data)
 }
-/// One FP16 NCHW tensor on an IOSurface, which the Neural Engine reads and writes in place.
+/// One NCHW tensor on an IOSurface, which the Neural Engine reads and writes in place.
 final class Tensor {
     let array: MLMultiArray
     let count: Int
     private let row: Int
-    init(_ c: Int, _ w: Int, _ h: Int) throws {
+    private let size: Int
+    init(_ constraint: MLMultiArrayConstraint) throws {
+        let shape = constraint.shape.map(\.intValue)
+        let wide = constraint.dataType == .float16
+        guard shape.count == 4, wide || constraint.dataType == .int8 else { throw HostError("unexpected tensor") }
+        size = wide ? 2 : 1
+        row = size * shape[3]
+        count = row * shape[0] * shape[1] * shape[2]
         var buf: CVPixelBuffer?
         let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
-        guard CVPixelBufferCreate(nil, w, h*c, kCVPixelFormatType_OneComponent16Half,
+        guard CVPixelBufferCreate(nil, shape[3], count / row, wide ? kCVPixelFormatType_OneComponent16Half : kCVPixelFormatType_OneComponent8,
                                   attrs as CFDictionary, &buf) == kCVReturnSuccess, let pb = buf
         else { throw HostError("Cannot allocate tensor") }
-        array = MLMultiArray(pixelBuffer: pb, shape: [1,c,h,w].map { NSNumber(value: $0) })
-        count = 2*c*w*h
-        row = 2*w
+        array = MLMultiArray(pixelBuffer: pb, shape: constraint.shape)
     }
     /// Contiguous spans of the tensor in wire order. Rows are padded for some widths.
     private func spans(_ base: UnsafeMutableRawPointer, _ strides: [Int]) -> [UnsafeMutableRawBufferPointer] {
-        let line = strides[2] * 2
+        let line = strides[2] * size
         if line == row { return [UnsafeMutableRawBufferPointer(start: base, count: count)] }
         return (0..<(count / row)).map { UnsafeMutableRawBufferPointer(start: base + $0*line, count: row) }
     }
@@ -56,45 +63,110 @@ final class Tensor {
         try array.withUnsafeBytes { raw in try body(spans(UnsafeMutableRawPointer(mutating: raw.baseAddress!), strides)) }
     }
 }
-/// The tensors of one connection. Each has at most one frame outstanding, so a frame can arrive
-/// or leave on one connection while the Neural Engine works on another.
+/// One Core ML network and the size it was exported for.
+final class Network {
+    /// Part of every model file name. Change it together with FORMAT in tools/export_host.py.
+    static let format = "c1"
+    static let vsr: Set = ["low", "medium", "streaming-low", "streaming-medium", "highbitrate-low", "highbitrate-medium", "high"]
+    let model: MLModel
+    let width: Int, height: Int
+    /// Time of one prediction. The extension uses it to see how much work fits between two frames.
+    private(set) var milliseconds = 0.0
+    let inputs: [String], outputs: [String]
+
+    /// A source may be padded up to the size of a VSR network, so the smallest one that contains it
+    /// will do. The other networks take resampled pictures of one exact size.
+    init(_ part: Part) throws {
+        let padded = Network.vsr.contains(part.model)
+        guard padded || part.model == "deband" || part.model == "flow",
+              part.digest.count == 64, part.digest.allSatisfy(\.isHexDigit),
+              (16...4096).contains(part.width), (16...4096).contains(part.height) else { throw HostError("bad configuration") }
+        let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent()
+        let prefix = "\(Network.format)-\(part.model)_", suffix = "_\(part.digest).mlmodelc"
+        let sizes = try FileManager.default.contentsOfDirectory(atPath: directory.path).compactMap { name -> (Int, Int)? in
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return nil }
+            let size = name.dropFirst(prefix.count).dropLast(suffix.count).split(separator: "x").compactMap { Int($0) }
+            guard size.count == 2 else { return nil }
+            let fits = padded ? size[0] >= part.width && size[1] >= part.height : size == [part.width, part.height]
+            return fits ? (size[0], size[1]) : nil
+        }
+        guard let best = sizes.min(by: { $0.0 * $0.1 < $1.0 * $1.1 }) else { throw HostError("model not installed") }
+        (width, height) = best
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuAndNeuralEngine
+        model = try MLModel(contentsOf: directory.appendingPathComponent("\(prefix)\(width)x\(height)\(suffix)"), configuration: config)
+        // Larger tensors come first on the wire.
+        func order(_ features: [String: MLFeatureDescription]) -> [String] {
+            func count(_ name: String) -> Int { features[name]?.multiArrayConstraint?.shape.reduce(1) { $0 * $1.intValue } ?? 0 }
+            return features.keys.sorted { count($0) > count($1) }
+        }
+        inputs = order(model.modelDescription.inputDescriptionsByName)
+        outputs = order(model.modelDescription.outputDescriptionsByName)
+        // The first predictions are slow. Run them before the first video frame.
+        let slot = try Slot(self)
+        for tensor in slot.inputs { tensor.fill { for s in $0 { memset(s.baseAddress!, 0, s.count) } } }
+        milliseconds = try (0..<4).map { _ in
+            let start = DispatchTime.now().uptimeNanoseconds
+            try autoreleasepool { _ = try model.prediction(from: slot.provider, options: slot.options) }
+            return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
+        }.min()!
+    }
+}
+/// The tensors of one network on one connection. A connection has at most one frame outstanding, so
+/// a frame can arrive or leave on it while the Neural Engine works on another.
 final class Slot {
-    let input: Tensor, output: Tensor
+    let network: Network
+    let inputs: [Tensor], outputs: [Tensor]
     let provider: MLFeatureProvider
     let options = MLPredictionOptions()
-    init(_ s: Setup) throws {
-        input = try Tensor(12, s.width, s.height)
-        output = try Tensor(s.model.hasSuffix("medium") ? 32 : 16, s.width, s.height)
-        provider = try MLDictionaryFeatureProvider(dictionary: ["x0": MLFeatureValue(multiArray: input.array)])
-        options.outputBackings = ["d3": output.array]
+    init(_ network: Network) throws {
+        self.network = network
+        let description = network.model.modelDescription
+        func tensors(_ names: [String], _ features: [String: MLFeatureDescription]) throws -> [Tensor] {
+            try names.map {
+                guard let constraint = features[$0]?.multiArrayConstraint else { throw HostError("unexpected tensor") }
+                return try Tensor(constraint)
+            }
+        }
+        inputs = try tensors(network.inputs, description.inputDescriptionsByName)
+        outputs = try tensors(network.outputs, description.outputDescriptionsByName)
+        provider = try MLDictionaryFeatureProvider(dictionary: Dictionary(uniqueKeysWithValues:
+            zip(network.inputs, inputs.map { MLFeatureValue(multiArray: $0.array) })))
+        options.outputBackings = Dictionary(uniqueKeysWithValues: zip(network.outputs, outputs.map(\.array)))
     }
 }
 final class Engine {
-    let model: MLModel
-    let setup: Setup
+    /// A frame message starts with this many bytes. Byte i is 1 if the frame uses part i.
+    static let header = 256
+    /// nil for an optional network that is not installed.
+    let networks: [Network?]
+    let chunk: Int
     private let queue = DispatchQueue(label: "vsr.coreml", qos: .userInteractive)
     init(_ s: Setup) throws {
-        guard ["low","medium","streaming-low","streaming-medium","highbitrate-low","highbitrate-medium"].contains(s.model),
-              s.digest.count == 64, s.digest.allSatisfy({ $0.isHexDigit }), (16...2048).contains(s.width),
-              (16...1200).contains(s.height), s.chunk ?? 65536 >= 65536 else { throw HostError("bad configuration") }
-        let file = "\(s.model)_\(s.width)x\(s.height)_\(s.digest).mlmodelc"
-        let url = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().appendingPathComponent(file)
-        guard FileManager.default.fileExists(atPath: url.path) else { throw HostError("model not installed") }
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuAndNeuralEngine
-        model = try MLModel(contentsOf: url, configuration: config)
-        setup = s
+        guard (1...3).contains(s.parts.count), s.chunk ?? 65536 >= 65536 else { throw HostError("bad configuration") }
+        chunk = s.chunk ?? .max
+        networks = try s.parts.enumerated().map { i, part in
+            do { return try Network(part) } catch { if i == 0 { throw error }; return nil }
+        }
     }
+    func slots() throws -> [Slot?] { try networks.map { try $0.map(Slot.init) } }
     /// Only the prediction itself is serialised. Socket reads and writes stay outside.
     func predict(_ slot: Slot) throws {
         try queue.sync {
             try autoreleasepool {
-                let result = try model.prediction(from: slot.provider, options: slot.options)
-                guard result.featureValue(for: "d3")?.multiArrayValue === slot.output.array
-                else { throw HostError("output backing not used") }
+                let result = try slot.network.model.prediction(from: slot.provider, options: slot.options)
+                for (name, tensor) in zip(slot.network.outputs, slot.outputs) {
+                    guard result.featureValue(for: name)?.multiArrayValue === tensor.array
+                    else { throw HostError("output backing not used") }
+                }
             }
         }
     }
+}
+/// Calls `body` with the spans of all tensors in wire order.
+func fill(_ tensors: ArraySlice<Tensor>, _ spans: [UnsafeMutableRawBufferPointer], _ body: ([UnsafeMutableRawBufferPointer]) throws -> Void) rethrows {
+    guard let first = tensors.first else { return try body(spans) }
+    try first.fill { try fill(tensors.dropFirst(), spans + $0, body) }
 }
 
 // The server half of RFC 6455 for binary messages, on a blocking socket. Payloads move straight
@@ -282,14 +354,33 @@ func serve(_ socket: Socket, _ engine: Engine) throws {
     try given.withUnsafeMutableBytes { try socket.receive(opcode: 1, into: [$0]) }
     guard given.elementsEqual(token.utf8) else { throw HostError("bad token") }
     socket.deadline = nil
-    let slot = try Slot(engine.setup)
+    let slots = try engine.slots()
     try socket.send([1])
+    let inputs = slots.compactMap { $0 }.flatMap(\.inputs)
+    let header = UnsafeMutableRawBufferPointer.allocate(byteCount: Engine.header, alignment: 16)
+    let sender = DispatchQueue(label: "vsr.send", qos: .userInteractive)
+    // The tensors and the header must outlive a send that is still under way after an error.
+    defer { sender.sync {}; header.deallocate() }
     while true {
-        try slot.input.fill { try socket.receive(into: $0) }
-        try engine.predict(slot)
-        try slot.output.read { spans in
-            for part in split(spans, engine.setup.chunk ?? .max) { try socket.send(part) }
+        try fill(inputs[...], [header]) { try socket.receive(into: $0) }
+        guard header[0] == 1 else { throw HostError("bad frame") }
+        // One output leaves while the next network runs.
+        var failure: Error?
+        for (i, slot) in slots.enumerated() where header[i] == 1 {
+            guard let slot else { throw HostError("bad frame") }
+            try engine.predict(slot)
+            sender.async {
+                do {
+                    for output in slot.outputs {
+                        try output.read { spans in
+                            for part in split(spans, engine.chunk) { try socket.send(part) }
+                        }
+                    }
+                } catch { failure = failure ?? error }
+            }
         }
+        sender.sync {}
+        if let failure { throw failure }
     }
 }
 func start(_ engine: Engine) throws {
@@ -321,7 +412,8 @@ func start(_ engine: Engine) throws {
         }
     }
     acceptor.start()
-    reply(["port": port, "token": token])
+    reply(["port": port, "token": token,
+           "parts": engine.networks.map { $0.map { [Double($0.width), Double($0.height), $0.milliseconds] as Any } ?? NSNull() }])
 }
 do {
     let length = Int(try exact(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) })
@@ -329,15 +421,16 @@ do {
     let setup = try JSONDecoder().decode(Setup.self, from: exact(length))
     let engine = try Engine(setup)
     if CommandLine.arguments.contains("--bench") {
-        let slot = try Slot(setup)
-        slot.input.fill { for s in $0 { memset(s.baseAddress!, 52, s.count) } }
-        var times = [Double]()
-        for i in 0..<45 {
-            let t = DispatchTime.now().uptimeNanoseconds
-            try engine.predict(slot)
-            if i >= 5 { times.append(Double(DispatchTime.now().uptimeNanoseconds - t) / 1e6) }
+        for case let slot? in try engine.slots() {
+            fill(slot.inputs[...], []) { for s in $0 { memset(s.baseAddress!, 52, s.count) } }
+            var times = [Double]()
+            for i in 0..<45 {
+                let t = DispatchTime.now().uptimeNanoseconds
+                try engine.predict(slot)
+                if i >= 5 { times.append(Double(DispatchTime.now().uptimeNanoseconds - t) / 1e6) }
+            }
+            print("Core ML median", times.sorted()[20], "p95", times.sorted()[37])
         }
-        print("Core ML median", times.sorted()[20], "p95", times.sorted()[37])
     } else {
         try start(engine)
         // Chrome closes stdin when the port disconnects.

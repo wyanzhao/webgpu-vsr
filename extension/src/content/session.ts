@@ -30,12 +30,14 @@ import {
 } from '../pipeline/cadence';
 import {
   ComposedPipeline,
+  type AneFrameOptions,
   type AnePipeSlot,
   type AneSourceSlot,
   type ComposedFeatures,
   type ComposedInterpolateOptions,
   type ComposedPipelineConfig,
   type ComposedPresentOptions,
+  type VfgSlot,
 } from '../pipeline/composed_pipeline';
 import { GpuDeviceManager, WebGpuUnavailableError, configureCanvas, gpuDeviceManager } from '../pipeline/device';
 import { FrameRing, RING_SLOTS, type FrameSlot } from '../pipeline/ring';
@@ -195,12 +197,12 @@ interface OverloadOutcome {
 
 /**
  * Pure adaptive degradation state machine driven exclusively by real overload signals
- * (`ringDrops`, `missedMidpoints`, `queueLatency > 0.92 * halfInterval`) — never by raw
+ * (`ringDrops`, `missedMidpoints`, `queueLatency > 0.92 * frameInterval`) — never by raw
  * Apple Silicon DVFS-stretched GPU timestamps.
  *
  * Levels:
  * - 0: Full requested pipeline on both real and interpolated frames.
- * - 1: Skip TrueHDR DL-Debander on interpolated midpoint frames (only when TrueHDR debanding is ON).
+ * - 1: Skip the TrueHDR DL-Debander (only when TrueHDR debanding is ON).
  * - 2: Pause VFG midpoint generation (1x native cadence, protecting 100% of real frames with VSR+TrueHDR).
  */
 export class AdaptiveDegrader {
@@ -340,23 +342,26 @@ export interface SessionPipeline {
     canvasView: GPUTextureView,
     opts?: ComposedPresentOptions,
   ): void;
-  encodeIngest?(encoder: GPUCommandEncoder, extTex: GPUExternalTexture, slotIndex: 0 | 1): void;
+  encodeIngest?(encoder: GPUCommandEncoder, extTex: GPUExternalTexture, slotIndex: VfgSlot): void;
+  /** Runs VSR and TrueHDR for an ingested slot, unless they have run for it. */
+  encodeEnhance?(encoder: GPUCommandEncoder, slot: VfgSlot, opts?: ComposedPresentOptions): void;
   encodePresentSlot?(
     encoder: GPUCommandEncoder,
-    slotIndex: 0 | 1,
-    canvasView: GPUTextureView,
+    slotIndex: VfgSlot,
+    canvas: GPUTexture,
     opts?: ComposedPresentOptions,
   ): void;
   encodeInterpolate?(
     encoder: GPUCommandEncoder,
-    prevSlot: 0 | 1,
-    currSlot: 0 | 1,
+    prevSlot: VfgSlot,
+    currSlot: VfgSlot,
     opts?: ComposedInterpolateOptions,
   ): void;
   encodePresentInterp?(
     encoder: GPUCommandEncoder,
-    canvasView: GPUTextureView,
+    canvas: GPUTexture,
     opts?: ComposedPresentOptions,
+    prevSlot?: VfgSlot,
   ): void;
   setSharpness(sharpness: number): void;
   setTrueHdrParams?(patch: Partial<TrueHdrParams>): void;
@@ -371,7 +376,7 @@ export interface SessionPipeline {
 /** The Neural Engine half of a {@link SessionPipeline} (see ComposedPipeline.ane*). */
 export interface SessionAneStage {
   ingest(encoder: GPUCommandEncoder, extTex: GPUExternalTexture, slot: 0 | 1 | 2 | 3): void;
-  encodeFoldPack?(encoder: GPUCommandEncoder, source: AneSourceSlot, d3Slot?: AnePipeSlot): void;
+  encodeFoldPack?(encoder: GPUCommandEncoder, source: AneSourceSlot, d3Slot?: AnePipeSlot, frame?: AneFrameOptions): void;
   needsNetwork(): boolean;
   runNetwork(source: AneSourceSlot, d3Slot?: AnePipeSlot, preEncoded?: boolean): Promise<void>;
   encodePresent(
@@ -386,7 +391,7 @@ export interface SessionAneStage {
   stagingTexture?(slot: AnePipeSlot): GPUTexture;
   timings?(): {
     mapMs: number; webnnMs: number; devices?: readonly string[]; native?: boolean;
-    samples?: number; lowerQuartileMs?: number;
+    samples?: number; lowerQuartileMs?: number; flow?: boolean;
   };
   /** Number of concurrent runNetwork() slots supported (defaults to 1 when omitted). */
   maxConcurrency?(): number;
@@ -403,9 +408,10 @@ function wrapComposedPipeline(pipe: ComposedPipeline): SessionPipeline {
     canResizeInPlace: (inW, inH, outW, outH) => pipe.canResizeInPlace(inW, inH, outW, outH),
     encodeDirect: (enc, ext, view, opts) => pipe.encodeDirect(enc, ext, view, opts),
     encodeIngest: (enc, ext, slot) => pipe.encodeIngest(enc, ext, slot),
-    encodePresentSlot: (enc, slot, view, opts) => pipe.encodePresentSlot(enc, slot, view, opts),
+    encodeEnhance: (enc, slot, opts) => pipe.encodeEnhance(enc, slot, opts),
+    encodePresentSlot: (enc, slot, canvas, opts) => pipe.encodePresentSlot(enc, slot, canvas, opts),
     encodeInterpolate: (enc, prev, curr, opts) => pipe.encodeInterpolate(enc, prev, curr, opts),
-    encodePresentInterp: (enc, view, opts) => pipe.encodePresentInterp(enc, view, opts),
+    encodePresentInterp: (enc, canvas, opts, prev) => pipe.encodePresentInterp(enc, canvas, opts, prev),
     setSharpness: (s) => pipe.setSharpness(s),
     setTrueHdrParams: (p) => pipe.setTrueHdrParams(p),
     setVfgShotCutDetection: (e) => pipe.setVfgShotCutDetection(e),
@@ -415,7 +421,7 @@ function wrapComposedPipeline(pipe: ComposedPipeline): SessionPipeline {
     ane: pipe.aneMode
       ? {
           ingest: (enc, ext, slot) => pipe.aneIngest(enc, ext, slot),
-          encodeFoldPack: (enc, source, d3Slot) => pipe.aneEncodeFoldPack(enc, source, d3Slot),
+          encodeFoldPack: (enc, source, d3Slot, frame) => pipe.aneEncodeFoldPack(enc, source, d3Slot, frame),
           needsNetwork: () => pipe.aneNeedsNetwork(),
           runNetwork: (source, d3Slot, preEncoded) => pipe.aneRunNetwork(source, d3Slot, preEncoded, true),
           stagingTexture: slot => pipe.aneStagingTexture(slot),
@@ -542,51 +548,25 @@ interface AneReadyEntry {
   d3Slot: AnePipeSlot;
 }
 
-interface AneVfgJob {
-  kind: 'real' | 'interp' | 'prefetch';
-  source: AneSourceSlot;
-  d3Slot: AnePipeSlot;
-  epoch: number;
-  vfgInterpEpoch: number;
-  active: ActivePipeline;
-  preEncoded?: boolean;
-  pairedInterp?: {
-    source: 'interp0' | 'interp1';
-    interpEpoch: number;
-    dtMs: number;
-    skipDeband: boolean;
-  };
-}
-
-interface AneVfgPrefetchState {
-  source: 0 | 1;
-  d3Slot: 0 | 2;
-  epoch: number;
-  seq: number;
-  ready: boolean;
-  waitingReal?: {
-    vfgInterpEpoch: number;
-    active: ActivePipeline;
-    pairedInterp?: AneVfgJob['pairedInterp'];
-  };
-}
-
-interface AneVfgMidpoint {
-  source: 'interp0' | 'interp1';
-  interpEpoch: number;
-  aneEpoch: number;
-  active: ActivePipeline;
-  targetMidMs: number;
+/** A source frame between its arrival and the point where its enhancement is submitted. */
+interface VfgFrame {
+  slot: VfgSlot;
+  /** Slot of the frame before it if the pair is interpolated. */
+  prev: VfgSlot | null;
+  /** Arrival on the smoothed clock of the video, which is free of the refresh rounding of rVFC. */
+  arrivedAt: number;
   dtMs: number;
-  skipDeband: boolean;
-  aneReady: boolean;
-  consumed: boolean;
+  /** Shown as soon as it is ready: stills, and frames without a predecessor. */
+  immediate: boolean;
+  ready: boolean;
 }
 
-interface AneVfgReadyInterp {
-  interpEpoch: number;
-  aneEpoch: number;
-  source: 'interp0' | 'interp1';
+/** An enhanced or interpolated picture that waits for its display time. */
+interface VfgPicture {
+  /** The slot to show, or for the midpoint the slot of the frame before it. */
+  slot: VfgSlot;
+  interpolated: boolean;
+  due: number;
 }
 
 type StopReason = 'tainted' | 'drm' | 'failed' | 'gpu-unavailable' | 'hdr' | 'unsupported-layout';
@@ -599,12 +579,21 @@ const STAGE_VFG = 0;
 const STAGE_VSR = 1;
 const STAGE_TRUEHDR = 2;
 const RING_STAGE_COUNT = 3;
-/** VFG submits 2-3 command buffers per source frame (A real + B interp + C midpoint), so double the ring depth. */
+/** VFG submits three command buffers per source frame (one enhances and warps, two present), so double the ring depth. */
 const VFG_RING_SLOTS = 6;
 
 const MIDPOINT_EARLY_TOLERANCE_MS = 2.0;
-const MIDPOINT_LATE_RATIO = 0.35;
-const MIDPOINT_WAIT_RATIO = 0.25;
+/** Slack between the expected completion of a midpoint and its display time. */
+const VFG_MARGIN_MS = 2;
+/** Share of the difference to the real arrival that the smoothed video clock takes over per frame. */
+const VFG_CLOCK_GAIN = 0.1;
+/** Consecutive late pictures after which one midpoint is skipped. */
+const VFG_LATE_PICTURES = 60;
+/** Drops, less one per this many frames, after which the flow network leaves the Neural Engine. */
+const VFG_FLOW_DROPS = 3;
+const VFG_FLOW_DROP_FRAMES = 60;
+/** How fast the display delay follows a shorter processing time, per frame. */
+const VFG_DELAY_DECAY = 0.03;
 
 function sameSpec(a: PipelineSpec, b: PipelineSpec): boolean {
   return (
@@ -700,25 +689,28 @@ export class VideoSRSession implements VideoSessionHandle {
   private ringDrops = 0;
   private rejectedFrames = 0;
 
-  // VFG 1-frame lookahead scheduler state
-  private vfgPhase: 'idle' | 'primed' | 'steady' = 'idle';
-  private vfgPrevSlot: 0 | 1 = 0;
-  private vfgNextSlot: 0 | 1 = 0;
-  private vfgNextInterpSlot: 0 | 1 = 0;
+  // VFG timeline. Every source frame N is enhanced once and warped with N-1. The midpoint is shown
+  // at T_N - dt/2 and the frame at T_N, where T_N lies a constant delay after the arrival of N.
+  // The delay follows the measured processing time, so both backends keep an even cadence.
   private vfgStatus: VfgStatus = 'off';
-  private vfgInterpReady = false;
-  private vfgInterpConsumed = false;
-  private vfgInterpEpoch = 0;
-  private vfgTargetMidMs = 0;
+  /** Frames in arrival order whose enhancement is not submitted yet (they wait for the Neural Engine). */
+  private vfgFrames: VfgFrame[] = [];
+  /** Pictures in display order. */
+  private vfgPictures: VfgPicture[] = [];
+  private vfgLast: { slot: VfgSlot; arrivedAt: number; at: number; mediaUs: number } | null = null;
+  private vfgDelayMs = 0;
   private vfgLastDtMs = 0;
+  private vfgLate = 0;
+  private vfgFlowDrops = 0;
+  /** The Neural Engine was too slow for the flow at this playback rate, so it is left to the GPU from there on. */
+  private vfgGpuFlowRate = Infinity;
   private shotCuts = 0;
   private lastShotCutAtMs = Number.NEGATIVE_INFINITY;
 
-  // Neural Engine depth-3 pipelined scheduler: up to three concurrent ANE runs (d3Slot 0, 1, 2).
-  // In VFG-OFF mode four source slots keep 3 runs in flight while ingesting the 4th with strict
-  // FIFO presentation; in hybrid VFG-ON mode real slot 0 (d3Slot 0), real slot 1 (d3Slot 2), and
-  // interpolated frames (d3Slot 1) overlap with next-real prefetch so real frames present with zero
-  // ANE wait. Slow or dropped ANE frames never fall back to WebGPU (only hard unavailability does).
+  // Neural Engine scheduler: up to three concurrent runs. Without VFG four source slots keep three
+  // runs in flight while the fourth frame arrives, with strict FIFO presentation. With VFG source
+  // slot i runs on ring slot i. Slow or dropped frames never fall back to WebGPU unless
+  // automatic selection sees a sustained overload.
   private aneEpoch = 0;
   private aneInFlight: [AneRunSlot | null, AneRunSlot | null, AneRunSlot | null] = [null, null, null];
   private aneIssueSeq = 0;
@@ -730,13 +722,6 @@ export class VideoSRSession implements VideoSessionHandle {
     active: ActivePipeline;
     preEncodedSlot?: AnePipeSlot;
   } | null = null;
-  private aneVfgPendingReal: AneVfgJob | null = null;
-  private aneVfgPendingInterp: AneVfgJob | null = null;
-  private aneVfgPendingPrefetch: AneVfgJob | null = null;
-  private aneVfgPrefetched: AneVfgPrefetchState | null = null;
-  private aneVfgMidpoint: AneVfgMidpoint | null = null;
-  private aneVfgReadyInterp: AneVfgReadyInterp | null = null;
-  private aneVfgLastRealEpoch = 0;
   private aneNextSlot: 0 | 1 | 2 | 3 = 0;
   private aneDisabledReason: string | null = null;
   private aneDrops = 0;
@@ -1283,12 +1268,12 @@ export class VideoSRSession implements VideoSessionHandle {
     this.rvfcHandle = null;
   }
 
-  private armMidpointRaf(): void {
+  private armPictureRaf(): void {
     if (this.rafHandle !== null || this.destroyed) return;
-    this.rafHandle = this.services.requestAnimationFrame(this.onMidpointRaf);
+    this.rafHandle = this.services.requestAnimationFrame(this.onPictureRaf);
   }
 
-  private cancelMidpointRaf(): void {
+  private cancelPictureRaf(): void {
     if (this.rafHandle === null) return;
     this.services.cancelAnimationFrame(this.rafHandle);
     this.rafHandle = null;
@@ -1321,28 +1306,14 @@ export class VideoSRSession implements VideoSessionHandle {
   }
 
   private flushVfg(resetCadence: boolean): void {
-    this.cancelMidpointRaf();
-    this.vfgInterpEpoch++;
-    this.vfgPhase = 'idle';
-    this.vfgInterpReady = false;
-    this.vfgInterpConsumed = false;
-    this.vfgNextInterpSlot = 0;
-    this.aneVfgMidpoint = null;
-    this.aneVfgReadyInterp = null;
-    this.aneVfgLastRealEpoch = 0;
-    if (
-      this.pipeline?.ane ||
-      this.aneVfgPendingReal !== null ||
-      this.aneVfgPendingInterp !== null ||
-      this.aneVfgPendingPrefetch !== null ||
-      this.aneVfgPrefetched !== null
-    ) {
-      this.aneEpoch++;
-      this.aneVfgPendingReal = null;
-      this.aneVfgPendingInterp = null;
-      this.aneVfgPendingPrefetch = null;
-      this.aneVfgPrefetched = null;
-    }
+    this.cancelPictureRaf();
+    this.vfgFrames.length = 0;
+    this.vfgPictures.length = 0;
+    this.vfgLast = null;
+    this.vfgDelayMs = 0;
+    this.vfgLate = 0;
+    this.vfgFlowDrops = 0;
+    if (this.pipeline?.ane) this.aneEpoch++;
     if (resetCadence) this.cadence.reset();
   }
 
@@ -1361,13 +1332,6 @@ export class VideoSRSession implements VideoSessionHandle {
       }
     }
     this.aneNextPresentSeq = this.aneIssueSeq + 1;
-    this.aneVfgPendingReal = null;
-    this.aneVfgPendingInterp = null;
-    this.aneVfgPendingPrefetch = null;
-    this.aneVfgPrefetched = null;
-    this.aneVfgMidpoint = null;
-    this.aneVfgReadyInterp = null;
-    this.aneVfgLastRealEpoch = 0;
     this.aneLastCompleteAtMs = 0;
   }
 
@@ -1462,17 +1426,6 @@ export class VideoSRSession implements VideoSessionHandle {
     if (!this.checkLayout()) return;
     const layout = overlay.layout;
     if (!layout || layout.geometry.visibleWidth <= 0 || layout.geometry.visibleHeight <= 0) return;
-
-    // Cancel any unconsumed midpoint rAF before handling the new real frame in synchronous WebGPU
-    // VFG mode. In hybrid VFG+ANE mode, real-frame presentation is shifted by +T_ane, so a pending
-    // midpoint may legitimately fire on this vsync; monotonic order is enforced when the newer real
-    // frame finishes ANE instead.
-    if (this.rafHandle !== null && !(this.pipeline?.ane && this.pipeline?.vfg)) {
-      this.cancelMidpointRaf();
-      if (!this.vfgInterpConsumed && this.vfgStatus === 'active' && !cadUpdate?.resetLookahead) {
-        this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
-      }
-    }
 
     const slot = ring.acquire();
     if (!slot) {
@@ -1594,13 +1547,12 @@ export class VideoSRSession implements VideoSessionHandle {
           this.lastAneTimestamp = frame.timestamp;
         }
         this.ingestAne(frame, slot, active, now);
-      } else if (active.ane && active.impl.ane && active.vfg) {
-        this.encodeAndSubmitVfgAne(frame, slot, active, now, cadUpdate);
       } else if (!active.vfg) {
         this.vfgStatus = 'off';
         this.encodeAndSubmitDirect(frame, slot, active, now);
       } else {
-        this.encodeAndSubmitVfg(frame, slot, active, now, cadUpdate);
+        ring.abandon(slot);
+        this.ingestVfg(frame, active, now, cadUpdate);
       }
     } catch (err) {
       if (slotHeld) ring.abandon(slot);
@@ -1671,10 +1623,6 @@ export class VideoSRSession implements VideoSessionHandle {
     if (!active.vfg && this.aneSerial) return 1;
     return active.paceAne && !active.trueHdr && !active.vfg && modelSizeOf(active.tier) === 'medium' &&
       !active.impl.id.includes('-coreml-') ? Math.min(2, slots) : slots;
-  }
-
-  private aneRealD3Slot(source: 0 | 1, maxInFlight: number): 0 | 2 {
-    return maxInFlight >= 3 && source === 1 ? 2 : 0;
   }
 
   private isAneSourceInFlight(source: AneSourceSlot): boolean {
@@ -1934,7 +1882,7 @@ export class VideoSRSession implements VideoSessionHandle {
     const token = ++this.frameToken;
     const completion: CompletedFrame = {
       token, presentationEpoch: prepared.epoch, validated: false, presented: false,
-      realStartedAt: typeof source === 'number' ? this.sourceTimes[source] : undefined,
+      realStartedAt: this.sourceTimes[source],
     };
     active.firstToken ??= token;
     if (this.aneRaf !== null) this.refreshSubmits++;
@@ -1955,7 +1903,7 @@ export class VideoSRSession implements VideoSessionHandle {
       this.aneNextPresentSeq++;
       const active = entry.active;
       if (entry.epoch === this.aneEpoch && this.pipeline === active && active.impl.ane && this.canRender()) {
-        this.presentAne(active, active.impl.ane, entry.slot, entry.d3Slot, false, false, entry.prepared);
+        this.presentAne(active, active.impl.ane, entry.slot, entry.d3Slot, entry.prepared);
       } else discardOutput(entry.prepared);
       if (this.aneInFlight[entry.d3Slot]?.seq === entry.seq) {
         this.aneInFlight[entry.d3Slot] = null;
@@ -1969,8 +1917,6 @@ export class VideoSRSession implements VideoSessionHandle {
     ane: SessionAneStage,
     source: AneSourceSlot,
     d3Slot: AnePipeSlot = 0,
-    isInterpolated = false,
-    skipDeband = false,
     prepared?: PreparedOutput,
   ): void {
     if (prepared && 'image' in prepared) {
@@ -1981,31 +1927,25 @@ export class VideoSRSession implements VideoSessionHandle {
     const ringSlot = prepared?.slot ?? ring.acquire();
     if (!ringSlot) {
       this.ringDrops++;
-      if (active.vfg) {
-        this.degrader.record(this.services.now(), { ringDrop: true }, this.hasActiveDebanding());
-      }
       return;
     }
     const device = (this.gpu as GpuContext).device;
     const generation = this.gpuGeneration;
     const presentationEpoch = (this.overlay as CanvasOverlay).presentationEpoch;
     const token = ++this.frameToken;
-    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: typeof source === 'number' ? this.sourceTimes[source] : undefined };
+    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: this.sourceTimes[source] };
     const now = this.services.now();
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
     let submitted = false;
     try {
       const target = (this.canvasContext as GPUCanvasContext).getCurrentTexture();
-      const encoder = device.createCommandEncoder({
-        label: isInterpolated ? 'webgpu-vfg-ane-present-interp' : 'webgpu-vsr-ane-present',
-      });
+      const encoder = device.createCommandEncoder({ label: 'webgpu-vsr-ane-present' });
       if (prepared) {
         encoder.copyTextureToTexture({ texture: prepared.texture }, { texture: target }, [active.outWidth, active.outHeight]);
       } else {
         ane.encodePresent(encoder, source, target.createView(), {
           split: this.split,
-          skipDeband,
           timestampWrites: (stage) => ringSlot.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
         }, d3Slot);
         const writtenStages = active.trueHdr ? [STAGE_VSR, STAGE_TRUEHDR] : [STAGE_VSR];
@@ -2023,7 +1963,7 @@ export class VideoSRSession implements VideoSessionHandle {
       if (active.firstToken === null) active.firstToken = token;
       this.effectivePresentation.record(now);
       done.then(
-        (timing) => this.onFrameDone(completion, generation, active, timing, isInterpolated),
+        (timing) => this.onFrameDone(completion, generation, active, timing, false),
         (err: unknown) => this.onFrameRejected(generation, err),
       );
     } catch (err) {
@@ -2036,604 +1976,6 @@ export class VideoSRSession implements VideoSessionHandle {
         () => undefined,
       );
     }
-  }
-
-  /**
-   * Hybrid VFG (GPU) + VSR (ANE) [+ TrueHDR (GPU)] scheduler:
-   * - Ingests I_N into VFG's persistent slot and runs VFG(prev, curr) -> interp[0|1] on GPU so
-   *   VideoFrame closes synchronously (`maxOpen === 0`), fusing ANE `fold_pack` into the same
-   *   command buffer whenever target pipeline slots are free.
-   * - With depth-3 ANE (`maxConcurrency === 3`): slot 0 ↔ d3[0], slot 1 ↔ d3[2], interp ↔ d3[1].
-   *   Prefetches I_N on ANE while I_{N-0.5} runs, so on the next rVFC I_{N-1} presents immediately
-   *   with zero ANE wait and the ANE runs interp + next-real back-to-back with zero bubbles.
-   * - Dual interp textures and isolated d3 buffers keep an unconsumed midpoint completely isolated
-   *   from the next source frame's VFG/ANE work, even when rVFC and midpoint rAF share a vsync.
-   */
-  private encodeAndSubmitVfgAne(
-    frame: VideoFrame,
-    slotA: FrameSlot,
-    active: ActivePipeline,
-    now: number,
-    cadUpdate?: CadenceUpdate,
-  ): void {
-    const gpu = this.gpu as GpuContext;
-    const ring = this.ring as FrameRing;
-    const device = gpu.device;
-    const generation = this.gpuGeneration;
-    const ane = active.impl.ane as SessionAneStage;
-    const maxInFlight = this.aneMaxConcurrency(ane);
-    const canFuseFoldPack = ane.needsNetwork() && typeof ane.encodeFoldPack === 'function';
-
-    const isStill = this.video.paused || !cadUpdate;
-    const bypass: CadenceBypassReason = isStill
-      ? 'unprimed'
-      : this.cadence.evaluateBypass(this.video.playbackRate, this.displayRefresh.intervalMs);
-    const prevVfgStatus = this.vfgStatus;
-    this.vfgStatus = vfgStatusFromBypass(bypass, this.degrader.level);
-    if (this.vfgStatus === 'degraded' && prevVfgStatus !== 'degraded') {
-      this.stageVfgWindow.clear();
-    }
-    if (cadUpdate?.medianDtMs !== null && cadUpdate?.medianDtMs !== undefined) {
-      this.vfgLastDtMs = cadUpdate.medianDtMs;
-    }
-
-    const hardBypass =
-      isStill ||
-      this.degrader.level === 2 ||
-      bypass === 'high-fps' ||
-      bypass === 'display-hz' ||
-      bypass === 'rate' ||
-      bypass === 'rebuffer' ||
-      bypass === 'gap' ||
-      cadUpdate?.resetLookahead === true;
-
-    // Case 1: First frame (IDLE -> PRIMED) or bypassed / rebuffer / still frame:
-    // Ingest to a free VFG slot and run VSR on ANE without interpolation.
-    if (this.vfgPhase === 'idle' || hardBypass) {
-      ring.abandon(slotA);
-      // Breaking out of lookahead (primed/steady -> Case 1) invalidates any pre-bypass Case 2 ANE jobs
-      // so they cannot present stale frames or re-arm pre-bypass midpoints once they complete.
-      if (this.vfgPhase !== 'idle') {
-        this.aneEpoch++;
-        this.aneVfgLastRealEpoch = 0;
-      }
-      this.cancelMidpointRaf();
-      this.aneVfgMidpoint = null;
-      this.aneVfgReadyInterp = null;
-      this.aneVfgPendingPrefetch = null;
-      this.aneVfgPrefetched = null;
-      let target: 0 | 1;
-      const pref: 0 | 1 = this.aneNextSlot === 1 ? 1 : 0;
-      const alt: 0 | 1 = pref === 0 ? 1 : 0;
-      if (!this.isAneSourceInFlight(pref)) {
-        target = pref;
-      } else if (!this.isAneSourceInFlight(alt)) {
-        target = alt;
-      } else {
-        this.aneDrops++;
-        return;
-      }
-      const targetD3 = this.aneRealD3Slot(target, maxInFlight);
-      const fuseDirect = canFuseFoldPack && this.aneInFlight[targetD3] === null;
-      device.pushErrorScope('validation');
-      try {
-        const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
-        const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ane-ingest-direct' });
-        this.sourceTimes[target] = now;
-        active.impl.encodeIngest!(encoder, external, target);
-        if (fuseDirect) ane.encodeFoldPack!(encoder, target, targetD3);
-        device.queue.submit([encoder.finish()]);
-      } finally {
-        device.popErrorScope().then(
-          (err) => {
-            if (err && !this.destroyed && generation === this.gpuGeneration) {
-              this.fail(new Error(`GPU error in Neural Engine ingest: ${err.message}`));
-            }
-          },
-          () => undefined,
-        );
-      }
-      if (this.aneVfgPendingReal !== null) this.aneDrops++;
-      this.aneVfgPendingInterp = null;
-      const interpEpoch = ++this.vfgInterpEpoch;
-      this.aneVfgPendingReal = {
-        kind: 'real',
-        source: target,
-        d3Slot: targetD3,
-        epoch: this.aneEpoch,
-        vfgInterpEpoch: interpEpoch,
-        active,
-        preEncoded: fuseDirect,
-      };
-      this.aneNextSlot = target === 0 ? 1 : 0;
-      this.vfgPrevSlot = target;
-      this.vfgNextSlot = target === 0 ? 1 : 0;
-      this.vfgInterpReady = false;
-      this.vfgInterpConsumed = false;
-      this.pendingStill = false;
-      const stayIdle =
-        isStill ||
-        this.degrader.level === 2 ||
-        bypass === 'high-fps' ||
-        bypass === 'display-hz' ||
-        bypass === 'rate';
-      this.vfgPhase = stayIdle ? 'idle' : 'primed';
-      this.pumpAneVfg();
-      return;
-    }
-
-    // Case 2: Primed / Steady 1-frame lookahead with GPU VFG + ANE VSR (depth-3 with prefetch).
-    const prevSlot = this.vfgPrevSlot;
-    const currSlot = this.vfgNextSlot;
-    // Never overwrite the slot currently read by an in-flight ANE run.
-    if (this.isAneSourceInFlight(currSlot)) {
-      ring.abandon(slotA);
-      this.aneDrops++;
-      return;
-    }
-    if (this.aneVfgPrefetched?.source === currSlot) this.aneVfgPrefetched = null;
-    if (this.aneVfgPendingPrefetch?.source === currSlot) this.aneVfgPendingPrefetch = null;
-
-    const prevD3 = this.aneRealD3Slot(prevSlot, maxInFlight);
-    const currD3 = this.aneRealD3Slot(currSlot, maxInFlight);
-    const prefetchMatchesPrev =
-      this.aneVfgPrefetched !== null &&
-      this.aneVfgPrefetched.source === prevSlot &&
-      this.aneVfgPrefetched.d3Slot === prevD3 &&
-      this.aneVfgPrefetched.epoch === this.aneEpoch;
-    const prefetchReady = prefetchMatchesPrev && this.aneVfgPrefetched!.ready;
-    const prefetchInFlight = prefetchMatchesPrev && !this.aneVfgPrefetched!.ready;
-    const pendingPrefetchMatchesPrev =
-      this.aneVfgPendingPrefetch !== null &&
-      this.aneVfgPendingPrefetch.source === prevSlot &&
-      this.aneVfgPendingPrefetch.d3Slot === prevD3 &&
-      this.aneVfgPendingPrefetch.epoch === this.aneEpoch;
-
-    const interpName = (s: 0 | 1): 'interp0' | 'interp1' => (s === 0 ? 'interp0' : 'interp1');
-    const interpInUse = (s: 0 | 1): boolean => {
-      const name = interpName(s);
-      return (
-        this.isAneSourceInFlight(name) ||
-        (this.aneVfgMidpoint !== null && !this.aneVfgMidpoint.consumed && this.aneVfgMidpoint.source === name) ||
-        (this.aneVfgReadyInterp !== null && this.aneVfgReadyInterp.source === name)
-      );
-    };
-    let interpSlot: 0 | 1 | null = this.vfgNextInterpSlot;
-    if (interpInUse(interpSlot)) {
-      const alt: 0 | 1 = interpSlot === 0 ? 1 : 0;
-      interpSlot = interpInUse(alt) ? null : alt;
-    }
-
-    const d3InterpProtected =
-      this.aneInFlight[1] !== null ||
-      (this.aneVfgMidpoint !== null && !this.aneVfgMidpoint.consumed && this.aneVfgMidpoint.aneReady) ||
-      this.aneVfgReadyInterp !== null;
-    const fuseInterp =
-      interpSlot !== null &&
-      canFuseFoldPack &&
-      maxInFlight >= 2 &&
-      this.vfgStatus === 'active' &&
-      !this.video.paused &&
-      !d3InterpProtected;
-    const fuseCurrPrefetch =
-      canFuseFoldPack &&
-      maxInFlight >= 3 &&
-      this.vfgStatus === 'active' &&
-      !this.video.paused &&
-      this.aneInFlight[currD3] === null;
-    const fusePrevReal =
-      !prefetchReady &&
-      !prefetchInFlight &&
-      !pendingPrefetchMatchesPrev &&
-      canFuseFoldPack &&
-      this.aneInFlight[prevD3] === null &&
-      (!fuseCurrPrefetch || prevD3 !== currD3);
-
-    const interpEpoch = ++this.vfgInterpEpoch;
-    if (interpSlot !== null) {
-      let submitted = false;
-      device.pushErrorScope('out-of-memory');
-      device.pushErrorScope('validation');
-      try {
-        const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
-        const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ane-ingest-interp' });
-        this.sourceTimes[currSlot] = now;
-        active.impl.encodeIngest!(encoder, external, currSlot);
-        active.impl.encodeInterpolate!(encoder, prevSlot, currSlot, {
-          t: 0.5,
-          interpSlot,
-          shotCutDetection: this.settings.vfgShotCutDetection,
-          timestampWrites: slotA.timestampWritesFor(STAGE_VFG),
-        });
-        if (fusePrevReal) ane.encodeFoldPack!(encoder, prevSlot, prevD3);
-        if (fuseInterp) ane.encodeFoldPack!(encoder, interpName(interpSlot), 1);
-        if (fuseCurrPrefetch) ane.encodeFoldPack!(encoder, currSlot, currD3);
-        ring.encodeResolve(encoder, slotA, {
-          writtenStages: [STAGE_VFG],
-          shotCutBuffer: active.impl.shotCutBuffer?.() ?? undefined,
-        });
-        const done = ring.submit(slotA, [encoder.finish()]);
-        submitted = true;
-        done.then(
-          (timing) => this.onInterpolateDone(generation, interpEpoch, timing),
-          (err: unknown) => this.onFrameRejected(generation, err),
-        );
-      } finally {
-        if (!submitted) ring.abandon(slotA);
-        const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
-        scopes.then(
-          ([validation, memory]) => {
-            if (this.destroyed || generation !== this.gpuGeneration) return;
-            const err = validation ?? memory;
-            if (err) this.fail(new Error(`GPU error in VFG interpolate: ${err.message}`));
-          },
-          () => undefined,
-        );
-      }
-      if (!submitted) return;
-    } else {
-      ring.abandon(slotA);
-      device.pushErrorScope('validation');
-      try {
-        const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
-        const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ane-ingest-only' });
-        this.sourceTimes[currSlot] = now;
-        active.impl.encodeIngest!(encoder, external, currSlot);
-        if (fusePrevReal) ane.encodeFoldPack!(encoder, prevSlot, prevD3);
-        if (fuseCurrPrefetch) ane.encodeFoldPack!(encoder, currSlot, currD3);
-        device.queue.submit([encoder.finish()]);
-      } finally {
-        device.popErrorScope().then(
-          (err) => {
-            if (err && !this.destroyed && generation === this.gpuGeneration) {
-              this.fail(new Error(`GPU error in Neural Engine ingest: ${err.message}`));
-            }
-          },
-          () => undefined,
-        );
-      }
-    }
-
-    this.vfgPrevSlot = currSlot;
-    this.vfgNextSlot = prevSlot;
-    this.vfgPhase = 'steady';
-    this.vfgLastDtMs = cadUpdate?.medianDtMs ?? 1000 / 30;
-    if (interpSlot !== null) this.vfgNextInterpSlot = interpSlot === 0 ? 1 : 0;
-    this.pendingStill = false;
-
-    const dropped = this.aneVfgPendingReal !== null || interpSlot === null;
-    if (dropped) this.aneDrops++;
-    const pairedInterp =
-      interpSlot !== null
-        ? {
-            source: interpName(interpSlot),
-            interpEpoch,
-            dtMs: this.vfgLastDtMs,
-            skipDeband: this.degrader.level === 1,
-          }
-        : undefined;
-
-    if (prefetchReady) {
-      this.aneVfgPrefetched = null;
-      this.aneVfgPendingReal = null;
-      this.completeAneVfgReal(active, ane, prevSlot, prevD3, this.aneEpoch, interpEpoch, pairedInterp, maxInFlight);
-    } else if (prefetchInFlight) {
-      this.aneVfgPendingReal = null;
-      this.aneVfgPrefetched!.waitingReal = { vfgInterpEpoch: interpEpoch, active, pairedInterp };
-    } else {
-      let prevPreEncoded = fusePrevReal;
-      if (pendingPrefetchMatchesPrev) {
-        prevPreEncoded = this.aneVfgPendingPrefetch!.preEncoded === true;
-        this.aneVfgPendingPrefetch = null;
-      }
-      this.aneVfgPrefetched = null;
-      this.aneVfgPendingReal = {
-        kind: 'real',
-        source: prevSlot,
-        d3Slot: prevD3,
-        epoch: this.aneEpoch,
-        vfgInterpEpoch: interpEpoch,
-        active,
-        preEncoded: prevPreEncoded,
-        pairedInterp,
-      };
-    }
-
-    // With depth >= 2 ANE, queue the paired interpolated frame immediately on d3Slot 1.
-    if (pairedInterp && maxInFlight >= 2 && this.vfgStatus === 'active' && !this.video.paused) {
-      this.aneVfgPendingInterp = {
-        kind: 'interp',
-        source: pairedInterp.source,
-        d3Slot: 1,
-        epoch: this.aneEpoch,
-        vfgInterpEpoch: pairedInterp.interpEpoch,
-        active,
-        preEncoded: fuseInterp,
-      };
-    }
-    // With depth-3 ANE, prefetch currSlot (I_N) into its dedicated real d3Slot right behind interp
-    // so the next rVFC presents I_N with zero ANE wait.
-    if (maxInFlight >= 3 && this.vfgStatus === 'active' && !this.video.paused) {
-      this.aneVfgPendingPrefetch = {
-        kind: 'prefetch',
-        source: currSlot,
-        d3Slot: currD3,
-        epoch: this.aneEpoch,
-        vfgInterpEpoch: 0,
-        active,
-        preEncoded: fuseCurrPrefetch,
-      };
-    }
-    this.pumpAneVfg();
-  }
-
-  /** Presents a completed hybrid VFG+ANE real frame and arms its paired midpoint rAF. */
-  private completeAneVfgReal(
-    active: ActivePipeline,
-    ane: SessionAneStage,
-    source: AneSourceSlot,
-    d3Slot: AnePipeSlot,
-    epoch: number,
-    vfgInterpEpoch: number,
-    pairedInterp: AneVfgJob['pairedInterp'],
-    maxInFlight: number,
-  ): void {
-    // Enforce strict monotonic real-frame order (e.g. concurrent Case 1 frames on d3[0] & d3[2]).
-    if (vfgInterpEpoch <= this.aneVfgLastRealEpoch) return;
-    // Enforce monotonic presentation order: never present an older midpoint after this real frame.
-    if (this.aneVfgMidpoint && !this.aneVfgMidpoint.consumed && this.aneVfgMidpoint.interpEpoch < vfgInterpEpoch) {
-      this.cancelMidpointRaf();
-      const missedByAne = !this.aneVfgMidpoint.aneReady;
-      this.aneVfgMidpoint.consumed = true;
-      this.aneVfgMidpoint = null;
-      if (missedByAne && !this.video.paused) {
-        this.aneDrops++;
-        if (this.settings.qualityLock) this.degrader.record(this.services.now(), { missedMidpoint: true }, false);
-      }
-    }
-    const presentNow = this.services.now();
-    this.aneVfgLastRealEpoch = Math.max(this.aneVfgLastRealEpoch, vfgInterpEpoch);
-    if (this.aneVfgReadyInterp !== null && this.aneVfgReadyInterp.interpEpoch < vfgInterpEpoch) {
-      this.aneVfgReadyInterp = null;
-    }
-    this.presentAne(active, ane, source, d3Slot, false, false);
-
-    if (pairedInterp && this.vfgStatus === 'active' && !this.video.paused) {
-      const p = pairedInterp;
-      const alreadyReady =
-        this.aneVfgReadyInterp !== null &&
-        this.aneVfgReadyInterp.interpEpoch === p.interpEpoch &&
-        this.aneVfgReadyInterp.aneEpoch === epoch;
-      if (alreadyReady) this.aneVfgReadyInterp = null;
-      this.aneVfgMidpoint = {
-        source: p.source,
-        interpEpoch: p.interpEpoch,
-        aneEpoch: epoch,
-        active,
-        targetMidMs: presentNow + p.dtMs * 0.5,
-        dtMs: p.dtMs,
-        skipDeband: p.skipDeband,
-        aneReady: alreadyReady,
-        consumed: false,
-      };
-      if (maxInFlight === 1 && !alreadyReady) {
-        this.aneVfgPendingInterp = {
-          kind: 'interp',
-          source: p.source,
-          d3Slot: 1,
-          epoch,
-          vfgInterpEpoch: p.interpEpoch,
-          active,
-        };
-      }
-      this.armMidpointRaf();
-    }
-  }
-
-  /**
-   * Drains the VFG+ANE pending real, interpolated (d3Slot 1), and next-real prefetch jobs.
-   * With maxConcurrency === 3 all three pipeline slots overlap back-to-back on ANE while never
-   * overwriting an unconsumed ready midpoint in d3Slot 1; with maxConcurrency === 1 runs serially.
-   */
-  private pumpAneVfg(): void {
-    const active = this.pipeline;
-    if (!active || !active.impl.ane || !this.canRender()) return;
-    const ane = active.impl.ane;
-    const maxInFlight = this.aneMaxConcurrency(ane);
-
-    const canStartInterp = (): boolean => {
-      const job = this.aneVfgPendingInterp;
-      if (!job) return false;
-      // An older job may have waited behind slot 1 past its paired real frame.
-      // Never spend ANE time on a midpoint that cannot be presented anymore.
-      const mid = this.aneVfgMidpoint;
-      if (job.vfgInterpEpoch < this.aneVfgLastRealEpoch ||
-          (job.vfgInterpEpoch === this.aneVfgLastRealEpoch &&
-            (!mid || mid.consumed || this.services.now() > mid.targetMidMs + MIDPOINT_WAIT_RATIO * mid.dtMs))) {
-        this.aneVfgPendingInterp = null;
-        return false;
-      }
-      if (this.aneInFlight[1] !== null) return false;
-      // Protect d3[1] while an unconsumed ready midpoint from an earlier epoch waits for its rAF,
-      // or while a completed interp waits for its paired real frame to present.
-      if (
-        (this.aneVfgMidpoint !== null &&
-          !this.aneVfgMidpoint.consumed &&
-          this.aneVfgMidpoint.aneReady &&
-          this.aneVfgMidpoint.interpEpoch !== job.vfgInterpEpoch) ||
-        (this.aneVfgReadyInterp !== null && this.aneVfgReadyInterp.interpEpoch !== job.vfgInterpEpoch)
-      ) {
-        return false;
-      }
-      return true;
-    };
-
-    if (maxInFlight === 1) {
-      if (this.aneInFlight[0] !== null || this.aneInFlight[1] !== null || this.aneInFlight[2] !== null) return;
-      if (canStartInterp()) {
-        const job = this.aneVfgPendingInterp!;
-        this.aneVfgPendingInterp = null;
-        this.launchAneVfgJob(job, maxInFlight);
-      } else if (this.aneVfgPendingReal !== null) {
-        const job = this.aneVfgPendingReal;
-        this.aneVfgPendingReal = null;
-        this.launchAneVfgJob(job, maxInFlight);
-      }
-      return;
-    }
-
-    if (this.aneVfgPendingReal !== null && this.aneInFlight[this.aneVfgPendingReal.d3Slot] === null) {
-      const job = this.aneVfgPendingReal;
-      this.aneVfgPendingReal = null;
-      this.launchAneVfgJob(job, maxInFlight);
-    }
-    if (canStartInterp()) {
-      const job = this.aneVfgPendingInterp!;
-      this.aneVfgPendingInterp = null;
-      this.launchAneVfgJob(job, maxInFlight);
-    }
-    if (
-      maxInFlight >= 3 &&
-      this.aneVfgPrefetched === null &&
-      this.aneVfgPendingPrefetch !== null &&
-      this.aneInFlight[this.aneVfgPendingPrefetch.d3Slot] === null
-    ) {
-      const job = this.aneVfgPendingPrefetch;
-      this.aneVfgPendingPrefetch = null;
-      this.launchAneVfgJob(job, maxInFlight);
-    }
-  }
-
-  private launchAneVfgJob(job: AneVfgJob, maxInFlight: number): void {
-    const active = job.active;
-    if (job.epoch !== this.aneEpoch || active !== this.pipeline || !active.impl.ane || !this.canRender()) {
-      this.pumpAneVfg();
-      return;
-    }
-    const ane = active.impl.ane;
-    const generation = this.gpuGeneration;
-    const epoch = this.aneEpoch;
-    const d3Slot = job.d3Slot;
-    const seq = ++this.aneIssueSeq;
-    const stale = (): boolean =>
-      this.destroyed || generation !== this.gpuGeneration || epoch !== this.aneEpoch || this.pipeline !== active || !this.canRender();
-    this.aneInFlight[d3Slot] = { source: job.source, d3Slot, seq };
-    if (job.kind === 'prefetch' && (job.source === 0 || job.source === 1) && (d3Slot === 0 || d3Slot === 2)) {
-      this.aneVfgPrefetched = { source: job.source, d3Slot, epoch, seq, ready: false };
-    }
-    const startedAt = this.services.now();
-    void (async () => {
-      try {
-        if (ane.needsNetwork()) {
-          await (job.preEncoded ? ane.runNetwork(job.source, d3Slot, true) : ane.runNetwork(job.source, d3Slot));
-          if (stale()) return;
-          this.recordAneDuration(startedAt);
-        }
-        if (stale()) return;
-
-        if (job.kind === 'real') {
-          this.completeAneVfgReal(
-            active,
-            ane,
-            job.source,
-            d3Slot,
-            epoch,
-            job.vfgInterpEpoch,
-            job.pairedInterp,
-            maxInFlight,
-          );
-        } else if (job.kind === 'prefetch') {
-          if (this.aneVfgPrefetched?.seq === seq) {
-            const waiting = this.aneVfgPrefetched.waitingReal;
-            if (waiting) {
-              this.aneVfgPrefetched = null;
-              this.completeAneVfgReal(
-                waiting.active,
-                ane,
-                job.source,
-                d3Slot,
-                epoch,
-                waiting.vfgInterpEpoch,
-                waiting.pairedInterp,
-                maxInFlight,
-              );
-            } else {
-              this.aneVfgPrefetched.ready = true;
-            }
-          }
-        } else {
-          const mid = this.aneVfgMidpoint;
-          if (mid && !mid.consumed && mid.interpEpoch === job.vfgInterpEpoch && mid.aneEpoch === epoch) {
-            mid.aneReady = true;
-            this.armMidpointRaf();
-          } else if (
-            job.vfgInterpEpoch > this.aneVfgLastRealEpoch &&
-            (job.source === 'interp0' || job.source === 'interp1')
-          ) {
-            // Interp finished ANE before its paired real frame presented: hold ready flag for real.
-            this.aneVfgReadyInterp = {
-              interpEpoch: job.vfgInterpEpoch,
-              aneEpoch: epoch,
-              source: job.source,
-            };
-          }
-        }
-      } catch (err) {
-        if (this.aneVfgPrefetched?.seq === seq) this.aneVfgPrefetched = null;
-        if (!stale()) this.aneFallback(errorMessage(err));
-      } finally {
-        if (this.aneInFlight[d3Slot]?.seq === seq) {
-          this.aneInFlight[d3Slot] = null;
-        }
-        this.pumpAneVfg();
-      }
-    })();
-  }
-
-  /** Midpoint rAF presentation for hybrid VFG (GPU) + VSR (ANE). */
-  private onMidpointRafAne(rafTimestamp: DOMHighResTimeStamp, active: ActivePipeline, ane: SessionAneStage): void {
-    const mid = this.aneVfgMidpoint;
-    if (!mid || mid.consumed || mid.active !== active || mid.aneEpoch !== this.aneEpoch) return;
-
-    const now = Number.isFinite(rafTimestamp) ? rafTimestamp : this.services.now();
-    const displayDt = this.displayRefresh.intervalMs;
-    const earlyTolerance =
-      displayDt !== null && Number.isFinite(displayDt) && displayDt > 0
-        ? Math.max(MIDPOINT_EARLY_TOLERANCE_MS, 0.5 * displayDt)
-        : MIDPOINT_EARLY_TOLERANCE_MS;
-    if (now < mid.targetMidMs - earlyTolerance) {
-      this.armMidpointRaf();
-      return;
-    }
-    if (now > mid.targetMidMs + MIDPOINT_LATE_RATIO * mid.dtMs) {
-      mid.consumed = true;
-      this.aneVfgMidpoint = null;
-      if (!mid.aneReady) {
-        this.aneDrops++;
-        if (this.settings.qualityLock) this.degrader.record(now, { missedMidpoint: true }, false);
-      } else {
-        this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
-      }
-      this.pumpAneVfg();
-      return;
-    }
-    if (!mid.aneReady) {
-      if (now <= mid.targetMidMs + MIDPOINT_WAIT_RATIO * mid.dtMs) {
-        this.armMidpointRaf();
-      } else {
-        mid.consumed = true;
-        this.aneVfgMidpoint = null;
-        this.aneDrops++;
-        if (this.settings.qualityLock) this.degrader.record(now, { missedMidpoint: true }, false);
-        this.pumpAneVfg();
-      }
-      return;
-    }
-
-    mid.consumed = true;
-    this.aneVfgMidpoint = null;
-    this.presentAne(active, ane, mid.source, 1, true, mid.skipDeband);
-    this.pumpAneVfg();
   }
 
   /** Latches the WebGPU backend for this session only on hard ANE unavailability/runtime error. */
@@ -2653,292 +1995,335 @@ export class VideoSRSession implements VideoSessionHandle {
     queueMicrotask(() => this.retryStill());
   }
 
-  private encodeAndSubmitVfg(
-    frame: VideoFrame,
-    slotA: FrameSlot,
-    active: ActivePipeline,
-    now: number,
-    cadUpdate?: CadenceUpdate,
-  ): void {
-    const gpu = this.gpu as GpuContext;
-    const ring = this.ring as FrameRing;
-    const device = gpu.device;
-    const generation = this.gpuGeneration;
-    const presentationEpoch = (this.overlay as CanvasOverlay).presentationEpoch;
+  // ---- VFG timeline -----------------------------------------------------------------------
 
-    const isStill = this.video.paused || !cadUpdate;
-    const bypass: CadenceBypassReason = isStill
+  /** A slot for the next frame, or null while networks still read all others. */
+  private freeVfgSlot(active: ActivePipeline): VfgSlot | null {
+    const free = (slot: VfgSlot): boolean =>
+      this.vfgLast?.slot !== slot && this.aneInFlight[slot] === null &&
+      !this.vfgFrames.some((f) => f.slot === slot || f.prev === slot);
+    const slots = ([0, 1, 2] as const).slice(0, active.ane ? 3 : 2).filter(free);
+    const shown = (slot: VfgSlot): boolean => !this.vfgPictures.some((p) => p.slot === slot && !p.interpolated);
+    const slot = slots.find(shown) ?? slots[0];
+    if (slot === undefined) return null;
+    // A frame that has waited for two arrivals is late anyway.
+    this.vfgPictures = this.vfgPictures.filter((p) => p.interpolated || p.slot !== slot);
+    return slot;
+  }
+
+  /** Copies the frame into a slot, so the VideoFrame closes synchronously, and starts its networks. */
+  private ingestVfg(frame: VideoFrame, active: ActivePipeline, now: number, cadUpdate?: CadenceUpdate): void {
+    const device = (this.gpu as GpuContext).device;
+    const generation = this.gpuGeneration;
+    const still = this.video.paused || !cadUpdate;
+    const bypass: CadenceBypassReason = still
       ? 'unprimed'
       : this.cadence.evaluateBypass(this.video.playbackRate, this.displayRefresh.intervalMs);
-    const prevVfgStatus = this.vfgStatus;
+    const prevStatus = this.vfgStatus;
     this.vfgStatus = vfgStatusFromBypass(bypass, this.degrader.level);
-    if (this.vfgStatus === 'degraded' && prevVfgStatus !== 'degraded') {
-      this.stageVfgWindow.clear();
-    }
-    if (cadUpdate?.medianDtMs !== null && cadUpdate?.medianDtMs !== undefined) {
-      this.vfgLastDtMs = cadUpdate.medianDtMs;
-    }
+    if (this.vfgStatus === 'degraded' && prevStatus !== 'degraded') this.stageVfgWindow.clear();
+    const median = cadUpdate?.medianDtMs ?? null;
+    if (median !== null) this.vfgLastDtMs = median;
 
-    const hardBypass =
-      isStill ||
-      this.degrader.level === 2 ||
-      bypass === 'high-fps' ||
-      bypass === 'display-hz' ||
-      bypass === 'rate' ||
-      bypass === 'rebuffer' ||
-      bypass === 'gap' ||
-      cadUpdate?.resetLookahead === true;
-
-    const writtenPresentStages = this.presentStageIndices(active);
-    const presentOpts: ComposedPresentOptions = {
-      split: this.split,
-      timestampWrites: (stage) => slotA.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
-      blitTimestampWrites: !active.vsr && !active.trueHdr ? slotA.timestampWritesFor(STAGE_VFG) : undefined,
-    };
-
-    // Case 1: First frame (IDLE -> PRIMED_1) or bypassed / rebuffer / still frame:
-    // Ingest I_N to slot[0] and present slot[0] directly (zero blank startup, zero lookahead lag).
-    if (this.vfgPhase === 'idle' || hardBypass) {
-      const token = ++this.frameToken;
-      const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: now };
-      device.pushErrorScope('out-of-memory');
-      device.pushErrorScope('validation');
-      let submitted = false;
-      try {
-        const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
-        const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
-        const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-direct-slot0' });
-        this.sourceTimes[0] = now;
-        active.impl.encodeIngest!(encoder, external, 0);
-        active.impl.encodePresentSlot!(encoder, 0, view, presentOpts);
-        ring.encodeResolve(encoder, slotA, { writtenStages: writtenPresentStages });
-        const done = ring.submit(slotA, [encoder.finish()]);
-        submitted = true;
-        this.pendingStill = false;
-        if (active.firstToken === null) active.firstToken = token;
-        this.effectivePresentation.record(now);
-        this.vfgPrevSlot = 0;
-        this.vfgNextSlot = 1;
-        this.vfgInterpEpoch++;
-        this.vfgInterpReady = false;
-        this.vfgInterpConsumed = false;
-        const stayIdle =
-          isStill ||
-          this.degrader.level === 2 ||
-          bypass === 'high-fps' ||
-          bypass === 'display-hz' ||
-          bypass === 'rate';
-        this.vfgPhase = stayIdle ? 'idle' : 'primed';
-        done.then(
-          (timing) => this.onFrameDone(completion, generation, active, timing, false),
-          (err: unknown) => this.onFrameRejected(generation, err),
-        );
-      } finally {
-        if (!submitted) ring.abandon(slotA);
-        const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
-        scopes.then(
-          ([validation, memory]) => this.onFrameValidated(generation, completion, active, submitted, validation ?? memory),
-          () => undefined,
-        );
-      }
+    const last = this.vfgLast;
+    const single = still || last === null || this.degrader.level === 2 || cadUpdate?.resetLookahead === true ||
+      (bypass !== 'none' && bypass !== 'unprimed');
+    const gpuFlow = this.video.playbackRate >= this.vfgGpuFlowRate;
+    const slot = this.freeVfgSlot(active);
+    if (slot === null) {
+      this.aneDrops++;
+      // The flow network moves to the GPU before the quality goes down.
+      if (active.ane && !gpuFlow) {
+        if (++this.vfgFlowDrops >= VFG_FLOW_DROPS) this.vfgGpuFlowRate = this.video.playbackRate;
+      } else if (this.vfgStatus === 'active') this.degrader.record(now, { ringDrop: true }, this.hasActiveDebanding());
+      else this.checkAnePressure(now, true);
       return;
     }
+    this.vfgFlowDrops = Math.max(0, this.vfgFlowDrops - 1 / VFG_FLOW_DROP_FRAMES);
+    // rVFC times are rounded to refreshes (3:2 for 24 fps on 60 Hz) and may slip by one, media times are exact.
+    let at = now;
+    let dtMs = 0;
+    if (last) {
+      const elapsed = now - last.at;
+      const media = (frame.timestamp - last.mediaUs) / 1000 / this.video.playbackRate;
+      dtMs = media > 0 && Math.abs(elapsed - media) < media ? media : elapsed;
+      at = last.arrivedAt + dtMs;
+      at = Math.abs(now - at) < dtMs ? at + VFG_CLOCK_GAIN * (now - at) : now;
+    }
+    const item: VfgFrame = { slot, prev: single ? null : last.slot, arrivedAt: at, dtMs, immediate: single, ready: false };
+    this.sourceTimes[slot] = now;
+    this.vfgLast = { slot, arrivedAt: at, at: now, mediaUs: frame.timestamp };
 
-    // Case 2: Primed / Steady 1-frame lookahead:
-    // Submit A ingests I_N into slot[curr] AND presents slot[prev] (I_{N-1}) immediately.
-    // Submit B pre-computes VFG(slot[prev], slot[curr], t=0.5) -> interpTex with GPU shot-cut fallback.
-    const prevSlot = this.vfgPrevSlot;
-    const currSlot = this.vfgNextSlot;
-    const token = ++this.frameToken;
-    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false, realStartedAt: this.sourceTimes[prevSlot] };
-    device.pushErrorScope('out-of-memory');
+    const ane = active.impl.ane;
+    const network = !!ane && ane.needsNetwork();
+    const options: AneFrameOptions = {
+      prev: item.prev ?? undefined,
+      fps: median ? 1000 / median : undefined,
+      gpuFlow,
+      skipDeband: this.degrader.level === 1,
+    };
+    const fuse = network && typeof ane.encodeFoldPack === 'function';
     device.pushErrorScope('validation');
-    let submittedA = false;
     try {
       const external = device.importExternalTexture({ source: frame, colorSpace: 'srgb' });
-      const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
-      const encoderA = device.createCommandEncoder({ label: 'webgpu-vfg-present-real' });
-      this.sourceTimes[currSlot] = now;
-      active.impl.encodeIngest!(encoderA, external, currSlot);
-      active.impl.encodePresentSlot!(encoderA, prevSlot, view, presentOpts);
-      ring.encodeResolve(encoderA, slotA, { writtenStages: writtenPresentStages });
-      const doneA = ring.submit(slotA, [encoderA.finish()]);
-      submittedA = true;
-      this.pendingStill = false;
-      if (active.firstToken === null) active.firstToken = token;
-      this.effectivePresentation.record(now);
-      doneA.then(
-        (timing) => this.onFrameDone(completion, generation, active, timing, false),
-        (err: unknown) => this.onFrameRejected(generation, err),
-      );
+      const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-ingest' });
+      active.impl.encodeIngest!(encoder, external, slot);
+      if (fuse) ane.encodeFoldPack!(encoder, slot, slot, options);
+      device.queue.submit([encoder.finish()]);
     } finally {
-      if (!submittedA) ring.abandon(slotA);
-      const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
-      scopes.then(
-        ([validation, memory]) => this.onFrameValidated(generation, completion, active, submittedA, validation ?? memory),
-        () => undefined,
-      );
-    }
-
-    if (!submittedA) return;
-
-    // Submit B: async VFG midpoint synthesis (protected by its own ring slot; never delays Submit A).
-    const interpEpoch = ++this.vfgInterpEpoch;
-    this.vfgInterpReady = false;
-    this.vfgInterpConsumed = false;
-    const slotB = ring.acquire();
-    if (!slotB) {
-      this.degrader.record(now, { ringDrop: true }, this.hasActiveDebanding());
-      this.vfgPrevSlot = currSlot;
-      this.vfgNextSlot = prevSlot;
-      this.vfgPhase = 'steady';
-      return;
-    }
-
-    let submittedB = false;
-    device.pushErrorScope('out-of-memory');
-    device.pushErrorScope('validation');
-    try {
-      const encoderB = device.createCommandEncoder({ label: 'webgpu-vfg-interpolate' });
-      active.impl.encodeInterpolate!(encoderB, prevSlot, currSlot, {
-        t: 0.5,
-        shotCutDetection: this.settings.vfgShotCutDetection,
-        timestampWrites: slotB.timestampWritesFor(STAGE_VFG),
-      });
-      ring.encodeResolve(encoderB, slotB, {
-        writtenStages: [STAGE_VFG],
-        shotCutBuffer: active.impl.shotCutBuffer?.() ?? undefined,
-      });
-      const doneB = ring.submit(slotB, [encoderB.finish()]);
-      submittedB = true;
-      doneB.then(
-        (timing) => this.onInterpolateDone(generation, interpEpoch, timing),
-        (err: unknown) => this.onFrameRejected(generation, err),
-      );
-    } finally {
-      if (!submittedB) ring.abandon(slotB);
-      const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
-      scopes.then(
-        ([validation, memory]) => {
-          if (this.destroyed || generation !== this.gpuGeneration) return;
-          const err = validation ?? memory;
-          if (err) this.fail(new Error(`GPU error in VFG interpolate: ${err.message}`));
+      device.popErrorScope().then(
+        (err) => {
+          if (err && !this.destroyed && generation === this.gpuGeneration) {
+            this.fail(new Error(`GPU error in VFG ingest: ${err.message}`));
+          }
         },
         () => undefined,
       );
     }
-
-    this.vfgPrevSlot = currSlot;
-    this.vfgNextSlot = prevSlot;
-    this.vfgPhase = 'steady';
-    this.vfgLastDtMs = cadUpdate?.medianDtMs ?? 1000 / 30;
-    this.vfgTargetMidMs = now + this.vfgLastDtMs * 0.5;
-    this.armMidpointRaf();
+    this.pendingStill = false;
+    this.vfgFrames.push(item);
+    if (network) {
+      this.runVfgNetwork(active, ane, item, fuse);
+      if (this.vfgStatus !== 'active') this.checkAnePressure(now, false);
+    } else {
+      item.ready = true;
+      this.advanceVfg(active);
+    }
   }
 
-  private onInterpolateDone(generation: number, interpEpoch: number, timing: FrameTiming): void {
-    if (this.destroyed || generation !== this.gpuGeneration) return;
-    const vfgMs = timing.stageMs?.[STAGE_VFG] ?? timing.gpuTimeMs;
-    if (Number.isFinite(vfgMs) && vfgMs >= 0) this.stageVfgWindow.push(vfgMs);
+  private runVfgNetwork(active: ActivePipeline, ane: SessionAneStage, item: VfgFrame, preEncoded: boolean): void {
+    const generation = this.gpuGeneration;
+    const epoch = this.aneEpoch;
+    const seq = ++this.aneIssueSeq;
+    const { slot } = item;
+    const stale = (): boolean =>
+      this.destroyed || generation !== this.gpuGeneration || epoch !== this.aneEpoch || this.pipeline !== active || !this.canRender();
+    this.aneInFlight[slot] = { source: slot, d3Slot: slot, seq };
+    const startedAt = this.services.now();
+    void (async () => {
+      try {
+        await (preEncoded ? ane.runNetwork(slot, slot, true) : ane.runNetwork(slot, slot));
+        if (stale()) return;
+        this.recordAneDuration(startedAt);
+        item.ready = true;
+      } catch (err) {
+        if (!stale()) this.aneFallback(errorMessage(err));
+      } finally {
+        if (this.aneInFlight[slot]?.seq === seq) this.aneInFlight[slot] = null;
+        if (!stale()) this.advanceVfg(active);
+        this.retryStill();
+      }
+    })();
+  }
+
+  /** Submits the frames whose networks have finished, in arrival order, and queues their pictures. */
+  private advanceVfg(active: ActivePipeline): void {
+    while (this.vfgFrames[0]?.ready) {
+      // There is one midpoint texture, so the next warp waits until its picture is on the screen.
+      if (!this.vfgFrames[0].immediate && this.vfgPictures.some((p) => p.interpolated)) return;
+      const item = this.vfgFrames.shift()!;
+      const interpolate = item.prev !== null && this.vfgStatus === 'active' && !this.video.paused;
+      const synthesized = this.submitVfgFrame(active, item, interpolate);
+      if (item.immediate) {
+        this.vfgPictures.length = 0;
+        this.presentPicture(active, { slot: item.slot, interpolated: false, due: 0 });
+        continue;
+      }
+      // A slow start must not delay the pictures until all slots wait for the display.
+      const elapsed = this.services.now() - item.arrivedAt;
+      this.vfgDelayMs = Math.min(
+        Math.max(this.vfgDelayMs || item.dtMs, elapsed + item.dtMs / 2 + VFG_MARGIN_MS),
+        elapsed + 1.25 * item.dtMs,
+      );
+      const due = item.arrivedAt + this.vfgDelayMs;
+      if (synthesized && item.prev !== null) this.vfgPictures.push({ slot: item.prev, interpolated: true, due: due - item.dtMs / 2 });
+      this.vfgPictures.push({ slot: item.slot, interpolated: false, due });
+      this.armPictureRaf();
+    }
+  }
+
+  /** Enhances a frame and, if `interpolate`, warps the midpoint. Returns whether there is a midpoint. */
+  private submitVfgFrame(active: ActivePipeline, item: VfgFrame, interpolate: boolean): boolean {
+    const ring = this.ring as FrameRing;
+    const device = (this.gpu as GpuContext).device;
+    const generation = this.gpuGeneration;
+    const epoch = this.aneEpoch;
+    const slot = ring.acquire();
+    if (!slot) {
+      // The frame is enhanced when it is shown.
+      this.ringDrops++;
+      this.degrader.record(this.services.now(), { ringDrop: true }, this.hasActiveDebanding());
+      return false;
+    }
+    const stages: number[] = [];
+    const enhance: ComposedPresentOptions = {
+      skipDeband: this.degrader.level === 1,
+      timestampWrites: (stage) => {
+        const index = stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR;
+        stages.push(index);
+        return slot.timestampWritesFor(index);
+      },
+    };
+    let submitted = false;
+    device.pushErrorScope('out-of-memory');
+    device.pushErrorScope('validation');
+    try {
+      const encoder = device.createCommandEncoder({ label: 'webgpu-vfg-frame' });
+      if (interpolate) {
+        stages.push(STAGE_VFG);
+        active.impl.encodeInterpolate!(encoder, item.prev!, item.slot, {
+          t: 0.5,
+          shotCutDetection: this.settings.vfgShotCutDetection,
+          timestampWrites: slot.timestampWritesFor(STAGE_VFG),
+          enhance,
+        });
+      } else {
+        active.impl.encodeEnhance!(encoder, item.slot, enhance);
+      }
+      ring.encodeResolve(encoder, slot, {
+        writtenStages: stages,
+        shotCutBuffer: interpolate ? active.impl.shotCutBuffer?.() ?? undefined : undefined,
+      });
+      const done = ring.submit(slot, [encoder.finish()]);
+      submitted = true;
+      this.releaseUploads(active);
+      done.then(
+        (timing) => {
+          if (generation !== this.gpuGeneration || this.destroyed || this.pipeline !== active) return;
+          this.onVfgFrameDone(active, item, timing, interpolate, epoch === this.aneEpoch);
+        },
+        (err: unknown) => this.onFrameRejected(generation, err),
+      );
+    } catch (err) {
+      this.fail(err);
+      return false;
+    } finally {
+      if (!submitted) ring.abandon(slot);
+      Promise.all([device.popErrorScope(), device.popErrorScope()]).then(
+        ([validation, memory]) => {
+          if (this.destroyed || generation !== this.gpuGeneration) return;
+          const err = validation ?? memory;
+          if (err) this.fail(new Error(`GPU error in ${active.impl.id}: ${err.message}`));
+        },
+        () => undefined,
+      );
+    }
+    return interpolate;
+  }
+
+  private onVfgFrameDone(active: ActivePipeline, item: VfgFrame, timing: FrameTiming, interpolated: boolean, current: boolean): void {
+    const now = this.services.now();
+    if (timing.stageMs) {
+      if (interpolated) this.stageVfgWindow.push(timing.stageMs[STAGE_VFG] ?? 0);
+      if (active.vsr) this.stageVsrWindow.push(timing.stageMs[STAGE_VSR] ?? 0);
+      if (active.trueHdr) this.stageHdrWindow.push(timing.stageMs[STAGE_TRUEHDR] ?? 0);
+    } else if (interpolated) {
+      this.stageVfgWindow.push(timing.gpuTimeMs);
+    }
+    if (timing.stageMs || timing.timingSource === 'cpu') this.timing.recordSample(active.tier, timing.gpuTimeMs, timing.timingSource);
     if (timing.shotCut) {
       this.shotCuts++;
-      this.lastShotCutAtMs = this.services.now();
+      this.lastShotCutAtMs = now;
     }
-    if (interpEpoch === this.vfgInterpEpoch) {
-      this.vfgInterpReady = true;
+    if (current && !item.immediate) {
+      const needed = now - item.arrivedAt + item.dtMs / 2 + VFG_MARGIN_MS;
+      this.vfgDelayMs = needed > this.vfgDelayMs ? needed : this.vfgDelayMs + VFG_DELAY_DECAY * (needed - this.vfgDelayMs);
+    }
+    // The queue latency shows an overload, unlike GPU timestamps, which stretch at low clocks.
+    // Healthy frames also count at level 2 so that the cooldown can end.
+    if ((this.vfgStatus === 'active' || this.vfgStatus === 'degraded') && this.vfgLastDtMs > 0) {
+      this.degrader.record(now, { queueOverBudget: timing.latencyMs > 0.92 * this.vfgLastDtMs }, this.hasActiveDebanding());
+    }
+    this.reportTelemetry(false);
+  }
+
+  /** Hands the staging buffers that the submitted commands read back to the Neural Engine ring. */
+  private releaseUploads(active: ActivePipeline): void {
+    for (const slot of [0, 1, 2] as const) active.impl.ane?.presented?.(slot);
+  }
+
+  /** Accounts for a picture that a newer one overtook. */
+  private skipPicture(picture: VfgPicture, active: ActivePipeline): void {
+    if (active.ane) this.aneDrops++;
+    // Missed midpoints on the Neural Engine lower the quality only when the user locked the backend.
+    if (picture.interpolated && (!active.ane || this.settings.qualityLock)) {
+      this.degrader.record(this.services.now(), { missedMidpoint: true }, this.hasActiveDebanding());
     }
   }
 
-  private readonly onMidpointRaf = (rafTimestamp: DOMHighResTimeStamp): void => {
+  /** Shows the newest picture that is due at this refresh. */
+  private readonly onPictureRaf = (rafTimestamp: DOMHighResTimeStamp): void => {
     this.rafHandle = null;
-    if (!this.canRender() || this.video.paused || this.services.isDocumentHidden()) return;
     const active = this.pipeline;
-    if (!active || !active.vfg || this.vfgStatus !== 'active') return;
-    if (active.ane && active.impl.ane) {
-      this.onMidpointRafAne(rafTimestamp, active, active.impl.ane);
-      return;
-    }
-    if (this.vfgInterpConsumed) return;
-
+    if (!this.canRender() || this.video.paused || this.services.isDocumentHidden() || !active?.vfg) return;
     const now = Number.isFinite(rafTimestamp) ? rafTimestamp : this.services.now();
-    // Pick the nearest vsync to vfgTargetMidMs (prevents 3:2 pulldown on 60 Hz from skipping
-    // the +16.7 ms vsync and colliding with the next real frame at +33.3 ms).
-    const displayDt = this.displayRefresh.intervalMs;
-    const earlyTolerance =
-      displayDt !== null && Number.isFinite(displayDt) && displayDt > 0
-        ? Math.max(MIDPOINT_EARLY_TOLERANCE_MS, 0.5 * displayDt)
-        : MIDPOINT_EARLY_TOLERANCE_MS;
-    if (now < this.vfgTargetMidMs - earlyTolerance) {
-      this.armMidpointRaf();
-      return;
+    const refresh = this.displayRefresh.intervalMs ?? 0;
+    // The nearest refresh, so that a 60 Hz display does not show a midpoint together with the next frame.
+    const slack = Math.max(MIDPOINT_EARLY_TOLERANCE_MS, Number.isFinite(refresh) ? 0.5 * refresh : 0);
+    let picture: VfgPicture | undefined;
+    // A picture is skipped only if the next one is late too. With one limit for both, jitter would
+    // cause series of skips while the video and the display run in phase.
+    while (this.vfgPictures.length > 0 && this.vfgPictures[0]!.due <= now + (picture ? -slack : slack)) {
+      if (picture) this.skipPicture(picture, active);
+      picture = this.vfgPictures.shift();
     }
-    if (now > this.vfgTargetMidMs + MIDPOINT_LATE_RATIO * this.vfgLastDtMs) {
-      this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
-      return;
+    // That rule can leave every picture a refresh late after a stall. One skip ends it.
+    this.vfgLate = picture && now - picture.due > slack ? this.vfgLate + 1 : picture ? 0 : this.vfgLate;
+    if (this.vfgLate >= VFG_LATE_PICTURES && picture?.interpolated && this.vfgPictures[0] && this.vfgPictures[0].due <= now + slack) {
+      picture = this.vfgPictures.shift();
+      this.vfgLate = 0;
     }
-    if (!this.vfgInterpReady) {
-      if (now <= this.vfgTargetMidMs + MIDPOINT_WAIT_RATIO * this.vfgLastDtMs) {
-        this.armMidpointRaf();
-      } else {
-        this.degrader.record(now, { missedMidpoint: true }, this.hasActiveDebanding());
-      }
-      return;
-    }
+    if (picture) this.presentPicture(active, picture);
+    if (this.vfgPictures.length > 0) this.armPictureRaf();
+    this.advanceVfg(active);
+  };
 
-    // Submit C: present pre-computed interpTex (I_{N-0.5}) at midpoint vsync.
-    this.vfgInterpConsumed = true;
+  private presentPicture(active: ActivePipeline, picture: VfgPicture): void {
     const ring = this.ring as FrameRing;
-    const slotC = ring.acquire();
-    if (!slotC) {
+    const now = this.services.now();
+    const slot = ring.acquire();
+    if (!slot) {
       this.ringDrops++;
       this.degrader.record(now, { ringDrop: true }, this.hasActiveDebanding());
       return;
     }
-
-    const gpu = this.gpu as GpuContext;
-    const device = gpu.device;
+    const device = (this.gpu as GpuContext).device;
     const generation = this.gpuGeneration;
-    const presentationEpoch = (this.overlay as CanvasOverlay).presentationEpoch;
     const token = ++this.frameToken;
-    const completion: CompletedFrame = { token, presentationEpoch, validated: false, presented: false };
-    const writtenStages = this.presentStageIndices(active);
+    const completion: CompletedFrame = {
+      token, presentationEpoch: (this.overlay as CanvasOverlay).presentationEpoch, validated: false, presented: false,
+      realStartedAt: picture.interpolated ? undefined : this.sourceTimes[picture.slot],
+    };
     device.pushErrorScope('out-of-memory');
     device.pushErrorScope('validation');
     let submitted = false;
     try {
-      const view = (this.canvasContext as GPUCanvasContext).getCurrentTexture().createView();
-      const encoderC = device.createCommandEncoder({ label: 'webgpu-vfg-present-interp' });
-      active.impl.encodePresentInterp!(encoderC, view, {
-        split: this.split,
-        skipDeband: this.degrader.level === 1,
-        timestampWrites: (stage) => slotC.timestampWritesFor(stage === 'vsr' ? STAGE_VSR : STAGE_TRUEHDR),
-        blitTimestampWrites: !active.vsr && !active.trueHdr ? slotC.timestampWritesFor(STAGE_VFG) : undefined,
+      const canvas = (this.canvasContext as GPUCanvasContext).getCurrentTexture();
+      const encoder = device.createCommandEncoder({
+        label: picture.interpolated ? 'webgpu-vfg-present-interp' : 'webgpu-vfg-present-real',
       });
-      ring.encodeResolve(encoderC, slotC, { writtenStages });
-      const doneC = ring.submit(slotC, [encoderC.finish()]);
+      const opts: ComposedPresentOptions = { split: this.split, skipDeband: this.degrader.level === 1 };
+      if (picture.interpolated) active.impl.encodePresentInterp!(encoder, canvas, opts, picture.slot);
+      else active.impl.encodePresentSlot!(encoder, picture.slot, canvas, opts);
+      ring.encodeResolve(encoder, slot, { writtenStages: [] });
+      const done = ring.submit(slot, [encoder.finish()]);
       submitted = true;
-      if (active.firstToken === null) active.firstToken = token;
+      this.releaseUploads(active);
+      active.firstToken ??= token;
       this.effectivePresentation.record(now);
-      doneC.then(
-        (timing) => this.onFrameDone(completion, generation, active, timing, true),
+      done.then(
+        (timing) => this.onFrameDone(completion, generation, active, timing, picture.interpolated),
         (err: unknown) => this.onFrameRejected(generation, err),
       );
+    } catch (err) {
+      this.fail(err);
     } finally {
-      if (!submitted) ring.abandon(slotC);
-      const scopes = Promise.all([device.popErrorScope(), device.popErrorScope()]);
-      scopes.then(
+      if (!submitted) ring.abandon(slot);
+      Promise.all([device.popErrorScope(), device.popErrorScope()]).then(
         ([validation, memory]) => this.onFrameValidated(generation, completion, active, submitted, validation ?? memory),
         () => undefined,
       );
     }
-  };
-
-  private presentStageIndices(active: ActivePipeline): number[] {
-    const stages: number[] = [];
-    if (active.vsr) stages.push(STAGE_VSR);
-    if (active.trueHdr) stages.push(STAGE_TRUEHDR);
-    if (stages.length === 0) stages.push(STAGE_VFG);
-    return stages;
   }
 
   private onFrameValidated(
@@ -3003,27 +2388,15 @@ export class VideoSRSession implements VideoSessionHandle {
     if (!active.latestCompleted || token > active.latestCompleted.token) active.latestCompleted = completion;
     this.presentCompleted(active);
 
-    // Record per-stage GPU durations if timestamped
-    if (timing.stageMs) {
-      if (active.vsr && timing.stageMs[STAGE_VSR] !== undefined) this.stageVsrWindow.push(timing.stageMs[STAGE_VSR]);
-      if (active.trueHdr && timing.stageMs[STAGE_TRUEHDR] !== undefined) this.stageHdrWindow.push(timing.stageMs[STAGE_TRUEHDR]);
-    } else if (active.vsr && !active.trueHdr && !active.vfg) {
-      this.stageVsrWindow.push(timing.gpuTimeMs);
-    } else if (!active.vsr && active.trueHdr && !active.vfg) {
-      this.stageHdrWindow.push(timing.gpuTimeMs);
-    }
-
-    const totalMs =
-      timing.gpuTimeMs + (isInterpolated && this.stageVfgWindow.length > 0 ? this.stageVfgWindow.mean : 0);
-    this.timing.recordSample(active.tier, totalMs, timing.timingSource);
-
-    // Adaptive degradation checks real queue latency (never raw DVFS-stretched GPU timestamps!).
-    // Also record healthy real-frame outcomes while in Level 2 ('degraded') so cooldown recovery
-    // can step back down once overload clears.
-    if (active.vfg && (this.vfgStatus === 'active' || this.vfgStatus === 'degraded') && this.vfgLastDtMs > 0) {
-      const halfBudget = this.vfgLastDtMs * 0.5;
-      const queueOverBudget = timing.latencyMs > 0.92 * halfBudget;
-      this.degrader.record(this.services.now(), { queueOverBudget }, this.hasActiveDebanding());
+    // With VFG on this is a copy to the canvas. onVfgFrameDone() has the timing of the frame itself.
+    if (!active.vfg) {
+      if (timing.stageMs) {
+        if (active.vsr && timing.stageMs[STAGE_VSR] !== undefined) this.stageVsrWindow.push(timing.stageMs[STAGE_VSR]);
+        if (active.trueHdr && timing.stageMs[STAGE_TRUEHDR] !== undefined) this.stageHdrWindow.push(timing.stageMs[STAGE_TRUEHDR]);
+      } else if (active.vsr !== active.trueHdr) {
+        (active.vsr ? this.stageVsrWindow : this.stageHdrWindow).push(timing.gpuTimeMs);
+      }
+      this.timing.recordSample(active.tier, timing.gpuTimeMs, timing.timingSource);
     }
 
     this.sweepRetiredRings();
@@ -3146,6 +2519,7 @@ export class VideoSRSession implements VideoSessionHandle {
       return;
     }
     this.pipeline = { ...spec, impl, validated: false, firstToken: null, latestCompleted: null };
+    this.vfgGpuFlowRate = Infinity;
     this.syncRingCapacity(spec.vfg);
     this.pipelineInits++;
     // In-flight frames retain the previous pipeline's GPU resources until they complete.
@@ -3229,6 +2603,7 @@ export class VideoSRSession implements VideoSessionHandle {
       if (timings) {
         result.mapMs = round(timings.mapMs, 3);
         result.webnnMs = round(timings.webnnMs, 3);
+        if (p.vfg) result.aneFlow = timings.flow === true;
         result.aneExecution = aneExecution(timings.devices, !!timings.native, timings.samples ?? 0,
           timings.lowerQuartileMs ?? 0, result.aneDepth ?? 1, result.inputWidth * result.inputHeight);
       }

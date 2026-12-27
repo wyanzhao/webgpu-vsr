@@ -1,5 +1,5 @@
 // Hold-to-compare. Only write the left half. The right side retains the normal
-// pipeline output, including all HDR headroom. Both sides use the same time sample.
+// pipeline output, including all HDR headroom. For a midpoint, the left half is the preceding frame.
 #if EXTERNAL
 @group(0) @binding(0) var src: texture_external;
 #else

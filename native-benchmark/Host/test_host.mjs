@@ -8,14 +8,15 @@ import { connect } from 'node:net';
 import { fileURLToPath } from 'node:url';
 
 const root = new URL('../..', import.meta.url);
-const model = 'streaming-low';
-// 432 columns are 864 bytes, which an IOSurface pads. 320 columns are contiguous.
-const sizes = [[320, 192], [432, 240]];
-const digest = JSON.parse(readFileSync(new URL(`extension/public/weights/${model}_manifest.json`, root))).bundle_sha256;
+const HEADER = 256;
+const digest = file => JSON.parse(readFileSync(new URL(`extension/public/weights/${file}.json`, root))).bundle_sha256;
+const vsr = (width, height) => ({ model: 'streaming-low', width, height, digest: digest('streaming-low_manifest') });
+const flow = { model: 'flow', width: 640, height: 368, digest: digest('vfg-small') };
+const deband = { model: 'deband', width: 960, height: 544, digest: digest('truehdr-deband') };
 
-async function launch(path, width, height, chunk) {
+async function launch(path, parts, chunk) {
   const child = spawn(path, [], { stdio: ['pipe', 'pipe', 'inherit'] });
-  const body = Buffer.from(JSON.stringify({ model, width, height, digest, chunk }));
+  const body = Buffer.from(JSON.stringify({ parts, chunk }));
   const size = Buffer.alloc(4);
   size.writeUInt32LE(body.length);
   child.stdin.write(Buffer.concat([size, body]));
@@ -23,7 +24,8 @@ async function launch(path, width, height, chunk) {
     child.stdout.once('data', d => resolve(JSON.parse(d.subarray(4))));
     child.once('exit', () => reject(Error('host exited')));
   });
-  assert.ok(reply.port, reply.error);
+  if (reply.error) return reply;
+  for (const part of reply.parts) if (part) assert.ok(part.pop() > 0);
   return { ...reply, stop: () => child.stdin.end(), exited: new Promise(r => child.once('exit', r)) };
 }
 
@@ -92,19 +94,26 @@ class Client {
 }
 const refused = client => assert.rejects(client.message(), /closed/);
 
+/** One frame message with `flags` for its parts and deterministic tensors that differ by seed. */
+function message(bytes, flags, seed) {
+  const x = Buffer.alloc(HEADER + bytes);
+  for (let i = HEADER; i < x.length; i++) x[i] = Math.imul(i, 2654435761 * seed) >>> 27;
+  flags.forEach((on, i) => { x[i] = on; });
+  return x;
+}
+
 async function check(path, width, height, reference) {
-  const host = await launch(path, width, height);
-  const inputs = [1, 2, 3].map(seed => {
-    const x = new Uint16Array(width * height * 12);
-    for (let i = 0; i < x.length; i++) x[i] = 0x3000 + ((i * 2654435761 * seed) >>> 21);
-    return Buffer.from(x.buffer);
-  });
+  const parts = [vsr(width, height)];
+  const host = await launch(path, parts);
+  assert.deepEqual(host.parts, [[width, height]]);
+  const plane = width * height / 4;
+  const inputs = [1, 2, 3].map(seed => message(plane * 6, [1], seed));
   const clients = await Promise.all(inputs.map(() => new Client(host.port).ready(host.token)));
   const [client] = clients;
 
   const expected = [];
   for (const x of inputs) expected.push(await client.run(x));
-  for (const y of expected) assert.equal(y.length, width * height * 32);
+  for (const y of expected) assert.equal(y.length, plane * 24);
   assert.ok(!expected[0].equals(expected[1]) && !expected[1].equals(expected[2]));
 
   // Concurrent connections never see each other's tensors.
@@ -130,6 +139,7 @@ async function check(path, width, height, reference) {
     frame(inputs[0].subarray(2)),
     frame(Buffer.concat([inputs[0], Buffer.alloc(2)])),
     frame(inputs[0], { opcode: 0 }),
+    frame(message(plane * 6, [0], 1)),
   ]) {
     const c = await new Client(host.port).ready(host.token);
     c.socket.write(bad);
@@ -148,13 +158,13 @@ async function check(path, width, height, reference) {
 
   // A requested message size divides the output, also inside a padded row.
   const limit = 65_538;
-  const divided = await launch(path, width, height, limit);
-  const parts = await new Client(divided.port).ready(divided.token);
+  const divided = await launch(path, parts, limit);
+  const pieces = await new Client(divided.port).ready(divided.token);
   for (const i of [0, 1]) {
-    parts.socket.write(frame(inputs[i]));
+    pieces.socket.write(frame(inputs[i]));
     const got = [];
     for (let left = expected[i].length; left > 0; left -= got.at(-1).length) {
-      got.push((await parts.message()).payload);
+      got.push((await pieces.message()).payload);
       assert.equal(got.at(-1).length, Math.min(left, limit));
     }
     assert.ok(Buffer.concat(got).equals(expected[i]), 'divided output differs');
@@ -163,7 +173,7 @@ async function check(path, width, height, reference) {
   await divided.exited;
 
   if (reference) {
-    const other = await launch(reference, width, height);
+    const other = await launch(reference, parts);
     const c = await new Client(other.port).ready(other.token);
     for (const [i, x] of inputs.entries()) assert.ok((await c.run(x)).equals(expected[i]), 'output differs from the reference host');
     c.socket.destroy();
@@ -175,8 +185,46 @@ async function check(path, width, height, reference) {
   console.log(`${width}x${height} ok${reference ? ', matches the reference' : ''}`);
 }
 
+/** Networks of one frame run in order, and only those the frame asks for. */
+async function checkParts(path) {
+  const host = await launch(path, [vsr(600, 330), flow, deband]);
+  // The source is padded up to the smallest network that contains it.
+  assert.deepEqual(host.parts.slice(1), [[640, 368], [960, 544]]);
+  const [w, h] = host.parts[0];
+  assert.ok(w >= 600 && h >= 330 && w * h <= 640 * 384);
+  const sizes = [w * h / 4 * 24, 160 * 92 * 12 * 2, 960 * 544 * 2];
+  const bytes = w * h / 4 * 6 + 640 * 368 * 6 + 160 * 92 * 6 + 480 * 272 * 12;
+  const client = await new Client(host.port).ready(host.token);
+  const run = async flags => {
+    client.socket.write(frame(message(bytes, flags, 1)));
+    const out = [];
+    for (const [i, on] of flags.entries()) if (on) {
+      out[i] = (await client.message()).payload;
+      assert.equal(out[i].length, sizes[i]);
+    }
+    return out;
+  };
+  const all = await run([1, 1, 1]);
+  assert.ok((await run([1, 0, 0]))[0].equals(all[0]));
+  assert.ok((await run([1, 0, 1]))[2].equals(all[2]));
+  assert.ok((await run([1, 1, 0]))[1].equals(all[1]));
+  host.stop();
+  await host.exited;
+
+  // Only the first network is required.
+  const partial = await launch(path, [vsr(640, 360), { ...flow, width: 16 }]);
+  assert.equal(partial.parts[1], null);
+  partial.stop();
+  await partial.exited;
+  assert.equal((await launch(path, [vsr(4096, 4096)])).error, 'model not installed');
+  assert.equal((await launch(path, [{ ...vsr(640, 360), model: '../x' }])).error, 'bad configuration');
+  console.log('several networks ok');
+}
+
 const at = process.argv.indexOf('--reference');
 const reference = at > 0 ? process.argv[at + 1] : undefined;
 const path = process.env.VSR_HOST ?? fileURLToPath(new URL('native-benchmark/build/host/metal-vsr-host', root));
-await Promise.all(sizes.map(([w, h]) => check(path, w, h, reference)));
+// 432 columns are padded by an IOSurface, 320 are contiguous.
+await Promise.all([check(path, 640, 384, reference), check(path, 864, 480, reference)]);
+await checkParts(path);
 process.exit(0);

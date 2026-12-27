@@ -75,9 +75,11 @@ $(BUILD)/host/metal-vsr-host: Host/main.swift
 	@mkdir -p $(BUILD)/host
 	$(SWIFTC) -O -swift-version 5 $< -o $@ -framework CoreML
 
-host-models: $(SPECS)
-	$(COREML_PY) tools/export_host.py
+# ARGS selects a subset, for example ARGS="--sizes 1920x1080 --models streaming-medium".
+host-models:
+	$(COREML_PY) tools/export_host.py $(ARGS)
 
-# Wire protocol and tensor checks on the built host. Needs the 640x360 Streaming Low model.
+# Wire protocol and tensor checks on the built host. Needs Streaming Low at 640x360 and 854x480 and
+# the flow and debander networks.
 host-test: host
 	node Host/test_host.mjs

@@ -823,7 +823,7 @@ async function runComposed(args: RunComposedArgs) {
     document.body.appendChild(canvas);
     const gctx = canvas.getContext('webgpu');
     if (!gctx) throw new Error('no webgpu canvas context');
-    const cfg = configureCanvas(gctx, ctx, pipe.canvasMode(), GPUTextureUsage.COPY_SRC);
+    const cfg = configureCanvas(gctx, ctx, pipe.canvasMode(), GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST);
     const prevTex = uploadRgba16fTexture(device, fromBase64(args.prevF16), args.width, args.height);
     const currTex = args.vfg
       ? uploadRgba16fTexture(device, fromBase64(args.currF16 ?? args.prevF16), args.width, args.height)
@@ -856,8 +856,8 @@ async function runComposed(args: RunComposedArgs) {
       const enc1 = device.createCommandEncoder();
       pipe.encodeIngestTexture2d(enc1, prevTex.createView(), 0);
       pipe.encodeIngestTexture2d(enc1, currTex!.createView(), 1);
-      pipe.encodeInterpolate(enc1, 0, 1, { t: args.t });
-      pipe.encodePresentInterp(enc1, interpTex.createView(), { skipDeband: args.skipDeband });
+      pipe.encodeInterpolate(enc1, 0, 1, { t: args.t, enhance: { skipDeband: args.skipDeband } });
+      pipe.encodePresentInterp(enc1, interpTex);
       device.queue.submit([enc1.finish()]);
       const interpBytes = await readCanvas(interpTex);
       const scBuf = pipe.shotCutBuffer()!;
@@ -867,7 +867,7 @@ async function runComposed(args: RunComposedArgs) {
 
       const slotTex = gctx.getCurrentTexture();
       const enc2 = device.createCommandEncoder();
-      pipe.encodePresentSlot(enc2, 1, slotTex.createView(), { skipDeband: args.skipDeband });
+      pipe.encodePresentSlot(enc2, 1, slotTex, { skipDeband: args.skipDeband });
       device.queue.submit([enc2.finish()]);
       const slotBytes = await readCanvas(slotTex);
 
@@ -904,7 +904,6 @@ export interface BenchSuiteCaseArgs {
   vfg?: boolean;
   vsrModel?: ModelId;
   vsrFastFp16?: boolean;
-  skipDebandOnInterp?: boolean;
 }
 
 /**
@@ -1095,7 +1094,7 @@ async function benchSuiteCase(args: BenchSuiteCaseArgs) {
   canvas.height = args.outHeight;
   document.body.appendChild(canvas);
   const gctx = canvas.getContext('webgpu')!;
-  const cfg = configureCanvas(gctx, ctx, pipe.canvasMode());
+  const cfg = configureCanvas(gctx, ctx, pipe.canvasMode(), GPUTextureUsage.COPY_DST);
   await pipe.initialize(ctx, args.width, args.height, args.outWidth, args.outHeight);
 
   const ring = new FrameRing(device, ctx.hasTimestamps, { stageCount: 3, shotCutReadback: vfg });
@@ -1173,7 +1172,7 @@ async function benchSuiteCase(args: BenchSuiteCaseArgs) {
           const ext = device.importExternalTexture({ source: frame });
           const enc = device.createCommandEncoder();
           pipe.encodeIngest(enc, ext, curSlot);
-          pipe.encodePresentSlot(enc, curSlot, gctx.getCurrentTexture().createView(), {
+          pipe.encodePresentSlot(enc, curSlot, gctx.getCurrentTexture(), {
             timestampWrites: tsFor,
             blitTimestampWrites: !vsr && !trueHdr ? (writtenStages.push(1), slot.timestampWritesFor(1)) : undefined,
           });
@@ -1205,9 +1204,8 @@ async function benchSuiteCase(args: BenchSuiteCaseArgs) {
           t: 0.5,
           timestampWrites: slot.timestampWritesFor(0),
         });
-        pipe.encodePresentInterp(enc, gctx.getCurrentTexture().createView(), {
-          skipDeband: args.skipDebandOnInterp ?? false,
-          timestampWrites: tsFor,
+        // Both frames were enhanced when they were presented, so only VFG runs here.
+        pipe.encodePresentInterp(enc, gctx.getCurrentTexture(), {
           blitTimestampWrites: !vsr && !trueHdr ? (writtenStages.push(1), slot.timestampWritesFor(1)) : undefined,
         });
         ring.encodeResolve(enc, slot, {
@@ -1218,11 +1216,7 @@ async function benchSuiteCase(args: BenchSuiteCaseArgs) {
           if (f >= args.warmup) {
             times.push(r.gpuTimeMs);
             interpTimes.push(r.gpuTimeMs);
-            if (r.stageMs) {
-              stageVfg.push(r.stageMs[0]!);
-              if (vsr) stageVsr.push(r.stageMs[1]!);
-              if (trueHdr) stageTrueHdr.push(r.stageMs[2]!);
-            }
+            if (r.stageMs) stageVfg.push(r.stageMs[0]!);
             sources.add(r.timingSource);
           }
         });

@@ -232,6 +232,8 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       expect(vf.maxOpen).toBe(0);
       expect(errors).toEqual([]);
     } finally {
+      // Quitting during playback can leave Chrome's crash handler running, and close() waits for it.
+      for (const open of context.pages()) await open.close();
       await context.close();
       rmSync(dir, { recursive: true, force: true });
     }

@@ -40,7 +40,9 @@ import {
 import {
   buildIngestBlitShader,
   ComposedPipeline,
+  type AneFrameOptions,
   type AnePipeSlot,
+  type VfgSlot,
   type AneSourceSlot,
   type ComposedPipelineConfig,
 } from '../../src/pipeline/composed_pipeline';
@@ -720,161 +722,81 @@ describe('ComposedPipeline ANE mode on Dawn/Metal', () => {
     srcTex.destroy();
   }, 60000);
 
-  it('runs hybrid VFG (GPU) + VSR (ANE) + TrueHDR (GPU) with dual interp/d3 isolation', async () => {
-    const [inW, inH, outW, outH] = [64, 36, 128, 72];
-    const src0 = makeSceneTexture(ctx.device, inW, inH);
-    const src1 = makeSceneTexture(ctx.device, inW, inH);
-    const k0 = MODEL_CHANNELS.low[0]!;
+  const usage = () => GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC | GPUTextureUsage.COPY_DST;
 
-    // Build exact GPU VSR + VFG + TrueHDR reference and hybrid ANE pipeline.
+  it('matches the GPU frame and midpoint with VSR on the ANE ring, enhancing each frame once', async () => {
+    const [inW, inH, outW, outH] = [64, 36, 128, 72];
+    const sources = [makeSceneTexture(ctx.device, inW, inH), makeSceneTexture(ctx.device, inW, inH)];
+    const k0 = MODEL_CHANNELS.low[0]!;
     const baseCfg: ComposedPipelineConfig = {
-      vsr: true,
-      trueHdr: true,
-      vfg: true,
-      vsrModel: 'low',
-      vsrSharpness: 0.5,
-      vsrWeights: bundleLow,
-      trueHdrWeights: trueHdrBundle,
-      trueHdrNetSizeOverride: { netW: 32, netH: 16 },
-      vfgWeights: vfgBundle,
-      vfgTargetHeight: 0,
+      vsr: true, trueHdr: true, vfg: true, vsrModel: 'low', vsrSharpness: 0.5, vsrWeights: bundleLow,
+      trueHdrWeights: trueHdrBundle, trueHdrNetSizeOverride: { netW: 32, netH: 16 }, vfgWeights: vfgBundle, vfgTargetHeight: 0,
     };
+    const present = async (pipe: ComposedPipeline): Promise<Uint8Array[]> => {
+      const out = [0, 1].map(() => ctx.device.createTexture({ size: [outW, outH], format: 'rgba16float', usage: usage() }));
+      const enc = ctx.device.createCommandEncoder();
+      pipe.encodeInterpolate(enc, 0, 1, { t: 0.5 });
+      pipe.encodePresentInterp(enc, out[0]!);
+      pipe.encodePresentSlot(enc, 1, out[1]!);
+      ctx.device.queue.submit([enc.finish()]);
+      const bytes = await Promise.all(out.map((t) => readTextureBytes(ctx.device, t, outW, outH, 8)));
+      out.forEach((t) => t.destroy());
+      return bytes;
+    };
+    const ingest = (pipe: ComposedPipeline): void => {
+      const enc = ctx.device.createCommandEncoder();
+      sources.forEach((t, i) => pipe.encodeIngestTexture2d(enc, t.createView(), i as 0 | 1));
+      ctx.device.queue.submit([enc.finish()]);
+    };
+
     const gpuPipe = new ComposedPipeline(baseCfg);
     await gpuPipe.initialize(ctx, inW, inH, outW, outH);
+    ingest(gpuPipe);
+    const expected = await present(gpuPipe);
 
-    // Run VFG on GPU to get the exact interpolated texture, then capture exact d3 for real and interp.
-    const encRefVfg = ctx.device.createCommandEncoder();
-    gpuPipe.encodeIngestTexture2d(encRefVfg, src0.createView(), 0);
-    gpuPipe.encodeIngestTexture2d(encRefVfg, src1.createView(), 1);
-    gpuPipe.encodeInterpolate(encRefVfg, 0, 1, { t: 0.5 });
-    const gpuRealOut = ctx.device.createTexture({
-      size: [outW, outH],
-      format: 'rgba16float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    const gpuInterpOut = ctx.device.createTexture({
-      size: [outW, outH],
-      format: 'rgba16float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    gpuPipe.encodePresentSlot(encRefVfg, 0, gpuRealOut.createView());
-    gpuPipe.encodePresentInterp(encRefVfg, gpuInterpOut.createView());
-    ctx.device.queue.submit([encRefVfg.finish()]);
-    await ctx.device.queue.onSubmittedWorkDone();
-
-    // Capture exact d3 for slot0 and interpTex via VsrPipeline stopAfter='tb3B'.
     const captureD3 = async (view: GPUTextureView): Promise<Uint16Array> => {
       const refVsr = new VsrPipeline({
-        model: 'low',
-        storageFormat: ctx.storageFormat,
-        weights: bundleLow,
-        source: 'texture2d',
-        output: 'canvas',
-        sharpness: 0.5,
+        model: 'low', storageFormat: ctx.storageFormat, weights: bundleLow, source: 'texture2d', output: 'canvas', sharpness: 0.5,
       });
       await refVsr.initialize(ctx.device, inW, inH, outW, outH);
       const plan = refVsr.memoryPlan!;
-      const { width: w0, height: h0 } = plan.levels[0]!;
+      const plane = plan.levels[0]!.width * plan.levels[0]!.height;
       const stride = plan.catStride[0]!;
       const dummy = ctx.device.createTexture({ size: [outW, outH], format: ctx.storageFormat, usage: GPUTextureUsage.STORAGE_BINDING });
       const enc = ctx.device.createCommandEncoder();
       refVsr.encodeFrame(enc, { kind: 'texture2d', view }, { kind: 'canvas', view: dummy.createView() }, undefined, 'tb3B');
       ctx.device.queue.submit([enc.finish()]);
-      await ctx.device.queue.onSubmittedWorkDone();
       const cat0 = await readGpuBuffer(ctx.device, refVsr.activationBuffer('cat0')!);
-      const out = new Uint16Array(k0 * w0 * h0);
-      const plane = w0 * h0;
-      for (let px = 0; px < plane; px++) {
-        for (let c = 0; c < k0; c++) out[c * plane + px] = cat0[px * stride + c]!;
-      }
+      const out = new Uint16Array(k0 * plane);
+      for (let px = 0; px < plane; px++) for (let c = 0; c < k0; c++) out[c * plane + px] = cat0[px * stride + c]!;
       refVsr.destroy();
       dummy.destroy();
       return out;
     };
-    const exactRealD3 = await captureD3(gpuPipe.slotTexture(0)!.createView());
-    const exactInterpD3 = await captureD3(gpuPipe.interpTexture(0)!.createView());
-
-    // Hybrid ANE pipeline: returns exactRealD3 on calls 1 & 3, exactInterpD3 on call 2.
-    let runCall = 0;
+    const exact = [await captureD3(gpuPipe.slotTexture(0)!.createView()), await captureD3(gpuPipe.slotTexture(1)!.createView())];
     const anePipe = new ComposedPipeline({
       ...baseCfg,
       aneNetwork: async (_bundle, level0): Promise<AneNetwork> => ({
-        level0,
-        outputChannels: k0,
-        run: async () => {
-          runCall++;
-          if (runCall === 2) return exactInterpD3.slice().buffer;
-          if (runCall === 3) return new Uint16Array(exactRealD3.length).fill(0x3c00).buffer; // distinct d3 for slot1
-          return exactRealD3.slice().buffer;
-        },
-        destroy: () => undefined,
+        level0, outputChannels: k0, run: async (_x0, slot = 0) => exact[slot]!.slice().buffer, destroy: () => undefined,
       }),
     });
-    expect(anePipe.aneMode).toBe(true);
-    expect(anePipe.features).toEqual({ vsr: true, trueHdr: true, vfg: true });
     await anePipe.initialize(ctx, inW, inH, outW, outH);
-
-    // Reuses VFG slots (no redundant aneSrcTextures), allocates dual interp textures.
     const labels = anePipe.memoryBreakdown().map((m) => m.label);
-    expect(labels).toContain('composed-vfg-slot0');
-    expect(labels).toContain('composed-vfg-interp');
-    expect(labels).toContain('composed-vfg-interp1');
-    expect(labels).toContain('composed-ane-staging');
+    for (const label of ['composed-vfg-slot2', 'composed-final2', 'composed-vfg-interp', 'composed-ane-staging']) expect(labels).toContain(label);
     expect(labels).not.toContain('composed-ane-src0');
 
-    // Ingest both frames and run VFG into interp0 (and interp1 to test dual-slot isolation).
-    const encVfg = ctx.device.createCommandEncoder();
-    anePipe.encodeIngestTexture2d(encVfg, src0.createView(), 0);
-    anePipe.encodeIngestTexture2d(encVfg, src1.createView(), 1);
-    anePipe.encodeInterpolate(encVfg, 0, 1, { t: 0.5, interpSlot: 0 });
-    ctx.device.queue.submit([encVfg.finish()]);
-
-    // 1) Run ANE on slot 0 -> d3[0], present real frame.
-    await anePipe.aneRunNetwork(0, 0);
-    const aneRealOut = ctx.device.createTexture({
-      size: [outW, outH],
-      format: 'rgba16float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    const encReal = ctx.device.createCommandEncoder();
-    anePipe.aneEncodePresent(encReal, 0, aneRealOut.createView(), undefined, 0);
-    ctx.device.queue.submit([encReal.finish()]);
-
-    // 2) Run ANE on interp0 -> d3[1].
-    await anePipe.aneRunNetwork('interp0', 1);
-
-    // 3) Simulate overlapping next frame BEFORE interp0 is presented: write interp1 and overwrite d3[0]!
-    const encOverlap = ctx.device.createCommandEncoder();
-    anePipe.encodeInterpolate(encOverlap, 1, 0, { t: 0.5, interpSlot: 1 });
-    ctx.device.queue.submit([encOverlap.finish()]);
-    await anePipe.aneRunNetwork(1, 0);
-
-    // 4) Present interp0 using d3[1]: must be completely unaffected by step 3!
-    const aneInterpOut = ctx.device.createTexture({
-      size: [outW, outH],
-      format: 'rgba16float',
-      usage: GPUTextureUsage.STORAGE_BINDING | GPUTextureUsage.COPY_SRC,
-    });
-    const encInterp = ctx.device.createCommandEncoder();
-    anePipe.aneEncodePresent(encInterp, 'interp0', aneInterpOut.createView(), undefined, 1);
-    ctx.device.queue.submit([encInterp.finish()]);
-    await ctx.device.queue.onSubmittedWorkDone();
-
-    expect(await readTextureBytes(ctx.device, aneRealOut, outW, outH, 8)).toEqual(
-      await readTextureBytes(ctx.device, gpuRealOut, outW, outH, 8),
-    );
-    expect(await readTextureBytes(ctx.device, aneInterpOut, outW, outH, 8)).toEqual(
-      await readTextureBytes(ctx.device, gpuInterpOut, outW, outH, 8),
-    );
+    ingest(anePipe);
+    await Promise.all([anePipe.aneRunNetwork(0, 0), anePipe.aneRunNetwork(1, 1)]);
+    const head = vi.spyOn(VsrPipeline.prototype, 'encodeFrame');
+    const actual = await present(anePipe);
+    expect(head).toHaveBeenCalledTimes(2); // one per source frame, none for the midpoint
+    head.mockRestore();
+    expect(actual[0]).toEqual(expected[0]);
+    expect(actual[1]).toEqual(expected[1]);
 
     gpuPipe.destroy();
     anePipe.destroy();
-    gpuRealOut.destroy();
-    gpuInterpOut.destroy();
-    aneRealOut.destroy();
-    aneInterpOut.destroy();
-    src0.destroy();
-    src1.destroy();
+    sources.forEach((t) => t.destroy());
   }, 60000);
 
   it('runs unfolded high model on ANE with 3-ch fold_pack, precomputed 12-ch residual T, and concurrent depth-2 slots', async () => {
@@ -1061,6 +983,8 @@ class FakeVideoFrame {
   static created = 0;
   static closed = 0;
   static maxOpen = 0;
+  static mediaUs: number | undefined;
+  readonly timestamp = FakeVideoFrame.mediaUs;
   readonly colorSpace = { transfer: 'bt709' };
   readonly displayWidth: number;
   readonly displayHeight: number;
@@ -1137,7 +1061,12 @@ interface FakeComposedRecord {
   config: ComposedPipelineConfig;
   ingestedSlots: Array<0 | 1 | 2 | 3>;
   foldPacked: Array<{ source: AneSourceSlot; d3Slot: AnePipeSlot }>;
-  interpolated: Array<{ prev: 0 | 1; curr: 0 | 1; interpSlot: 0 | 1 }>;
+  /** Options of the flow request, in the order of the ingested frames. */
+  frames: Array<AneFrameOptions | undefined>;
+  enhanced: VfgSlot[];
+  interpolated: Array<{ prev: VfgSlot; curr: VfgSlot }>;
+  /** Ingest number of each picture on the canvas, x.5 for midpoints. */
+  shown: number[];
   runCalls: Array<{ source: AneSourceSlot; d3Slot: AnePipeSlot; preEncoded: boolean }>;
   presentedCalls: Array<{ source: AneSourceSlot; d3Slot: AnePipeSlot }>;
   directCount: number;
@@ -1155,6 +1084,7 @@ interface FakeComposedRecord {
 function aneSessionRig(opts: {
   initial?: Partial<UserSettings>;
   failAneInit?: boolean;
+  failInterpolate?: boolean;
   manualAneRun?: boolean;
   staged?: boolean;
   displayImage?: (image: ImageBitmap) => void;
@@ -1240,7 +1170,10 @@ function aneSessionRig(opts: {
         config,
         ingestedSlots: [],
         foldPacked: [],
+        frames: [],
+        enhanced: [],
         interpolated: [],
+        shown: [],
         runCalls: [],
         presentedCalls: [],
         directCount: 0,
@@ -1248,6 +1181,8 @@ function aneSessionRig(opts: {
         pendingRuns: [],
       };
       created.push(rec);
+      const numbers: number[] = [];
+      let midpoint = 0;
       const isAne = Boolean(config.aneNetwork);
       const aneStage: SessionAneStage | undefined = isAne
         ? {
@@ -1255,8 +1190,9 @@ function aneSessionRig(opts: {
             ingest: (_enc, _ext, slot) => {
               rec.ingestedSlots.push(slot);
             },
-            encodeFoldPack: (_enc, source, d3Slot = 0) => {
+            encodeFoldPack: (_enc, source, d3Slot = 0, frame) => {
               rec.foldPacked.push({ source, d3Slot });
+              rec.frames.push(frame);
             },
             needsNetwork: () => true,
             runNetwork: (source, d3Slot = 0, preEncoded = false) => {
@@ -1287,12 +1223,22 @@ function aneSessionRig(opts: {
         },
         encodeIngest: (_enc, _ext, slot) => {
           rec.ingestedSlots.push(slot);
+          numbers[slot] = rec.ingestedSlots.length;
         },
-        encodePresentSlot: () => undefined,
-        encodeInterpolate: (_enc, prev, curr, iOpts) => {
-          rec.interpolated.push({ prev, curr, interpSlot: iOpts?.interpSlot ?? 0 });
+        encodeEnhance: (_enc, slot) => {
+          rec.enhanced.push(slot);
         },
-        encodePresentInterp: () => undefined,
+        encodePresentSlot: (_enc, slot) => {
+          rec.shown.push(numbers[slot]!);
+        },
+        encodeInterpolate: (_enc, prev, curr) => {
+          if (opts.failInterpolate) throw new Error('encoding failed');
+          rec.interpolated.push({ prev, curr });
+          midpoint = (numbers[prev]! + numbers[curr]!) / 2;
+        },
+        encodePresentInterp: () => {
+          rec.shown.push(midpoint);
+        },
         setSharpness: () => undefined,
         setTrueHdrParams: () => undefined,
         setVfgShotCutDetection: () => undefined,
@@ -1323,6 +1269,7 @@ function aneSessionRig(opts: {
       video.callback = null;
       presented++;
       clock += dtMs;
+      if (settings.current.vfgEnabled) FakeVideoFrame.mediaUs = (presented * 1e6) / 30;
       cb(clock, { presentedFrames: presented, mediaTime: presented / 30 });
       return true;
     },
@@ -1345,6 +1292,7 @@ describe('VideoSRSession ANE scheduler', () => {
     FakeVideoFrame.created = 0;
     FakeVideoFrame.closed = 0;
     FakeVideoFrame.maxOpen = 0;
+    FakeVideoFrame.mediaUs = undefined;
     vi.stubGlobal('VideoFrame', FakeVideoFrame);
     vi.stubGlobal('GPUBufferUsage', { MAP_READ: 1, MAP_WRITE: 2, COPY_SRC: 4, COPY_DST: 8, UNIFORM: 64, STORAGE: 128, QUERY_RESOLVE: 512 });
     vi.stubGlobal('GPUTextureUsage', { COPY_SRC: 1, COPY_DST: 2, TEXTURE_BINDING: 4, STORAGE_BINDING: 8, RENDER_ATTACHMENT: 16 });
@@ -1820,104 +1768,131 @@ describe('VideoSRSession ANE scheduler', () => {
     warn.mockRestore();
   });
 
-  it('runs VSR on ANE together with GPU VFG 2x without falling back to WebGPU', async () => {
-    const r = aneSessionRig({ initial: { vfgEnabled: true, vsrOnAne: true }, aneRunMs: 6 });
-    r.session.attach();
-    await flush();
-    expect(r.created).toHaveLength(1);
+  /** Plays 30 fps video on a 60 Hz display while each network run takes `runTicks` refreshes. */
+  const playVfg = async (r: ReturnType<typeof aneSessionRig>, frames: number, runTicks = 1): Promise<number[]> => {
     const pipe = r.created[0]!;
-    expect(pipe.config.vfg).toBe(true);
-    expect(pipe.config.aneNetwork).toBeTruthy();
-
-    // Prime display refresh (120 Hz -> 8.33 ms) + cadence (30 fps -> 33.3 ms), then drive steady frames.
-    for (let i = 0; i < 6; i++) {
-      r.frame(33.3);
+    const before = pipe.shown.length;
+    const age = new Map<object, number>();
+    for (let tick = 0; tick < 2 * frames; tick++) {
+      r.tick(1000 / 60);
+      for (const run of [...pipe.pendingRuns]) {
+        age.set(run, (age.get(run) ?? 0) + 1);
+        if (age.get(run)! < runTicks) continue;
+        pipe.pendingRuns.splice(pipe.pendingRuns.indexOf(run), 1);
+        run.resolve();
+      }
       await flush();
-      // Midpoint rAF fires ~16.7 ms after real-frame present; advance clock and flush rAF callbacks.
-      r.tick(10);
-      r.fireRaf(r.now());
-      await flush();
-      r.tick(10);
+      if (tick % 2 === 0) r.frame(0);
       r.fireRaf(r.now());
       await flush();
     }
-
-    // Both GPU VFG interpolation and ANE VSR (real d3Slot=0 and interp d3Slot=1) ran cleanly.
-    expect(pipe.interpolated.length).toBeGreaterThanOrEqual(4);
-    expect(pipe.interpolated.some((x) => x.interpSlot === 0)).toBe(true);
-    expect(pipe.interpolated.some((x) => x.interpSlot === 1)).toBe(true);
-    expect(pipe.presentedCalls.some((p) => (p.source === 0 || p.source === 1) && p.d3Slot === 0)).toBe(true);
-    expect(pipe.presentedCalls.some((p) => (p.source === 'interp0' || p.source === 'interp1') && p.d3Slot === 1)).toBe(true);
-    expect(FakeVideoFrame.live).toBe(0);
-    expect(FakeVideoFrame.maxOpen).toBeLessThanOrEqual(1);
-    expect(r.created).toHaveLength(1); // never fell back to WebGPU
-    expect(r.calls.errors).toEqual([]);
-
-    r.tick(600);
-    r.frame(33.3);
+    return pipe.shown.slice(before);
+  };
+  const vfgRig = async () => {
+    const r = aneSessionRig({ initial: { vfgEnabled: true, vsrOnAne: true }, manualAneRun: true, aneMaxConcurrency: 3 });
+    r.session.attach();
     await flush();
-    const last = r.calls.telemetry[r.calls.telemetry.length - 1]!;
-    expect(last.vsrBackend).toBe('ane');
+    const pipe = r.created[0]!;
+    expect(pipe.config.vfg).toBe(true);
+    expect(pipe.config.aneNetwork).toBeTruthy();
+    pipe.pendingRuns.shift()!.resolve();
+    await flush();
+    return { r, pipe };
+  };
+
+  it('restores the native picture when encoding fails after a network has finished', async () => {
+    const r = aneSessionRig({ initial: { vfgEnabled: true, vsrOnAne: true }, failInterpolate: true, aneMaxConcurrency: 3 });
+    r.session.attach();
+    await flush();
+    await playVfg(r, 12);
+    expect(r.calls.errors[0]).toContain('encoding failed');
+    expect(FakeVideoFrame.live).toBe(0);
+    r.session.destroy();
+  });
+
+  it('runs one network request per source frame and shows midpoints and frames in order', async () => {
+    const { r, pipe } = await vfgRig();
+    await playVfg(r, 12);
+    const runs = pipe.runCalls.length;
+    const enhanced = pipe.enhanced.length + pipe.interpolated.length;
+    const shown = await playVfg(r, 24);
+    expect(pipe.runCalls.length - runs).toBe(24);
+    expect(pipe.enhanced.length + pipe.interpolated.length - enhanced).toBe(24);
+    expect(shown.length).toBeGreaterThanOrEqual(47);
+    expect(shown.slice(1).every((n, i) => n - shown[i]! === 0.5)).toBe(true);
+
+    // Slot i runs on ring slot i, is packed with the ingest, and asks for the flow from the frame before.
+    expect(pipe.runCalls.every((c) => c.source === c.d3Slot && c.preEncoded)).toBe(true);
+    const at = pipe.ingestedSlots.length - 1;
+    expect(pipe.frames[at]).toMatchObject({ prev: pipe.ingestedSlots[at - 1], gpuFlow: false, skipDeband: false });
+    expect(pipe.frames[at]!.fps).toBeCloseTo(30, 0);
+    expect(FakeVideoFrame.live).toBe(0);
+    expect(FakeVideoFrame.maxOpen).toBe(1);
+    expect(r.calls.errors).toEqual([]);
+    const last = r.calls.telemetry.at(-1)!;
+    expect(last).toMatchObject({ vsrBackend: 'ane', aneDrops: 0 });
     expect(last.activeStages?.vfg).toBe('active');
-    expect(last.aneMs).toBeGreaterThan(0);
     expect(last.aneFallback).toBeUndefined();
     r.session.destroy();
   });
 
-  it('keeps an unconsumed VFG+ANE midpoint intact when the next rVFC shares its vsync, and never falls back on slow ANE', async () => {
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-    const r = aneSessionRig({ initial: { vfgEnabled: true, vsrOnAne: true }, manualAneRun: true });
-    r.session.attach();
-    await flush();
-    const pipe = r.created[0]!;
-    // Initial still frame: resolve so ANE is idle.
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Prime VFG (Frame 1 -> idle->primed, Frame 2 -> primed->steady).
-    r.frame(33.3);
-    await flush();
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 2: ingests slot 0 (alternating from Frame 1's slot 1), interpolates into interp0, starts ANE on real slot 1.
-    r.frame(33.3);
-    await flush();
-    expect(pipe.pendingRuns).toHaveLength(1);
-    expect(pipe.pendingRuns[0]!.source).toBe(1);
-    expect(pipe.pendingRuns[0]!.d3Slot).toBe(0);
-    r.tick(12);
-    pipe.pendingRuns.shift()!.resolve(); // real frame presents at t+12; starts ANE on interp0 (d3Slot=1)
-    await flush();
-
-    expect(pipe.pendingRuns).toHaveLength(1);
-    expect(pipe.pendingRuns[0]!.source).toBe('interp0');
-    expect(pipe.pendingRuns[0]!.d3Slot).toBe(1);
-    r.tick(12);
-    pipe.pendingRuns.shift()!.resolve(); // interp0 ANE finishes at t+24; midpoint armed for t+28.7
-    await flush();
-
-    // Frame 3 arrives at t+33.3 BEFORE midpoint rAF fires: must write interp1 (not interp0) and NOT cancel midpoint rAF!
-    const presentedBefore = pipe.presentedCalls.length;
-    r.frame(9.3);
-    await flush();
-    expect(pipe.interpolated[pipe.interpolated.length - 1]!.interpSlot).toBe(1);
-    expect(pipe.pendingRuns).toHaveLength(1);
-    expect(pipe.pendingRuns[0]!.source).toBe(0);
-    expect(pipe.pendingRuns[0]!.d3Slot).toBe(0);
-
-    // Midpoint rAF fires right after Frame 3's rVFC: presents interp0 with d3Slot=1 BEFORE Frame 3's real frame!
-    r.fireRaf(r.now());
-    await flush();
-    expect(pipe.presentedCalls.slice(presentedBefore)).toEqual([{ source: 'interp0', d3Slot: 1 }]);
-
-    // Even under sustained drops while ANE stays stalled, must STAY on ANE (never fall back to WebGPU).
-    for (let i = 0; i < 40; i++) r.frame(33.3);
-    await flush();
-    expect(r.created).toHaveLength(1);
-    expect(r.created[0]!.config.aneNetwork).toBeTruthy();
+  it('keeps the rate when a request takes longer than a frame interval', async () => {
+    const { r, pipe } = await vfgRig();
+    await playVfg(r, 16, 3);
+    const shown = await playVfg(r, 24, 3);
+    expect(pipe.pendingRuns.length).toBeGreaterThanOrEqual(1);
+    expect(shown.length).toBeGreaterThanOrEqual(47);
+    expect(shown.slice(1).every((n, i) => n - shown[i]! === 0.5)).toBe(true);
     r.session.destroy();
-    warn.mockRestore();
+  });
+
+  it('never writes a slot that a network or a waiting warp reads, and moves the flow to the GPU on overload', async () => {
+    const { r, pipe } = await vfgRig();
+    await playVfg(r, 8);
+    const ingested = pipe.ingestedSlots.length;
+    // Nothing completes any more.
+    await playVfg(r, 5, 1000);
+    const busy = pipe.ingestedSlots.slice(ingested);
+    expect(new Set(busy).size).toBe(busy.length);
+    expect(busy).not.toContain(pipe.ingestedSlots[ingested - 1]);
+    pipe.pendingRuns.splice(0).forEach((run) => run.resolve());
+    await flush();
+    await playVfg(r, 20);
+    expect(pipe.frames.at(-1)!.gpuFlow).toBe(true);
+    // Seeking does not repeat the overload.
+    r.video.dispatch('seeking');
+    r.video.dispatch('seeked');
+    await playVfg(r, 8);
+    expect(pipe.frames.at(-1)!.gpuFlow).toBe(true);
+    expect(r.calls.telemetry.at(-1)!.aneDrops).toBeGreaterThan(0);
+    expect(r.calls.telemetry.at(-1)!.activeStages?.vfg).toBe('active');
+    expect(r.created).toHaveLength(1);
+    r.session.destroy();
+  });
+
+  it('shows frames in arrival order when their networks finish out of order, and discards those before a seek', async () => {
+    const { r, pipe } = await vfgRig();
+    r.video.playbackRate = 4; // no interpolation: frames are shown on completion
+    r.frame(33.3);
+    r.frame(33.3);
+    await flush();
+    const [first, second] = pipe.pendingRuns.splice(0);
+    const shown = pipe.shown.length;
+    second!.resolve();
+    await flush();
+    expect(pipe.shown).toHaveLength(shown);
+    first!.resolve();
+    await flush();
+    expect(pipe.shown.slice(shown)).toEqual([2, 3]);
+
+    r.frame(33.3);
+    await flush();
+    const stale = pipe.pendingRuns.splice(0);
+    r.video.dispatch('seeking');
+    stale.forEach((run) => run.resolve());
+    await flush();
+    expect(pipe.shown.slice(shown)).toEqual([2, 3]);
+    r.session.destroy();
   });
 
   it('validates settings/telemetry schema and formats HUD lines for ANE and fallback', () => {
@@ -2014,119 +1989,6 @@ describe('VideoSRSession ANE scheduler', () => {
     r.session.destroy();
   });
 
-  it('pipelines hybrid VFG (GPU) + VSR (ANE) real (slot 0) and interp (slot 1) concurrently without clobbering d3[1]', async () => {
-    const r = aneSessionRig({
-      initial: { qualityLevel: 3, vfgEnabled: true, vsrOnAne: true },
-      manualAneRun: true,
-      aneMaxConcurrency: 2,
-    });
-    r.session.attach();
-    await flush();
-    const pipe = r.created[0]!;
-    expect(pipe.config.vsrModel).toBe('high');
-    expect(pipe.config.vfg).toBe(true);
-    // Initial still frame.
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Prime VFG (Frame 1 -> idle->primed).
-    r.frame(33.3);
-    await flush();
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 2 (steady): launches BOTH real (d3Slot 0) AND paired interp0 (d3Slot 1) concurrently!
-    r.frame(33.3);
-    await flush();
-    expect(pipe.pendingRuns).toHaveLength(2);
-    expect(pipe.pendingRuns[0]!.d3Slot).toBe(0);
-    expect(pipe.pendingRuns[1]!.source).toBe('interp0');
-    expect(pipe.pendingRuns[1]!.d3Slot).toBe(1);
-
-    // Resolve real (slot 0) and interp0 (slot 1): real presents, interp0 arms midpoint rAF with aneReady=true.
-    r.tick(10);
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-    r.tick(10);
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 3 arrives BEFORE interp0's midpoint rAF fires:
-    // - Frame 3's real launches immediately on d3Slot 0
-    // - Frame 3's interp1 MUST wait and NOT overwrite d3Slot 1 while interp0 is unconsumed!
-    const presentedBefore = pipe.presentedCalls.length;
-    r.frame(10);
-    await flush();
-    expect(pipe.pendingRuns).toHaveLength(1);
-    expect(pipe.pendingRuns[0]!.d3Slot).toBe(0);
-
-    // Now midpoint rAF fires -> presents interp0 (d3Slot 1), AND immediately kicks waiting interp1 on d3Slot 1!
-    r.fireRaf(r.now());
-    await flush();
-    expect(pipe.presentedCalls.slice(presentedBefore)).toEqual([{ source: 'interp0', d3Slot: 1 }]);
-    expect(pipe.pendingRuns).toHaveLength(2);
-    expect(pipe.pendingRuns[1]!.source).toBe('interp1');
-    expect(pipe.pendingRuns[1]!.d3Slot).toBe(1);
-    expect(FakeVideoFrame.live).toBe(0);
-    r.session.destroy();
-  });
-
-  it('discards stale depth-2 interp completions after a newer real frame presents without locking interp0', async () => {
-    const r = aneSessionRig({
-      initial: { qualityLevel: 3, vfgEnabled: true, vsrOnAne: true },
-      manualAneRun: true,
-      aneMaxConcurrency: 2,
-    });
-    r.session.attach();
-    await flush();
-    const pipe = r.created[0]!;
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-    // Prime VFG.
-    r.frame(33.3);
-    await flush();
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 2: launches real (slot 0) + interp0 (slot 1).
-    r.frame(33.3);
-    await flush();
-    const [real2, interp2] = pipe.pendingRuns.splice(0, 2);
-    // Real 2 finishes first, creating midpoint for interp0 (epoch E); interp2 is still in flight.
-    r.tick(10);
-    real2!.resolve();
-    await flush();
-
-    // Frame 3 arrives while interp2 (interp0) is STILL in flight -> writes interp1 and starts real3 (slot 0).
-    r.frame(23.3);
-    await flush();
-    const real3 = pipe.pendingRuns.shift()!;
-    // Real 3 finishes BEFORE stale interp2 -> discards epoch E midpoint and advances lastRealEpoch to E+1.
-    r.tick(10);
-    real3.resolve();
-    await flush();
-
-    // Now stale interp2 finishes late: must NOT poison aneVfgReadyInterp / lock interp0!
-    interp2!.resolve();
-    await flush();
-    // Next pending interp (interp1 for epoch E+1) starts and completes cleanly.
-    const interp3 = pipe.pendingRuns.shift()!;
-    expect(interp3.source).toBe('interp1');
-    interp3.resolve();
-    await flush();
-    r.tick(17);
-    r.fireRaf(r.now());
-    await flush();
-
-    // Subsequent frame must be able to reuse interp0 again (not locked out!).
-    const interpBefore = pipe.interpolated.length;
-    r.frame(33.3);
-    await flush();
-    expect(pipe.interpolated.length).toBe(interpBefore + 1);
-    expect(pipe.interpolated[pipe.interpolated.length - 1]!.interpSlot).toBe(0);
-    r.session.destroy();
-  });
-
   it('drains severe stalls without changing backend and restores parallelism after recovery', async () => {
     const r = aneSessionRig({ manualAneRun: true, aneMaxConcurrency: 2, initial: { qualityLevel: 2 } });
     r.session.attach();
@@ -2215,144 +2077,4 @@ describe('VideoSRSession ANE scheduler', () => {
     r.session.destroy();
   });
 
-  it('depth-3 hybrid VFG+ANE prefetches the next real frame on d3[0]/d3[2] and presents immediately on rVFC', async () => {
-    const r = aneSessionRig({
-      initial: { qualityLevel: 2, vfgEnabled: true, vsrOnAne: true },
-      manualAneRun: true,
-      aneMaxConcurrency: 3,
-    });
-    r.session.attach();
-    await flush();
-    const pipe = r.created[0]!;
-    // Initial still frame on slot 0 (d3[0]).
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 1 (Case 1: idle -> primed): ingests slot 1 (d3[2]).
-    r.frame(33.3);
-    await flush();
-    expect(pipe.pendingRuns).toHaveLength(1);
-    expect(pipe.pendingRuns[0]!.source).toBe(1);
-    expect(pipe.pendingRuns[0]!.d3Slot).toBe(2);
-    expect(pipe.pendingRuns[0]!.preEncoded).toBe(true);
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 2 (first steady frame: prevSlot=1 -> d3[2], currSlot=0 -> d3[0], interp0 -> d3[1]):
-    // Launches real (slot 1, d3=2), interp0 (d3=1), AND prefetch of currSlot=0 (d3=0) concurrently!
-    r.frame(33.3);
-    await flush();
-    expect(pipe.pendingRuns).toHaveLength(3);
-    expect(pipe.pendingRuns.map((p) => [p.source, p.d3Slot, p.preEncoded])).toEqual([
-      [1, 2, true],
-      ['interp0', 1, true],
-      [0, 0, true],
-    ]);
-
-    // Finish real(1, d3=2), interp0(d3=1), and prefetch(0, d3=0) before Frame 3 arrives.
-    r.tick(10);
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-    r.tick(10);
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-    // Present interp0 at midpoint rAF.
-    r.tick(6);
-    r.fireRaf(r.now());
-    await flush();
-    // Prefetch of slot 0 (d3=0) finishes!
-    r.tick(4);
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 3 arrives (prevSlot=0, currSlot=1):
-    // Prefetch HIT! Slot 0 (d3=0) presents IMMEDIATELY on rVFC without launching a real ANE run,
-    // and only interp1 (d3=1) + prefetch of currSlot=1 (d3=2) launch on ANE!
-    const presentedBefore = pipe.presentedCalls.length;
-    r.frame(3.3);
-    await flush();
-    expect(pipe.presentedCalls.slice(presentedBefore)).toEqual([{ source: 0, d3Slot: 0 }]);
-    expect(pipe.pendingRuns.map((p) => [p.source, p.d3Slot, p.preEncoded])).toEqual([
-      ['interp1', 1, true],
-      [1, 2, true],
-    ]);
-    expect(FakeVideoFrame.live).toBe(0);
-    r.session.destroy();
-  });
-
-  it('drops out-of-order concurrent Case 1 real frames and invalidates pre-bypass Case 2 jobs (formal counterexample regression)', async () => {
-    // Sub-case A: Out-of-order concurrent Case 1 frames on d3[0] & d3[2] (e.g. high playbackRate bypass).
-    const r = aneSessionRig({
-      initial: { qualityLevel: 2, vfgEnabled: true, vsrOnAne: true },
-      manualAneRun: true,
-      aneMaxConcurrency: 3,
-    });
-    r.video.playbackRate = 4.0; // triggers bypass === 'rate' (Case 1 stayIdle)
-    r.session.attach();
-    await flush();
-    const pipe = r.created[0]!;
-    // Resolve initial paused still frame so slot 0 is free.
-    pipe.pendingRuns.shift()!.resolve();
-    await flush();
-    const presented0 = pipe.presentedCalls.length;
-
-    // Frame 1 (Case 1 -> slot 1, d3[2]) and Frame 2 (Case 1 -> slot 0, d3[0]) run concurrently.
-    r.frame(33.3);
-    r.frame(33.3);
-    await flush();
-    expect(pipe.pendingRuns).toHaveLength(2);
-    const [run1, run2] = pipe.pendingRuns;
-    // Frame 2 finishes BEFORE Frame 1 -> Frame 2 presents, then Frame 1 MUST be dropped (no backward present).
-    run2!.resolve();
-    await flush();
-    expect(pipe.presentedCalls.slice(presented0)).toEqual([{ source: run2!.source, d3Slot: run2!.d3Slot }]);
-    run1!.resolve();
-    await flush();
-    expect(pipe.presentedCalls.slice(presented0)).toHaveLength(1);
-    r.session.destroy();
-
-    // Sub-case B: hardBypass (e.g. cadence gap) breaks out of Case 2 while a Case 2 real job is in flight.
-    const r2 = aneSessionRig({
-      initial: { qualityLevel: 2, vfgEnabled: true, vsrOnAne: true },
-      manualAneRun: true,
-      aneMaxConcurrency: 2,
-    });
-    r2.session.attach();
-    await flush();
-    const pipe2 = r2.created[0]!;
-    pipe2.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 1 (idle -> primed on slot 1, d3[0]) finishes.
-    r2.frame(33.3);
-    await flush();
-    pipe2.pendingRuns.shift()!.resolve();
-    await flush();
-
-    // Frame 2 (Case 2 steady): launches real (slot 1, d3[0]) and interp0 (d3[1]) in flight.
-    r2.frame(33.3);
-    await flush();
-    expect(pipe2.pendingRuns).toHaveLength(2);
-    const [staleCase2Real, staleCase2Interp] = pipe2.pendingRuns;
-
-    // Frame 3 arrives after a huge cadence gap (hardBypass -> Case 1 on slot 0, d3[0] queued behind staleCase2Real).
-    const presentedBeforeBypass = pipe2.presentedCalls.length;
-    r2.frame(500);
-    await flush();
-
-    // Old pre-bypass Case 2 real & interp jobs complete: BOTH MUST be discarded (stale aneEpoch),
-    // and only the post-bypass Case 1 frame may present!
-    staleCase2Real!.resolve();
-    staleCase2Interp!.resolve();
-    await flush();
-    expect(pipe2.presentedCalls.slice(presentedBeforeBypass)).toEqual([]);
-    // Post-bypass Case 1 frame now runs and presents cleanly.
-    const postBypassRun = pipe2.pendingRuns[pipe2.pendingRuns.length - 1]!;
-    expect(postBypassRun).not.toBe(staleCase2Real);
-    expect(postBypassRun).not.toBe(staleCase2Interp);
-    postBypassRun.resolve();
-    await flush();
-    expect(pipe2.presentedCalls.slice(presentedBeforeBypass)).toHaveLength(1);
-    r2.session.destroy();
-  });
 });

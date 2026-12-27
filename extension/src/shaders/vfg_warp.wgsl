@@ -2,7 +2,8 @@
 // Reads shot_cut_buf[0] directly on GPU:
 //   - if shot_cut_buf[0] != 0: copies nearest real input frame verbatim (ZERO CPU stall!)
 //   - else: bilinearly samples 12ch flow_mask_4x, warps prev_tex/curr_tex with 2 hypotheses each,
-//           and blends via 4-way softmax into out_tex (rgba16float).
+//           and blends via 4-way softmax into out_tex. The pictures can be larger than the ones
+//           the flow was computed from; buildVfgWarpShader() replaces the storage format.
 
 struct WarpUniforms {
   out_w: u32,
@@ -28,7 +29,7 @@ struct WarpUniforms {
 @group(0) @binding(2) var lin_sampler: sampler;
 @group(0) @binding(3) var<storage, read> flow_mask_4x: array<vec4<f16>>; // 3 vec4 per coarse pixel
 @group(0) @binding(4) var<storage, read> shot_cut_buf: array<u32>;
-@group(0) @binding(5) var out_tex: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var out_tex: texture_storage_2d<FORMAT, write>;
 @group(0) @binding(6) var<uniform> u: WarpUniforms;
 
 @compute @workgroup_size(16, 16, 1)

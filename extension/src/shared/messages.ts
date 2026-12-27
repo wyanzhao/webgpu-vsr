@@ -100,6 +100,8 @@ export interface SessionTelemetry {
   mapMs?: number;
   webnnMs?: number;
   aneExecution?: AneExecution;
+  /** The VFG flow network runs on the Neural Engine too. */
+  aneFlow?: boolean;
   aneDrops?: number;
   ringDrops?: number;
   callbackDrops?: number;
@@ -309,6 +311,7 @@ export function isSessionTelemetry(v: unknown): v is SessionTelemetry {
     return false;
   }
   if (v.aneExecution !== undefined && (typeof v.aneExecution !== 'string' || !Object.hasOwn(executionLabels, v.aneExecution))) return false;
+  if (v.aneFlow !== undefined && typeof v.aneFlow !== 'boolean') return false;
   if (v.aneDepth !== undefined && v.aneDepth !== 1 && v.aneDepth !== 2 && v.aneDepth !== 3) return false;
   for (const k of ['playbackRate', 'displayHz', 'realP95Ms', 'queueP95Ms', 'aneP95Ms', 'mapMs', 'webnnMs']) {
     if (v[k] !== undefined && !isFiniteNonNeg(v[k])) return false;

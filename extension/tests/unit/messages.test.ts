@@ -281,6 +281,8 @@ describe('tab state and badge', () => {
     expect(isFrameReport(frame(0, [v]))).toBe(true);
     expect(badgeFor(defaultSettings(), tab([v]))).toEqual({ text: 'ANE?', color: BADGE_COLORS.warning });
     expect(badgeFor({ ...defaultSettings(), enabled: false }, tab([v])).text).toBe('OFF');
+    expect(isFrameReport({ ...frame(0, []), videos: [{ ...v, telemetry: { ...v.telemetry, aneFlow: true } }] })).toBe(true);
+    expect(isFrameReport({ ...frame(0, []), videos: [{ ...v, telemetry: { ...v.telemetry, aneFlow: 'yes' } }] })).toBe(false);
     v.telemetry.aneExecution = 'npu';
     expect(badgeFor(defaultSettings(), tab([v])).text).toBe('ON');
     expect(isFrameReport({ ...frame(0, []), videos: [{ ...v, telemetry: { ...v.telemetry, aneExecution: 'constructor' } }] })).toBe(false);

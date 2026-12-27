@@ -36,7 +36,7 @@ import {
 import { MODEL_CHANNELS, modelInputChannels, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
 import { getCachedWeightBuffer, loadWeightBundle, vec4Offset } from '../weights/loader';
 import { cubicProductTable, cubicWeightTable } from './cubic_weights';
-import { isDirectOutput } from './geometry';
+import { isDirectOutput, type Size } from './geometry';
 
 /** Optional persistent texture views supplied at initialize() to pre-bake static bind groups. */
 export interface VsrPersistentViews {
@@ -79,6 +79,11 @@ export interface VsrPipelineOptions {
   precomputedResidual?: boolean;
   /** Folded ANE mode: head reads planar [K0, H0, W0] d3 directly from residualBuffer (skips unpack and cat0). */
   planarD3?: boolean;
+  /**
+   * Native ANE mode: head reads the residual of any model as 8-bit YCbCr planes of this size,
+   * which is half the size of the network and may exceed half the size of the source.
+   */
+  compactResidual?: Size;
 }
 
 /** Base URL of the bundled weights: the extension origin when running inside Chrome. */
@@ -182,7 +187,7 @@ export class VsrPipeline implements SRComputePipeline {
       : null;
     const next = planVsrMemory(this.model, inWidth, inHeight, outWidth, outHeight, products?.byteLength, {
       headOnly: this.options.headOnly,
-      precomputedResidual: this.options.precomputedResidual,
+      precomputedResidual: this.options.precomputedResidual || !!this.options.compactResidual,
       planarD3: this.options.planarD3,
     });
     return planFits(this.allocated, next);
@@ -210,7 +215,8 @@ export class VsrPipeline implements SRComputePipeline {
     }
     const packedWeights = this.options.packedWeights !== false;
     const headOnly = !!this.options.headOnly;
-    const precomputedResidual = !!this.options.precomputedResidual && isUnfoldedModel(this.model);
+    const compactResidual = this.options.compactResidual;
+    const precomputedResidual = !!compactResidual || (!!this.options.precomputedResidual && isUnfoldedModel(this.model));
     const planarD3 = !!this.options.planarD3 && !isUnfoldedModel(this.model);
     if (!precomputedResidual && !this.weightBuffer) {
       this.weightBuffer = getCachedWeightBuffer(device, this.bundle, packedWeights);
@@ -256,12 +262,13 @@ export class VsrPipeline implements SRComputePipeline {
       headOnly,
       precomputedResidual,
       planarD3,
+      compactResidual,
     );
     const headSlot = steps.length - (plan.direct ? 1 : 2);
     const head = steps[headSlot];
-    const unfolded = isUnfoldedModel(this.model);
+    const unfolded = isUnfoldedModel(this.model) || !!compactResidual;
     const baselineSpec: HeadSpec | null = this.options.bypassZeroGain !== false && head.spec.kind === 'head'
-      ? { ...head.spec, k0: 0, featStride: 0, htx: 8, hty: 8, baselineOnly: true, precomputedT: undefined, planarD3: undefined }
+      ? { ...head.spec, k0: 0, featStride: 0, htx: 8, hty: 8, baselineOnly: true, precomputedT: undefined, compactT: undefined, planarD3: undefined }
       : null;
     const baselineTile = unfolded ? 8 : 16;
     const baselineGroups: [number, number] = [Math.ceil(inWidth / baselineTile), Math.ceil(inHeight / baselineTile)];
@@ -662,6 +669,7 @@ export function buildVsrProgram(
   headOnly = false,
   precomputedResidual = false,
   planarD3 = false,
+  compactResidual?: Size,
 ): VsrStep[] {
   const K = MODEL_CHANNELS[model];
   const unfolded = isUnfoldedModel(model);
@@ -793,23 +801,25 @@ export function buildVsrProgram(
     }
   }
   const headOutput: OutputKind = plan.direct ? output : 'buffer';
-  const usePrecomputedT = unfolded && precomputedResidual;
+  const usePrecomputedT = !!compactResidual || (unfolded && precomputedResidual);
+  const unfoldedHead = unfolded || !!compactResidual;
   const usePlanarD3 = !unfolded && planarD3;
-  const headHtx = unfolded ? 8 : optimizedKernels ? (packedWeights || modelSizeOf(model) === 'low' ? 8 : 4) : 8;
-  const headHty = unfolded ? 8 : optimizedKernels ? 4 : 8;
+  const headHtx = unfoldedHead ? 8 : optimizedKernels ? (packedWeights || modelSizeOf(model) === 'low' ? 8 : 4) : 8;
+  const headHty = unfoldedHead ? 8 : optimizedKernels ? 4 : 8;
   const head: HeadSpec = {
     kind: 'head',
     k0: usePrecomputedT ? 0 : K[0],
     featStride: usePrecomputedT ? 0 : cs[0],
     htx: headHtx,
     hty: headHty,
-    unfolded: unfolded || undefined,
+    unfolded: unfoldedHead || undefined,
     precomputedT: usePrecomputedT || undefined,
+    compactT: compactResidual ? true : undefined,
     planarD3: usePlanarD3 || undefined,
     source,
     output: headOutput,
     storageFormat,
-    optimized: unfolded ? undefined : optimizedKernels,
+    optimized: unfoldedHead ? undefined : optimizedKernels,
     fastFp16: fastFp16 || undefined,
     packedWeights: usePrecomputedT ? undefined : packedWeights || undefined,
   };
@@ -817,8 +827,8 @@ export function buildVsrProgram(
     label: 'head',
     spec: head,
     params: {
-      inW: L[0].width,
-      inH: L[0].height,
+      inW: compactResidual?.width ?? L[0].width,
+      inH: compactResidual?.height ?? L[0].height,
       outW: 2 * W,
       outH: 2 * H,
       w3: usePrecomputedT ? 0 : offsetOf('sr', 'weight', '3x3'),
@@ -828,7 +838,7 @@ export function buildVsrProgram(
       srcW: W,
       srcH: H,
     },
-    groups: unfolded
+    groups: unfoldedHead
       ? [Math.ceil(W / headHtx), Math.ceil(H / headHty)]
       : optimizedKernels
         ? [Math.ceil(W / (2 * headHtx)), Math.ceil(H / (2 * headHty))]

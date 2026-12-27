@@ -38,8 +38,14 @@ import {
 export interface VfgInitOptions {
   /** Override network flow target height (default 540; 0 disables downscaling). */
   targetHeight?: number;
-  /** Default shot-detection threshold in output pixels (default 8.8). */
+  /** Default shot-detection threshold in source pixels (default 8.8). */
   threshold?: number;
+  /**
+   * Size and format of the pictures that are warped (default: the source size, rgba16float).
+   * The flow always comes from source pictures; the enhanced pictures of the same frames can be
+   * warped with it, so that a frame is enhanced only once.
+   */
+  output?: { width: number; height: number; format: GPUTextureFormat };
 }
 
 export interface VfgEncodeOptions {
@@ -112,7 +118,21 @@ interface CompiledVfgPipelines {
   d2s: GPUComputePipeline;
   uncertaintyCount: GPUComputePipeline;
   uncertaintyP95: GPUComputePipeline;
-  warp: GPUComputePipeline;
+}
+
+const warpPipelineCache = new WeakMap<GPUDevice, Map<GPUTextureFormat, Promise<GPUComputePipeline>>>();
+
+function getWarpPipeline(device: GPUDevice, format: GPUTextureFormat): Promise<GPUComputePipeline> {
+  let byFormat = warpPipelineCache.get(device);
+  if (!byFormat) warpPipelineCache.set(device, (byFormat = new Map()));
+  let pending = byFormat.get(format);
+  if (!pending) {
+    const module = device.createShaderModule({ label: `vfg-warp-${format}`, code: buildVfgWarpShader(format) });
+    pending = device.createComputePipelineAsync({ label: `vfg-warp-${format}`, layout: 'auto', compute: { module, entryPoint: 'main' } });
+    pending.catch(() => byFormat.delete(format));
+    byFormat.set(format, pending);
+  }
+  return pending;
 }
 
 const devicePipelineCache = new WeakMap<GPUDevice, Promise<CompiledVfgPipelines>>();
@@ -158,7 +178,6 @@ function getCompiledPipelines(device: GPUDevice): Promise<CompiledVfgPipelines> 
       d2s,
       uncertaintyCount,
       uncertaintyP95,
-      warp,
       ...convPipelines
     ] = await Promise.all([
       mk('vfg-downscale', buildVfgDownscaleShader()),
@@ -178,7 +197,6 @@ function getCompiledPipelines(device: GPUDevice): Promise<CompiledVfgPipelines> 
         layout: 'auto',
         compute: { module: uncertMod, entryPoint: 'p95_main' },
       }),
-      mk('vfg-warp', buildVfgWarpShader()),
       ...convBuilt.map((c) => mk(`vfg-conv-${c.key}`, c.code)),
     ]);
 
@@ -198,7 +216,6 @@ function getCompiledPipelines(device: GPUDevice): Promise<CompiledVfgPipelines> 
       d2s,
       uncertaintyCount,
       uncertaintyP95,
-      warp,
     };
   };
 
@@ -222,6 +239,10 @@ export class VfgPipeline {
   private device: GPUDevice | null = null;
   private initGen = 0;
   private pipelines: CompiledVfgPipelines | null = null;
+  private warpPipeline: GPUComputePipeline | null = null;
+  private warpFormat: GPUTextureFormat | null = null;
+  private outW = 0;
+  private outH = 0;
   private cachedWeights: CachedVfgWeights | null = null;
   private sampler: GPUSampler | null = null;
 
@@ -278,12 +299,13 @@ export class VfgPipeline {
     this.targetHeight = opts?.targetHeight ?? VFG_DEFAULT_TARGET_HEIGHT;
     this.defaultThreshold = opts?.threshold ?? VFG_SHOT_DETECTION_THRESHOLD;
 
+    const output = opts?.output ?? { width: inW, height: inH, format: 'rgba16float' as const };
     const geom = computeVfgGeometry(inW, inH, this.targetHeight);
     const sameDevice = this.device === device;
     const sameWeights = this.cachedWeights !== null && sameDevice;
 
-    if (sameDevice && sameWeights && this.canResizeInPlace(inW, inH)) {
-      this.resizeInPlace(inW, inH);
+    if (sameDevice && sameWeights && this.warpFormat === output.format && this.canResizeInPlace(inW, inH)) {
+      this.resizeInPlace(inW, inH, output.width, output.height);
       return;
     }
 
@@ -292,11 +314,16 @@ export class VfgPipeline {
     this.device = device;
     this.geom = geom;
 
-    const [pipelines, cachedWeights] = await Promise.all([
+    const [pipelines, warpPipeline, cachedWeights] = await Promise.all([
       getCompiledPipelines(device),
+      getWarpPipeline(device, output.format),
       Promise.resolve(getCachedVfgWeightBuffer(device, weights)),
     ]);
     if (gen !== this.initGen) return;
+    this.warpPipeline = warpPipeline;
+    this.warpFormat = output.format;
+    this.outW = output.width;
+    this.outH = output.height;
     this.pipelines = pipelines;
     this.cachedWeights = cachedWeights;
 
@@ -326,7 +353,7 @@ export class VfgPipeline {
     this.buf1xB = mkBuf('vfg-buf1x-b', size1x, GPUBufferUsage.STORAGE);
     this.buf2xA = mkBuf('vfg-buf2x-a', size2x, GPUBufferUsage.STORAGE);
     this.buf4xA = mkBuf('vfg-buf4x-a', size4x, GPUBufferUsage.STORAGE);
-    this.bufIn4x = mkBuf('vfg-buf-in4x', sizeIn4x, GPUBufferUsage.STORAGE);
+    this.bufIn4x = mkBuf('vfg-buf-in4x', sizeIn4x, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC);
     this.histBuf = mkBuf('vfg-hist', sizeHist, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
     this.shotCutBuf = mkBuf(
       'vfg-shot-cut',
@@ -351,10 +378,12 @@ export class VfgPipeline {
   }
 
   /** Update geometry uniforms in place without reallocating GPU buffers or pipelines. */
-  resizeInPlace(inW: number, inH: number): void {
+  resizeInPlace(inW: number, inH: number, outW = inW, outH = inH): void {
     if (!this.canResizeInPlace(inW, inH)) {
       throw new Error(`VfgPipeline.resizeInPlace(${inW}, ${inH}) exceeds allocated capacity`);
     }
+    this.outW = outW;
+    this.outH = outH;
     this.geom = computeVfgGeometry(inW, inH, this.targetHeight);
     this.updateStageDimensions();
     this.uploadStaticUniforms();
@@ -376,6 +405,7 @@ export class VfgPipeline {
     return this.ownedBytes;
   }
 
+  /** Flow of a pair of source pictures and the midpoint of the same pair. */
   encode(
     encoder: GPUCommandEncoder,
     prevView: GPUTextureView,
@@ -383,32 +413,73 @@ export class VfgPipeline {
     outView: GPUTextureView,
     opts?: VfgEncodeOptions,
   ): void {
+    this.encodeFlow(encoder, prevView, currView, opts);
+    this.encodeWarp(encoder, prevView, currView, outView, opts);
+  }
+
+  private prepare(opts?: VfgEncodeOptions): { g: VfgNetworkGeometry; p: CompiledVfgPipelines } {
     if (!this.device || !this.pipelines || !this.geom || !this.histBuf || !this.fusedBindGroup || !this.d2sBindGroup || !this.uncertaintyCountBg || !this.uncertaintyP95Bg || !this.proj2Stage) {
       throw new Error('VfgPipeline.encode called before initialize()');
     }
+    this.syncDynamicUniforms(opts?.t ?? 0.5, opts?.shotCutDetection ?? true, opts?.threshold ?? this.defaultThreshold);
+    return { g: this.geom, p: this.pipelines };
+  }
 
-    const t = opts?.t ?? 0.5;
-    const shotCutDetection = opts?.shotCutDetection ?? true;
-    const threshold = opts?.threshold ?? this.defaultThreshold;
-    this.syncDynamicUniforms(t, shotCutDetection, threshold);
-
+  /** The two network inputs of a pair of pictures, left in {@link flowBuffers}. */
+  encodeInputs(
+    encoder: GPUCommandEncoder,
+    prevView: GPUTextureView,
+    currView: GPUTextureView,
+    timestampWrites?: GPUComputePassTimestampWrites,
+  ): void {
     const g = this.geom;
     const p = this.pipelines;
+    if (!g || !p) throw new Error('VfgPipeline.encode called before initialize()');
+    const pass = encoder.beginComputePass({ label: 'vfg-downscale', timestampWrites });
+    pass.setPipeline(p.downscale);
+    pass.setBindGroup(0, this.getDownscaleBindGroup(prevView, currView));
+    pass.dispatchWorkgroups(ceilDiv(g.padW, 16), ceilDiv(g.padH, 16), 1);
+    pass.end();
+  }
+
+  /**
+   * Buffers through which another backend can run the network: both inputs as pairs of vec4<f16>
+   * per pixel, and the flow that {@link encodeWarp} reads. `flow` and `full` are the same memory.
+   */
+  flowBuffers(): { full: GPUBuffer; quarter: GPUBuffer; flow: GPUBuffer } {
+    if (!this.buf1xA || !this.bufIn4x) throw new Error('VfgPipeline not initialized');
+    return { full: this.buf1xA, quarter: this.bufIn4x, flow: this.buf1xA };
+  }
+
+  /** Shot-cut decision for a flow that another backend wrote into {@link flowBuffers}. */
+  encodeShotCut(encoder: GPUCommandEncoder, opts?: VfgEncodeOptions): void {
+    const { g, p } = this.prepare(opts);
+    encoder.clearBuffer(this.histBuf!);
+    const pass = encoder.beginComputePass({ label: 'vfg-shot-cut', timestampWrites: opts?.startTimestampWrites });
+    this.dispatchShotCut(pass, g, p);
+    pass.end();
+  }
+
+  private dispatchShotCut(pass: GPUComputePassEncoder, g: VfgNetworkGeometry, p: CompiledVfgPipelines): void {
+    const totalFlowPix = g.flowPadW * g.flowPadH;
+    pass.setPipeline(p.uncertaintyCount);
+    pass.setBindGroup(0, this.uncertaintyCountBg!);
+    pass.dispatchWorkgroups(ceilDiv(totalFlowPix, 256), 1, 1);
+
+    pass.setPipeline(p.uncertaintyP95);
+    pass.setBindGroup(0, this.uncertaintyP95Bg!);
+    pass.dispatchWorkgroups(1, 1, 1);
+  }
+
+  /** Runs the whole network on the GPU for a pair of source pictures. */
+  encodeFlow(encoder: GPUCommandEncoder, prevView: GPUTextureView, currView: GPUTextureView, opts?: VfgEncodeOptions): void {
+    const { g, p } = this.prepare(opts);
 
     // Clear 32,768-bin histogram before the compute pass
-    encoder.clearBuffer(this.histBuf);
+    encoder.clearBuffer(this.histBuf!);
 
     // 1. Downscale pass (optional startTimestampWrites)
-    {
-      const pass = encoder.beginComputePass({
-        label: 'vfg-downscale',
-        timestampWrites: opts?.startTimestampWrites,
-      });
-      pass.setPipeline(p.downscale);
-      pass.setBindGroup(0, this.getDownscaleBindGroup(prevView, currView));
-      pass.dispatchWorkgroups(ceilDiv(g.padW, 16), ceilDiv(g.padH, 16), 1);
-      pass.end();
-    }
+    this.encodeInputs(encoder, prevView, currView, opts?.startTimestampWrites);
 
     // 2. Neural backbone + flow head + uncertainty histogram (single compute pass -> zero extra pass overhead!)
     {
@@ -429,7 +500,7 @@ export class VfgPipeline {
       const w8 = g.padW >> 3;
       const h8 = g.padH >> 3;
       pass.setPipeline(p.convFused);
-      pass.setBindGroup(0, this.fusedBindGroup);
+      pass.setBindGroup(0, this.fusedBindGroup!);
       pass.dispatchWorkgroups(ceilDiv(w8, 8), ceilDiv(h8, 8), 1);
 
       // Stage 3: block4 (4x 8x8 shifted Window Attention + FFN, C=64)
@@ -449,7 +520,7 @@ export class VfgPipeline {
       }
 
       // Stage 4a: patch_embed5.proj (3x3 s=2 -> 1/16x, 128ch)
-      const stP2 = this.proj2Stage;
+      const stP2 = this.proj2Stage!;
       pass.setPipeline(stP2.pipeline);
       pass.setBindGroup(0, stP2.bindGroup);
       pass.dispatchWorkgroups(
@@ -478,7 +549,7 @@ export class VfgPipeline {
 
       // Stage 5: depth_to_space + concat [I0.RGB, I1.RGB, t] -> 16ch @ 1/4x
       pass.setPipeline(p.d2s);
-      pass.setBindGroup(0, this.d2sBindGroup);
+      pass.setBindGroup(0, this.d2sBindGroup!);
       pass.dispatchWorkgroups(ceilDiv(g.flowPadW, 16), ceilDiv(g.flowPadH, 16), 1);
 
       // Stage 6: block_0 flow/mask head (15->32->32->12 @ 1/4x)
@@ -493,29 +564,29 @@ export class VfgPipeline {
       }
 
       // Stage 8: uncertainty_p95_count + uncertainty_p95 -> shotCutBuf[0]
-      const totalFlowPix = g.flowPadW * g.flowPadH;
-      pass.setPipeline(p.uncertaintyCount);
-      pass.setBindGroup(0, this.uncertaintyCountBg);
-      pass.dispatchWorkgroups(ceilDiv(totalFlowPix, 256), 1, 1);
-
-      pass.setPipeline(p.uncertaintyP95);
-      pass.setBindGroup(0, this.uncertaintyP95Bg);
-      pass.dispatchWorkgroups(1, 1, 1);
+      this.dispatchShotCut(pass, g, p);
 
       pass.end();
     }
+  }
 
-    // 3. Stage 7: warp_coarse_kernel (reads shotCutBuf[0] directly; optional endTimestampWrites)
-    {
-      const pass = encoder.beginComputePass({
-        label: 'vfg-warp',
-        timestampWrites: opts?.endTimestampWrites,
-      });
-      pass.setPipeline(p.warp);
-      pass.setBindGroup(0, this.getWarpBindGroup(prevView, currView, outView));
-      pass.dispatchWorkgroups(ceilDiv(g.inW, 16), ceilDiv(g.inH, 16), 1);
-      pass.end();
-    }
+  /** Stage 7: warps two pictures of the output size with the current flow, or repeats one after a shot cut. */
+  encodeWarp(
+    encoder: GPUCommandEncoder,
+    prevView: GPUTextureView,
+    currView: GPUTextureView,
+    outView: GPUTextureView,
+    opts?: VfgEncodeOptions,
+  ): void {
+    this.prepare(opts);
+    const pass = encoder.beginComputePass({
+      label: 'vfg-warp',
+      timestampWrites: opts?.endTimestampWrites,
+    });
+    pass.setPipeline(this.warpPipeline!);
+    pass.setBindGroup(0, this.getWarpBindGroup(prevView, currView, outView));
+    pass.dispatchWorkgroups(ceilDiv(this.outW, 16), ceilDiv(this.outH, 16), 1);
+    pass.end();
   }
 
   destroy(): void {
@@ -558,6 +629,8 @@ export class VfgPipeline {
     this.geom = null;
     this.device = null;
     this.pipelines = null;
+    this.warpPipeline = null;
+    this.warpFormat = null;
     this.cachedWeights = null;
     this.invalidateDynamicUniforms();
     // NOTE: cachedWeights.buffer is owned by deviceVfgWeightCache — never destroy it here.
@@ -936,17 +1009,17 @@ export class VfgPipeline {
       const buf = new ArrayBuffer(64);
       const u32 = new Uint32Array(buf);
       const f32 = new Float32Array(buf);
-      u32[0] = g.inW;
-      u32[1] = g.inH;
+      u32[0] = this.outW;
+      u32[1] = this.outH;
       u32[2] = g.flowW;
       u32[3] = g.flowH;
       u32[4] = g.flowPadW;
-      f32[6] = g.flowW / g.inW;
-      f32[7] = g.flowH / g.inH;
-      f32[8] = f16Round(g.inW / g.flowW);
-      f32[9] = f16Round(g.inH / g.flowH);
-      f32[10] = 1.0 / g.inW;
-      f32[11] = 1.0 / g.inH;
+      f32[6] = g.flowW / this.outW;
+      f32[7] = g.flowH / this.outH;
+      f32[8] = f16Round(this.outW / g.flowW);
+      f32[9] = f16Round(this.outH / g.flowH);
+      f32[10] = 1.0 / this.outW;
+      f32[11] = 1.0 / this.outH;
       f32[12] = t;
       queue.writeBuffer(this.uniformBuf!, SLOT_WARP * UNIFORM_STRIDE, buf);
     }
@@ -994,7 +1067,7 @@ export class VfgPipeline {
     let bg = byOut.get(outView);
     if (!bg) {
       bg = this.device!.createBindGroup({
-        layout: this.pipelines!.warp.getBindGroupLayout(0),
+        layout: this.warpPipeline!.getBindGroupLayout(0),
         entries: [
           { binding: 0, resource: prevView },
           { binding: 1, resource: currView },

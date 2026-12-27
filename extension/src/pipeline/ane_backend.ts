@@ -180,7 +180,65 @@ export const ANE_PIPELINE_DEPTH = 3;
 export const ANE_FOLDED_STRIP_CHANNELS: readonly number[] = [0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14];
 export const ANE_UNFOLDED_STRIP_CHANNELS: readonly number[] = [0, 1, 2];
 
-export type AneOutputKind = 'd3' | 'residual';
+/**
+ * 'd3': decoder features (FP16). 'residual': the head's residual T of High (FP16).
+ * 'compact': the 8-bit messages of the native host, see {@link CompactLayout}.
+ */
+export type AneOutputKind = 'd3' | 'residual' | 'compact';
+
+/** One network of the native host: the size it was asked for or runs at, and its weight digest. */
+export interface CompactPart extends Size {
+  digest: string;
+}
+
+/** What the native host may run for one source: VSR at `source` size and the other networks. */
+export interface CompactRequest {
+  source: Size;
+  flow?: CompactPart;
+  deband?: CompactPart;
+}
+
+/** Optional networks of one frame. VSR always runs. */
+export interface CompactUse {
+  flow?: boolean;
+  deband?: boolean;
+}
+
+/**
+ * Tensors of one frame, which cross the process boundary in a single 8-bit message each way.
+ * Every tensor is planar and starts at the byte offset given here; see tools/export_host.py for
+ * their contents. A network that is not installed has a null size and no tensors.
+ */
+export interface CompactLayout {
+  /** Size of the VSR network. A smaller source is padded into it by replication. */
+  vsr: Size;
+  flow: Size | null;
+  deband: Size | null;
+  input: { vsr: number; flow: number; flowSmall: number; deband: number; bytes: number };
+  output: { vsr: number; flow: number; deband: number; bytes: number };
+  /** Time of one prediction of each network, measured by the host. */
+  ms: { vsr: number; flow: number; deband: number };
+}
+
+export function compactLayout(
+  vsr: Size,
+  flow: Size | null,
+  deband: Size | null,
+  ms: CompactLayout['ms'] = { vsr: 0, flow: 0, deband: 0 },
+): CompactLayout {
+  const px = (s: Size | null): number => (s ? s.width * s.height : 0);
+  const [v, f, d] = [px(vsr), px(flow), px(deband)];
+  const inFlow = (v / 4) * 6;
+  const inSmall = inFlow + f * 6;
+  const inDeband = inSmall + (f / 16) * 6;
+  const outFlow = (v / 4) * 24;
+  const outDeband = outFlow + (f / 16) * 12 * 2;
+  return {
+    vsr, flow, deband, ms,
+    input: { vsr: 0, flow: inFlow, flowSmall: inSmall, deband: inDeband, bytes: inDeband + d * 3 },
+    output: { vsr: 0, flow: outFlow, deband: outDeband, bytes: outDeband + d * 2 },
+  };
+}
 
 export function aneStripChannels(model: ModelId): readonly number[] {
   return isUnfoldedModel(model) ? ANE_UNFOLDED_STRIP_CHANNELS : ANE_FOLDED_STRIP_CHANNELS;
@@ -220,6 +278,8 @@ export interface AneNetwork {
   readonly outputChannels: number;
   /** Output tensor semantics (defaults to 'd3' when omitted). */
   readonly outputKind?: AneOutputKind;
+  /** Tensor layout of a 'compact' network. */
+  readonly compact?: CompactLayout;
   /** Number of concurrent in-flight slots supported (3 for pipelined WebNN ring, 1 for simple mocks). */
   readonly maxConcurrency?: number;
   /** True when run() consumes x0 synchronously before returning its Promise (allows zero-copy unmap). */
@@ -228,16 +288,24 @@ export interface AneNetwork {
    * x0 (planar NCHW FP16) -> output (planar NCHW FP16). `slot` selects the ring slot
    * (0..maxConcurrency-1). When `outputTarget` is supplied and BYOB readTensor is supported,
    * writes directly into `outputTarget` (e.g. a mapped GPUBuffer upload view) and returns it.
+   * `use` selects the optional networks of a 'compact' message. The outputs of the others are left as they are.
    */
   run(
     x0: ArrayBufferView | ArrayBuffer,
     slot?: number,
     outputTarget?: ArrayBufferView,
+    use?: CompactUse,
   ): Promise<ArrayBufferView | ArrayBuffer>;
   destroy(): void;
 }
 
-export type AneNetworkFactory = (bundle: WeightBundle, level0: Size, depth?: 2 | 3) => Promise<AneNetwork>;
+/** `compact` describes the source for backends that take 8-bit messages. The others ignore it. */
+export type AneNetworkFactory = (
+  bundle: WeightBundle,
+  level0: Size,
+  depth?: 2 | 3,
+  compact?: CompactRequest,
+) => Promise<AneNetwork>;
 
 /** KRSC (bundle layout) -> OIHW (WebNN's default filter layout), as raw FP16 bits. */
 export function krscToOihw(data: Float16Array | Uint16Array, k: number, r: number, s: number, c: number): Uint16Array {

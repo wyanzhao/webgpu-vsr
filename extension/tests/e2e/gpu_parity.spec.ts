@@ -1000,7 +1000,7 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
     expect(d4.maxAbs).toBeLessThanOrEqual(2e-3);
     expect(max4).toBeGreaterThan(1.8); // 1000-nit EDR headroom (~1.99)
 
-    // 2. Combo #7: VFG -> VSR -> TrueHDR -> rgba16float HDR canvas (smooth motion)
+    // 2. Combo #7: VSR -> TrueHDR -> VFG warp -> rgba16float HDR canvas (smooth motion)
     const [w7, h7] = [128, 128];
     const [ow7, oh7] = [256, 256];
     const f0 = new Float32Array(w7 * h7 * 4);
@@ -1020,11 +1020,10 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
         f1[i + 3] = 1;
       }
     }
-    const composed7 = await call(gpuPage, 'runComposed', {
+    const args7 = {
       vsr: true,
       trueHdr: true,
-      vfg: true,
-      vsrModel: 'low',
+      vsrModel: 'low' as const,
       trueHdrParams: { maxLuminance: 650, debanding: true },
       trueHdrNetSizeOverride: { netW: 128, netH: 128 },
       width: w7,
@@ -1034,7 +1033,8 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
       prevF16: toBase64(bytesFromHalves(f0)),
       currF16: toBase64(bytesFromHalves(f1)),
       t: 0.5,
-    });
+    };
+    const composed7 = await call(gpuPage, 'runComposed', { ...args7, vfg: true });
     expect(composed7.canvasMode).toBe('hdr');
     expect(composed7.canvasFormat).toBe('rgba16float');
     expect(composed7.shotCut).toBe(false);
@@ -1050,8 +1050,11 @@ test.describe('GPU parity (WebGPU / Metal)', () => {
       if (slot7[i]! > peakSlot) peakSlot = slot7[i]!;
     }
     expect(nonFinite7).toBe(0);
+    // Frame generation shows real frames exactly as the pipeline without it.
+    const plain7 = await call(gpuPage, 'runComposed', { ...args7, vfg: false, prevF16: args7.currF16 });
+    expect(diffStats(slot7, halvesFromBytes(fromBase64(plain7.output))).maxAbs).toBe(0);
     const deltaInterpVsSlot = diffStats(interp7, slot7);
-    console.log(`[composed #7] VFG+VSR+TrueHDR 128->256: peakInterp=${peakInterp.toFixed(3)} peakSlot=${peakSlot.toFixed(3)} meanΔ=${deltaInterpVsSlot.meanAbs.toFixed(4)} mem=${(composed7.memoryBytes / 1e6).toFixed(2)} MB`);
+    console.log(`[composed #7] VSR+TrueHDR+VFG 128->256: peakInterp=${peakInterp.toFixed(3)} peakSlot=${peakSlot.toFixed(3)} meanΔ=${deltaInterpVsSlot.meanAbs.toFixed(4)} mem=${(composed7.memoryBytes / 1e6).toFixed(2)} MB`);
     expect(peakInterp).toBeGreaterThan(1.4);
     expect(peakSlot).toBeGreaterThan(1.4);
     expect(deltaInterpVsSlot.meanAbs).toBeGreaterThan(0.005); // interpolated midpoint differs from slot 1

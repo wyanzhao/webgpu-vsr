@@ -1,14 +1,28 @@
-import type { AneNetwork, AneNetworkFactory } from './ane_backend';
-import { MODEL_CHANNELS } from '../weights/types';
+import {
+  compactLayout,
+  type AneNetwork,
+  type AneNetworkFactory,
+  type CompactLayout,
+  type CompactPart,
+  type CompactRequest,
+} from './ane_backend';
+import type { WeightBundle } from '../weights/types';
+import type { Size } from './geometry';
 
-interface Endpoint { ticket: string }
-type Pending = {
+interface Endpoint {
+  ticket: string;
+  /** Width, height and prediction time of each requested network, null if it is not installed. */
+  parts: ([number, number, number] | null)[];
+}
+
+interface Pending {
   resolve: (data: ArrayBufferView) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   target: Uint8Array;
-  received: number;
-};
+  /** Byte ranges of the target that are still to come, in the order the host sends them. */
+  rest: [start: number, end: number][];
+}
 
 /**
  * Asks the host to divide each output into messages of this size. A part then crosses the socket,
@@ -16,13 +30,32 @@ type Pending = {
  */
 const OUTPUT_CHUNK_BYTES = 2 * 1024 * 1024;
 
+/** A frame message starts with this many bytes. Byte i is 1 if the frame uses part i. */
+const HEADER_BYTES = 256;
+
+function layoutOf(request: CompactRequest, names: readonly ('vsr' | 'flow' | 'deband')[], parts: Endpoint['parts']): CompactLayout {
+  const sizes: Record<string, Size | null> = {};
+  const ms = { vsr: 0, flow: 0, deband: 0 };
+  names.forEach((name, i) => {
+    const part = parts?.[i];
+    if (!part) return;
+    const [width, height, time] = part;
+    const wanted = name === 'vsr' ? request.source : request[name]!;
+    // Only a VSR network may be larger than what was asked for.
+    const fits = name === 'vsr' ? width >= wanted.width && height >= wanted.height && width % 32 === 0 && height % 32 === 0
+      : width === wanted.width && height === wanted.height;
+    if (!fits) throw Error('Bad Core ML endpoint');
+    sizes[name] = { width, height };
+    ms[name] = time;
+  });
+  if (!sizes.vsr) throw Error('Bad Core ML endpoint');
+  return compactLayout(sizes.vsr, sizes.flow ?? null, sizes.deband ?? null, ms);
+}
+
 // Chrome's native messaging channel carries only the short-lived capability.
 // Each socket holds at most one outstanding frame. No site or media URL is sent.
-export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
-  const { width, height } = level0;
-  const model = bundle.model;
-  const channels = MODEL_CHANNELS[model][0];
-  const outputBytes = width * height * channels * 2;
+export async function connectCoreML(bundle: WeightBundle, request: CompactRequest): Promise<AneNetwork> {
+  const names = (['vsr', 'flow', 'deband'] as const).filter((name) => name === 'vsr' || request[name]);
   const port = chrome.runtime.connect({ name: 'vsr-coreml' });
   const frame = document.createElement('iframe');
   frame.style.cssText = 'display:none!important';
@@ -47,7 +80,7 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
   };
   try {
     const endpoint = await new Promise<Endpoint>((resolve, reject) => {
-      const timer = setTimeout(() => reject(Error('Core ML startup timeout')), 10000);
+      const timer = setTimeout(() => reject(Error('Core ML startup timeout')), 20000);
       port.onDisconnect.addListener(() => {
         void chrome.runtime.lastError;
         clearTimeout(timer);
@@ -60,26 +93,37 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
           reject(Error(msg.error || 'Bad Core ML endpoint'));
         } else resolve(msg);
       });
-      port.postMessage({ model, width, height, digest: bundle.manifest.bundle_sha256, chunk: OUTPUT_CHUNK_BYTES });
+      const part = (model: string, { width, height, digest }: CompactPart) => ({ model, width, height, digest });
+      port.postMessage({
+        chunk: OUTPUT_CHUNK_BYTES,
+        parts: names.map((name) => name === 'vsr'
+          ? part(bundle.model, { ...request.source, digest: bundle.manifest.bundle_sha256 })
+          : part(name, request[name]!)),
+      });
     });
+    const layout = layoutOf(request, names, endpoint.parts);
+    const outputBytes = layout.output.bytes;
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('Core ML relay timeout')), 5000);
       channel.onmessage = ({data: message}) => {
         clearTimeout(timer);
         if (message === 'ready') { resolve(); return; }
         const job = pending[message?.slot];
-        // Any division of the output is accepted. Hosts that ignore `chunk` send it whole.
+        const range = job?.rest[0];
+        // A message never spans two outputs, but any division of one is accepted.
         const data: unknown = message?.data;
-        if (!job || !(data instanceof ArrayBuffer) || data.byteLength === 0 || job.received + data.byteLength > outputBytes) {
+        if (!job || !range || !(data instanceof ArrayBuffer) || data.byteLength === 0 || range[0] + data.byteLength > range[1]) {
           reject(Error('Core ML relay failed'));
           destroy();
           return;
         }
         // Destroying the GPU buffer detaches its mapped range. The rest of the output still has
         // to be received before the slot can take another frame.
-        if (job.target.byteLength === outputBytes) job.target.set(new Uint8Array(data), job.received);
-        job.received += data.byteLength;
-        if (job.received < outputBytes) return;
+        if (job.target.byteLength === outputBytes) job.target.set(new Uint8Array(data), range[0]);
+        range[0] += data.byteLength;
+        if (range[0] < range[1]) return;
+        job.rest.shift();
+        if (job.rest.length) return;
         clearTimeout(job.timer);
         pending[message.slot] = undefined;
         if (job.target.byteLength === outputBytes) job.resolve(job.target);
@@ -91,42 +135,49 @@ export const connectCoreML: AneNetworkFactory = async (bundle, level0) => {
       }, { once: true });
       document.documentElement.appendChild(frame);
     });
-    const net: AneNetwork = {
-      native: true, level0, outputChannels: channels, maxConcurrency: 3, synchronousWrite: true,
-      run(input, slot = 0, outputTarget) {
-        if (closed || pending[slot] || !Number.isInteger(slot) || slot < 0 || slot > 2 || input.byteLength !== width * height * 24) {
+    return {
+      native: true, compact: layout, outputKind: 'compact', inputChannels: 6, outputChannels: 24,
+      level0: { width: layout.vsr.width / 2, height: layout.vsr.height / 2 }, maxConcurrency: 3, synchronousWrite: true,
+      run(input, slot = 0, outputTarget, use) {
+        if (closed || pending[slot] || !Number.isInteger(slot) || slot < 0 || slot > 2 || input.byteLength !== layout.input.bytes ||
+            (use?.flow && !layout.flow) || (use?.deband && !layout.deband)) {
           return Promise.reject(Error('Invalid Core ML request'));
         }
         if (outputTarget && outputTarget.byteLength !== outputBytes) return Promise.reject(Error('Invalid Core ML output'));
         const target = outputTarget instanceof Uint8Array ? outputTarget
           : outputTarget ? new Uint8Array(outputTarget.buffer, outputTarget.byteOffset, outputTarget.byteLength)
           : new Uint8Array(outputBytes);
+        const { output } = layout;
+        const rest: Pending['rest'] = [[output.vsr, output.flow]];
+        if (use?.flow) rest.push([output.flow, output.deband]);
+        if (use?.deband) rest.push([output.deband, output.bytes]);
         return new Promise<ArrayBufferView>((resolve, reject) => {
           const timer = setTimeout(destroy, 5000);
-          pending[slot] = { resolve: () => resolve(outputTarget ?? target), reject, timer, target, received: 0 };
+          pending[slot] = { resolve: () => resolve(outputTarget ?? target), reject, timer, target, rest };
           try {
             // GPU mapped ranges are non-transferable. Snapshot before the caller unmaps.
-            const bytes = input instanceof ArrayBuffer ? input.slice(0)
-              : new Uint8Array(input.buffer, input.byteOffset, input.byteLength).slice().buffer;
-            channel.postMessage({slot, input: bytes}, [bytes]);
+            const bytes = new Uint8Array(HEADER_BYTES + input.byteLength);
+            names.forEach((name, i) => { bytes[i] = name === 'vsr' || use?.[name] ? 1 : 0; });
+            bytes.set(input instanceof ArrayBuffer ? new Uint8Array(input)
+              : new Uint8Array(input.buffer, input.byteOffset, input.byteLength), HEADER_BYTES);
+            channel.postMessage({slot, input: bytes.buffer}, [bytes.buffer]);
           } catch { destroy(); }
         });
       },
       destroy,
     };
-    return net;
   } catch (error) {
     destroy();
     throw error;
   }
-};
+}
 
 export function withNativeAne(webnn: AneNetworkFactory | null): AneNetworkFactory | null {
   if (typeof chrome === 'undefined' || !chrome.runtime?.connect ||
       !chrome.runtime.getManifest?.().permissions?.includes('nativeMessaging')) return webnn;
-  const factory: AneNetworkFactory = async (bundle, size, depth) => {
-    if (bundle.model !== 'high') {
-      try { return await connectCoreML(bundle, size); }
+  const factory: AneNetworkFactory = async (bundle, size, depth, compact) => {
+    if (compact) {
+      try { return await connectCoreML(bundle, compact); }
       catch (e) {
         if (!webnn) throw e;
         console.warn('[webgpu-vsr] Core ML host unavailable, using WebNN NPU:', (e as Error).message);
