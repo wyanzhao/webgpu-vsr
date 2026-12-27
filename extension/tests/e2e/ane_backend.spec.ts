@@ -10,6 +10,7 @@
  *    - the Neural Engine probe detects that 'npu' did not reach the ANE and falls back cleanly
  *      to WebGPU with aneFallback pointing at chrome://flags/#webnn-coreml-explicit-gpu-or-npu.
  */
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -29,8 +30,13 @@ import {
   waitForTelemetry,
 } from './session_helpers';
 
-async function launchWithFeatures(features: string): Promise<{ context: BrowserContext; dir: string }> {
+/** Crash handlers of Chrome for Testing, which detach from the browser that starts them. */
+const crashHandlers = (): number[] =>
+  spawnSync('pgrep', ['-f', 'Chrome for Testing.*chrome_crashpad_handler']).stdout.toString().split('\n').filter(Boolean).map(Number);
+
+async function launchWithFeatures(features: string): Promise<{ context: BrowserContext; close: () => Promise<void> }> {
   const dir = mkdtempSync(join(tmpdir(), 'webgpu-vsr-ane-e2e-'));
+  const others = new Set(crashHandlers());
   const context = await chromium.launchPersistentContext(dir, {
     channel: 'chromium',
     headless: true,
@@ -42,8 +48,19 @@ async function launchWithFeatures(features: string): Promise<{ context: BrowserC
       '--ignore-gpu-blocklist',
     ],
   });
+  const handlers = crashHandlers().filter((pid) => !others.has(pid));
+  const close = async (): Promise<void> => {
+    // After Neural Engine use the crash handler sometimes outlives the browser. Playwright then
+    // waits for its pipes until the test times out.
+    const timer = setTimeout(() => {
+      for (const pid of crashHandlers()) if (handlers.includes(pid)) process.kill(pid);
+    }, 5000);
+    await context.close();
+    clearTimeout(timer);
+    rmSync(dir, { recursive: true, force: true });
+  };
   await serveStatic(context);
-  return { context, dir };
+  return { context, close };
 }
 
 async function readHudLines(page: Page): Promise<string[] | null> {
@@ -58,7 +75,7 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
   test.setTimeout(120000);
 
   test('runs VSR on the Neural Engine (alone and with GPU VFG 2x) with zero VideoFrame leaks and HUD readout', async () => {
-    const { context, dir } = await launchWithFeatures('WebMachineLearningNeuralNetwork,WebNNCoreMLExplicitGPUOrNPU');
+    const { context, close } = await launchWithFeatures('WebMachineLearningNeuralNetwork,WebNNCoreMLExplicitGPUOrNPU');
     try {
       const worker = await serviceWorker(context);
       const extensionId = new URL(worker.url()).host;
@@ -232,15 +249,12 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       expect(vf.maxOpen).toBe(0);
       expect(errors).toEqual([]);
     } finally {
-      // Quitting during playback can leave Chrome's crash handler running, and close() waits for it.
-      for (const open of context.pages()) await open.close();
-      await context.close();
-      rmSync(dir, { recursive: true, force: true });
+      await close();
     }
   });
 
   test('falls back cleanly to WebGPU when explicit-NPU flag is missing', async () => {
-    const { context, dir } = await launchWithFeatures('WebMachineLearningNeuralNetwork');
+    const { context, close } = await launchWithFeatures('WebMachineLearningNeuralNetwork');
     try {
       const worker = await serviceWorker(context);
       await patchSettings(worker, { vsrEnabled: true, autoAne: true, qualityLevel: 2, vfgEnabled: false, trueHdrEnabled: false });
@@ -271,8 +285,7 @@ test.describe('WebNN Apple Neural Engine backend end-to-end', () => {
       await expect(popup.locator('#ane-flags-row')).toBeVisible();
       expect(errors).toEqual([]);
     } finally {
-      await context.close();
-      rmSync(dir, { recursive: true, force: true });
+      await close();
     }
   });
 });
