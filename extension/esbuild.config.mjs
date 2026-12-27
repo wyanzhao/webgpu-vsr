@@ -35,6 +35,8 @@ const entries = [
 ];
 
 if (!isSafari) {
+  // Chrome injects only the loader statically; it has the service worker inject content.js on demand.
+  entries.push({ ...buildOptions, entryPoints: [resolve(__dirname, 'src/content/loader.ts')], outfile: resolve(distDir, 'loader.js'), format: 'iife' });
   entries.push({ ...buildOptions, entryPoints: [resolve(__dirname, 'src/background/relay.ts')], outfile: resolve(distDir, 'relay.js'), format: 'iife' });
   cpSync(resolve(__dirname, 'src/background/relay.html'), resolve(distDir, 'relay.html'));
 }
@@ -60,11 +62,15 @@ for (const entry of entries) {
 function safariManifest(chromeManifest) {
   const manifest = structuredClone(chromeManifest);
   delete manifest.minimum_chrome_version;
-  manifest.permissions = manifest.permissions.filter((key) => key !== 'nativeMessaging');
+  manifest.permissions = manifest.permissions.filter((key) => key !== 'nativeMessaging' && key !== 'scripting');
   delete manifest.host_permissions;
   manifest.web_accessible_resources[0].resources = manifest.web_accessible_resources[0].resources.filter((x) => x !== 'relay.html');
   // Safari does not support match_about_blank; false is the default anyway.
-  for (const script of manifest.content_scripts) delete script.match_about_blank;
+  for (const script of manifest.content_scripts) {
+    delete script.match_about_blank;
+    // The Xcode project lists each resource; Safari keeps injecting the full script statically.
+    script.js = ['content.js'];
+  }
   manifest.background = { service_worker: manifest.background.service_worker };
   manifest.browser_specific_settings = { safari: { strict_min_version: SAFARI_MIN_VERSION } };
   return manifest;

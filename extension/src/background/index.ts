@@ -143,6 +143,25 @@ async function handleRequest(message: RequestMessage, sender: chrome.runtime.Mes
       return { type: 'FRAME_CONTEXT', topHost: httpHostname(sender.tab.url) };
     }
 
+    case 'LOAD_CONTENT_SCRIPT': {
+      const tabId = sender.tab?.id;
+      if (typeof tabId !== 'number' || typeof sender.documentId !== 'string') {
+        return { type: 'ERROR', error: 'LOAD_CONTENT_SCRIPT must come from a content script in a tab' };
+      }
+      try {
+        // Target the document, not the frame: the frame may have navigated since the request.
+        await chrome.scripting.executeScript({
+          target: { tabId, documentIds: [sender.documentId] },
+          files: ['content.js'],
+          injectImmediately: true,
+        });
+      } catch (err) {
+        // The loader logs and retries this if its document still exists.
+        return { type: 'ERROR', error: err instanceof Error ? err.message : String(err) };
+      }
+      return { type: 'ACK' };
+    }
+
     case 'TELEMETRY_UPDATE': {
       const tabId = sender.tab?.id;
       const frameId = sender.frameId;

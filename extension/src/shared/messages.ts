@@ -12,6 +12,8 @@
  *   GET_TAB_STATE {tabId}     -> TAB_STATE               (popup -> service worker)
  *   GET_FRAME_CONTEXT         -> FRAME_CONTEXT {topHost} (content -> service worker: the tab's
  *                                                         top-level hostname, for sub-frames)
+ *   LOAD_CONTENT_SCRIPT       -> ACK                     (loader -> service worker: inject content.js
+ *                                                         into the sending document)
  *   PING                      -> PONG                    (any)
  * Broadcast (no response): SETTINGS_CHANGED (service worker -> every frame of every tab).
  * Any request may be answered with ERROR.
@@ -162,6 +164,8 @@ export type TabStateMessage = { type: 'TAB_STATE'; state: TabState; settings: Us
 export type GetFrameContextMessage = { type: 'GET_FRAME_CONTEXT' };
 /** `topHost`: hostname of the sender tab's top-level http(s) document, null for other schemes. */
 export type FrameContextMessage = { type: 'FRAME_CONTEXT'; topHost: string | null };
+/** Sent by the Chrome loader (content/loader.ts) when its frame contains a video. */
+export type LoadContentScriptMessage = { type: 'LOAD_CONTENT_SCRIPT' };
 export type PingMessage = { type: 'PING' };
 export type PongMessage = { type: 'PONG'; version: string; context: 'service-worker' | 'content' };
 export type AckMessage = { type: 'ACK' };
@@ -173,6 +177,7 @@ export type RequestMessage =
   | TelemetryUpdateMessage
   | GetTabStateMessage
   | GetFrameContextMessage
+  | LoadContentScriptMessage
   | PingMessage;
 
 export type ResponseMessage = GetSettingsResponseMessage | TabStateMessage | FrameContextMessage | PongMessage | AckMessage | ErrorMessage;
@@ -188,6 +193,7 @@ export interface ResponseFor {
   TELEMETRY_UPDATE: AckMessage;
   GET_TAB_STATE: TabStateMessage;
   GET_FRAME_CONTEXT: FrameContextMessage;
+  LOAD_CONTENT_SCRIPT: AckMessage;
   PING: PongMessage;
 }
 
@@ -378,6 +384,7 @@ export function isExtensionMessage(v: unknown): v is ExtensionMessage {
   switch (v.type) {
     case 'GET_SETTINGS':
     case 'GET_FRAME_CONTEXT':
+    case 'LOAD_CONTENT_SCRIPT':
     case 'PING':
     case 'ACK':
       return true;
@@ -428,7 +435,7 @@ function normalizePatchForCompare(patch: Record<string, unknown>): Record<string
   return out;
 }
 
-const REQUEST_TYPES: ReadonlySet<string> = new Set(['GET_SETTINGS', 'UPDATE_SETTINGS', 'TELEMETRY_UPDATE', 'GET_TAB_STATE', 'GET_FRAME_CONTEXT', 'PING']);
+const REQUEST_TYPES: ReadonlySet<string> = new Set(['GET_SETTINGS', 'UPDATE_SETTINGS', 'TELEMETRY_UPDATE', 'GET_TAB_STATE', 'GET_FRAME_CONTEXT', 'LOAD_CONTENT_SCRIPT', 'PING']);
 
 export function isRequestMessage(v: unknown): v is RequestMessage {
   return isExtensionMessage(v) && REQUEST_TYPES.has(v.type);
@@ -446,6 +453,7 @@ export function isResponseFor<T extends keyof ResponseFor>(type: T, v: unknown):
     case 'UPDATE_SETTINGS':
       return v.type === 'GET_SETTINGS_RESPONSE';
     case 'TELEMETRY_UPDATE':
+    case 'LOAD_CONTENT_SCRIPT':
       return v.type === 'ACK';
     case 'GET_TAB_STATE':
       return v.type === 'TAB_STATE';

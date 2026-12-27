@@ -31,7 +31,7 @@ tools/extract_truehdr_weights.py                              TrueHDR 1.3 DL-Deb
 tools/extract_vfg_weights.py                                  VideoFX 1.3 FGX_Small (VFG) extraction
 extension/public/weights/*.bin + *.json                       committed weight bundles and manifests
 extension/manifest.json, src/background, src/popup, src/shared, public/icons, public/sites
-extension/src/content/{index,discovery,eligibility,overlay,session,hud,site_rules}.ts
+extension/src/content/{loader,index,discovery,eligibility,overlay,session,hud,site_rules}.ts
 extension/src/pipeline/{device,types,ring,timing,cadence,geometry,memory,composed_pipeline,vsr_pipeline,truehdr_pipeline,vfg_pipeline,shader_source,truehdr_shader,vfg_shader,cubic_weights}.ts
 extension/src/shaders/*.wgsl, extension/src/weights/{loader,truehdr_loader,vfg_loader,types}.ts
 extension/tests/{unit,e2e,reference,harness,fixtures}
@@ -239,6 +239,13 @@ tests `tests/unit/{timing,session}.test.ts`, `tests/e2e/{video_overlay,playback_
 
 ### 6.1 Wiring and ownership
 
+- In Chrome the manifest injects only `loader.js` (`content/loader.ts`) into every frame. It runs
+  `VideoDiscovery` and, at the first attached video, sends `LOAD_CONTENT_SCRIPT`; the service worker
+  injects `content.js` into that document (`chrome.scripting.executeScript` with the sender's
+  `documentId`), which needs the `scripting` permission and `<all_urls>` host access. The loader
+  then stops; a failed request is retried at the next discovery scan. Until a video appears, the
+  top frame's loader reports an empty video list so the popup recognises the page. The Safari build
+  injects `content.js` statically.
 - Bootstrap installs storage-change and message listeners before its first asynchronous read.
   `chrome.storage.local` is the authoritative settings source; content scripts ignore unversioned
   `SETTINGS_CHANGED` broadcast payloads, so out-of-order broadcasts cannot undo a newer storage

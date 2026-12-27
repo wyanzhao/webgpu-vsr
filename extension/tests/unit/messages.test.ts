@@ -173,6 +173,7 @@ describe('isExtensionMessage', () => {
     { type: 'TELEMETRY_UPDATE', host: 'example.com', url: 'https://example.com/', videos: [activeReport(), ineligibleReport()] },
     { type: 'GET_TAB_STATE', tabId: 12 },
     { type: 'GET_FRAME_CONTEXT' },
+    { type: 'LOAD_CONTENT_SCRIPT' },
     { type: 'FRAME_CONTEXT', topHost: 'blog.example' },
     { type: 'FRAME_CONTEXT', topHost: null },
     { type: 'TAB_STATE', state: { tabId: 12, host: 'example.com', frames: [frame(0, [])] }, settings: defaultSettings() },

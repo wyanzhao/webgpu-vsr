@@ -244,6 +244,52 @@ test.describe('extension load', () => {
     expect(swErrors).toEqual([]);
   });
 
+  test('content script loads only in frames that contain a video', async ({ context, extensionId }) => {
+    const pages: Record<string, string> = {
+      '/e2e/empty.html': '<!doctype html><p>text</p><iframe src="/e2e/child.html"></iframe><iframe sandbox="allow-scripts" src="/e2e/sandboxed.html"></iframe>',
+      '/e2e/child.html': '<!doctype html><p>child</p>',
+      '/e2e/sandboxed.html': '<!doctype html><video></video>',
+    };
+    await context.route(`${TEST_ORIGIN}/e2e/**`, async (route) => {
+      const body = pages[new URL(route.request().url()).pathname];
+      await route.fulfill(body === undefined ? { status: 404 } : { status: 200, contentType: 'text/html', body });
+    });
+    const worker = await serviceWorker(context);
+    const page = await context.newPage();
+    const url = `${TEST_ORIGIN}/e2e/empty.html`;
+    await page.goto(url);
+    const tabId = await tabIdFor(worker, url);
+    /** Paths of the frames whose isolated world runs the full content script. */
+    const loaded = (): Promise<string[]> =>
+      worker.evaluate(async (id) => {
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: id, allFrames: true },
+          func: () => (Symbol.for('webgpu-vsr.content-controller') in globalThis ? location.pathname : null),
+        });
+        return results.map((r) => r.result).filter((p): p is string => typeof p === 'string').sort();
+      }, tabId);
+
+    await expect.poll(loaded).toEqual(['/e2e/sandboxed.html']);
+    await page.waitForTimeout(2500); // past a polling scan
+    expect(await loaded()).toEqual(['/e2e/sandboxed.html']);
+
+    // The popup still recognises the page as one the extension runs on.
+    const popup = await context.newPage();
+    await popup.goto(`chrome-extension://${extensionId}/popup.html?tabId=${tabId}`);
+    await expect(popup.locator('#site-host')).toHaveText('localhost');
+    await expect(popup.locator('#videos')).not.toContainText('no content script');
+    await popup.close();
+
+    await page.frame({ url: `${TEST_ORIGIN}/e2e/child.html` })!.evaluate(() => void document.body.append(document.createElement('video')));
+    await expect.poll(loaded).toEqual(['/e2e/child.html', '/e2e/sandboxed.html']);
+    await page.evaluate(() => {
+      const host = document.createElement('div');
+      document.body.append(host);
+      host.attachShadow({ mode: 'open' }).append(document.createElement('video'));
+    });
+    await expect.poll(loaded).toEqual(['/e2e/child.html', '/e2e/empty.html', '/e2e/sandboxed.html']);
+  });
+
   test('popup page renders with every control', async ({ context, extensionId }) => {
     const page = await context.newPage();
     const errors: string[] = [];

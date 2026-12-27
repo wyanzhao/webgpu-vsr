@@ -25,12 +25,12 @@
     "service_worker": "background.js",
     "type": "module"
   },
-  "permissions": ["storage", "tabs", "nativeMessaging"],
-  "host_permissions": ["http://127.0.0.1/*"],
+  "permissions": ["storage", "scripting", "tabs", "nativeMessaging"],
+  "host_permissions": ["<all_urls>"],
   "content_scripts": [
     {
       "matches": ["<all_urls>"],
-      "js": ["content.js"],
+      "js": ["loader.js"],
       "run_at": "document_idle",
       "all_frames": true,
       "match_about_blank": false
