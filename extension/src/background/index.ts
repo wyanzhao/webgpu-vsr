@@ -20,7 +20,6 @@ import {
   type FrameReport,
   type RequestMessage,
   type ResponseMessage,
-  type SettingsChangedMessage,
   type TabState,
 } from '../shared/messages';
 import {
@@ -95,22 +94,6 @@ async function refreshAllBadges(settings?: UserSettings): Promise<void> {
   );
 }
 
-async function broadcastSettings(settings: UserSettings): Promise<void> {
-  const message: SettingsChangedMessage = { type: 'SETTINGS_CHANGED', settings };
-  const tabs = await chrome.tabs.query({});
-  await Promise.all(
-    tabs.map(async (tab) => {
-      if (typeof tab.id !== 'number' || tab.id < 0) return;
-      try {
-        await chrome.tabs.sendMessage(tab.id, message);
-      } catch (err) {
-        // Tabs without our content script (chrome://, the Web Store, PDF viewer, discarded tabs).
-        if (!isBenignMessagingError(err)) console.warn(`${LOG_PREFIX} settings broadcast failed`, err);
-      }
-    }),
-  );
-}
-
 function isExtensionPage(sender: chrome.runtime.MessageSender): boolean {
   const origin = chrome.runtime.getURL('');
   return typeof sender.url === 'string' && sender.url.startsWith(origin);
@@ -180,12 +163,16 @@ async function handleRequest(message: RequestMessage, sender: chrome.runtime.Mes
   }
 }
 
-/** One-time tickets a relay frame exchanges for its Core ML host endpoint. */
+/**
+ * One-time tickets a relay frame exchanges for its Core ML host endpoint. Memory is enough: the
+ * native port of each ticket keeps the worker alive, and the endpoint's secret is never stored.
+ */
 const tickets = new Map<string, { tabId: number; endpoint: unknown }>();
 
 chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (sender.id !== chrome.runtime.id) return false;
-  if (sender.url === chrome.runtime.getURL('relay.html') && (message as { type?: string })?.type === 'CLAIM_VSR_SESSION') {
+  // A sender's URL has the static origin; getURL() of a web-accessible file has the dynamic one.
+  if (sender.url === `${chrome.runtime.getURL('')}relay.html` && (message as { type?: string })?.type === 'CLAIM_VSR_SESSION') {
     const ticket = (message as { ticket: string }).ticket;
     const grant = tickets.get(ticket);
     if (grant && grant.tabId === sender.tab?.id) {
@@ -195,9 +182,7 @@ chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) =>
     return false;
   }
   if (!isRequestMessage(message)) {
-    // Broadcasts (SETTINGS_CHANGED) and responses are not for us; reject malformed requests.
     const type = typeof message === 'object' && message !== null ? (message as { type?: unknown }).type : undefined;
-    if (type === 'SETTINGS_CHANGED') return false;
     const error: ErrorMessage = { type: 'ERROR', error: `invalid message${typeof type === 'string' ? ` ${type}` : ''}` };
     sendResponse(error);
     return false;
@@ -226,9 +211,8 @@ chrome.runtime.onStartup.addListener(() => {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local' || !changes[SETTINGS_STORAGE_KEY]) return;
   const settings = sanitizeSettings(changes[SETTINGS_STORAGE_KEY].newValue);
-  void Promise.all([broadcastSettings(settings), refreshAllBadges(settings)]).catch((err: unknown) =>
-    console.error(`${LOG_PREFIX} settings propagation failed`, err),
-  );
+  // Content scripts and the popup watch the same storage key themselves.
+  void refreshAllBadges(settings).catch((err: unknown) => console.error(`${LOG_PREFIX} badge refresh failed`, err));
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {

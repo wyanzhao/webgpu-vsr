@@ -932,7 +932,7 @@ describe('VideoSRSession: validated first frame', () => {
     r.session.destroy();
   });
 
-  it.each(['missing runtime id', 'sendMessage invalidated'] as const)(
+  it.each(['missing runtime id', 'invalidated API'] as const)(
     'destroys a paused unchanged session after %s on periodic evaluation', async (invalidation) => {
       const r = rig({ hudEnabled: true });
       r.video.paused = true;
@@ -948,7 +948,7 @@ describe('VideoSRSession: validated first frame', () => {
         addEventListener: vi.fn(), removeEventListener: vi.fn(), setTimeout, clearTimeout,
         setInterval: (cb: () => void) => { periodic = cb; return 1; }, clearInterval: vi.fn(),
       });
-      const runtime = { id: 'test-extension' as string | undefined, sendMessage: vi.fn(async () => undefined) };
+      const runtime = { id: 'test-extension' as string | undefined, sendMessage: vi.fn(async () => undefined), getURL: vi.fn(() => '') };
       vi.stubGlobal('chrome', { runtime });
       let context!: VideoSessionContext;
       const send = vi.fn(async () => undefined);
@@ -970,8 +970,10 @@ describe('VideoSRSession: validated first frame', () => {
         periodic();
         await new Promise((resolve) => setTimeout(resolve, 90));
         expect(send).toHaveBeenCalledTimes(reports);
+        // A paused video must let the service worker go idle.
+        expect(runtime.sendMessage).not.toHaveBeenCalled();
         if (invalidation === 'missing runtime id') runtime.id = undefined;
-        else runtime.sendMessage.mockImplementation(() => { throw new Error('Extension context invalidated.'); });
+        else runtime.getURL.mockImplementation(() => { throw new Error('Extension context invalidated.'); });
         for (let i = 0; i < 3; i++) {
           periodic();
           await new Promise((resolve) => setTimeout(resolve, 40));

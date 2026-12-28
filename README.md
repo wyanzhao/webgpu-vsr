@@ -177,10 +177,10 @@ Click **Remove** on the extension's card in `chrome://extensions`, then delete t
 - **A page looks wrong:** turn off **Enable on this site** in the popup. Processing stops at
   once and the page's own video is restored (see *Limitations*).
 
-Chrome shows a “Read your browsing history” warning for the `tabs` permission, which is
-used to identify the current tab and its site. The bundled weights are web-accessible
-extension resources without `use_dynamic_url`. Both are accepted trade-offs for a
-personal-use extension.
+Chrome warns that the extension can read and change data on all websites, because any site can
+contain a video, and that it can communicate with cooperating native applications, which only the
+optional Core ML host uses. Web pages cannot read the bundled weights or detect the extension
+through its fixed ID.
 
 ## Usage
 
@@ -262,9 +262,9 @@ GPU completion after the video callback. Display scanout and decoder time are ou
   ms, effective/source FPS, dynamic range (`HDR-EDR` + peak nits vs `SDR`), shot-cut detections,
   and drops. Stays hidden when processing is disabled globally, for the site, or by a site rule.
 
-Settings take effect immediately through `chrome.storage.local` change events; content scripts
-ignore settings broadcast payloads. After an extension reload or removal, periodic context
-checks clean up orphaned canvases and HUDs and restore native playback.
+Settings take effect immediately through `chrome.storage.local` change events. After an
+extension reload or removal, periodic context checks clean up orphaned canvases and HUDs and
+restore native playback.
 
 The toolbar badge reads `ON` when a video is active, `OFF` when disabled globally or for
 that site, and `ERR` when no video is active and a GPU session has failed. It is empty

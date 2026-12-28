@@ -278,7 +278,7 @@ export class ContentController {
     this.discovery.on('sourcechange', ({ video }) => this.onSourceChange(video));
     this.discovery.on('scan', ({ deep }) => {
       if (!deep) return;
-      void this.checkContext();
+      this.checkContext();
       if (this.stopped) return;
       this.scheduleEvaluation();
       // Same-document (SPA) navigations: the service worker may have dropped this tab's reports.
@@ -723,16 +723,17 @@ export class ContentController {
     void this.deliver({ type: 'TELEMETRY_UPDATE', host: this.hostname, url, videos });
   }
 
-  private async checkContext(): Promise<void> {
+  /** Stops an orphaned script. A paused video sends no reports, so delivery alone would miss it. */
+  private checkContext(): void {
     if (!hasExtensionContext()) {
       this.stop();
       return;
     }
     try {
-      // Reports may be unchanged for a paused video; probe before report deduplication.
-      await chrome.runtime.sendMessage({ type: 'PING' });
+      // Every extension API throws in an orphaned script; this one does not wake the service worker.
+      chrome.runtime.getURL('');
     } catch (err) {
-      if (!hasExtensionContext() || String(err).includes('Extension context invalidated')) this.stop();
+      if (String(err).includes('Extension context invalidated')) this.stop();
     }
   }
 

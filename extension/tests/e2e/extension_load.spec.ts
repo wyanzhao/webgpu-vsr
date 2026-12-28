@@ -165,6 +165,9 @@ test.describe('extension load', () => {
     await expect.poll(() => page.evaluate(() => (document.getElementById('main') as HTMLVideoElement).videoWidth)).toBe(640);
     const tabId = await tabIdFor(worker, `${TEST_ORIGIN}/e2e/page.html`);
 
+    // The page cannot detect the extension or read its files through the static extension origin.
+    expect(await page.evaluate((id) => fetch(`chrome-extension://${id}/sites/youtube.json`).then(() => 'readable', () => 'blocked'), extensionId)).toBe('blocked');
+
     // Top frame + same-origin iframe + cross-origin iframe all report.
     await expect.poll(async () => (await frameReports(worker, tabId)).length, { timeout: 15000 }).toBe(3);
     await expect

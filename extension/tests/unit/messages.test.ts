@@ -9,7 +9,6 @@ import {
   isRequestMessage,
   isResponseFor,
   isSessionTelemetry,
-  isSettingsChangedMessage,
   isUserSettings,
   isVideoReport,
   sendRequest,
@@ -153,7 +152,6 @@ describe('isExtensionMessage', () => {
     { type: 'PING' },
     { type: 'ACK' },
     { type: 'GET_SETTINGS_RESPONSE', settings: defaultSettings() },
-    { type: 'SETTINGS_CHANGED', settings: defaultSettings() },
     { type: 'UPDATE_SETTINGS', patch: { enabled: false, modelProfile: 'highbitrate', siteOverrides: { 'a.com': null } } },
     {
       type: 'UPDATE_SETTINGS',
@@ -188,7 +186,7 @@ describe('isExtensionMessage', () => {
     ['null', null],
     ['array', [{ type: 'PING' }]],
     ['unknown type', { type: 'GET_STATE' }],
-    ['settings missing', { type: 'SETTINGS_CHANGED' }],
+    ['settings missing', { type: 'GET_SETTINGS_RESPONSE' }],
     ['bad settings', { type: 'GET_SETTINGS_RESPONSE', settings: { enabled: true } }],
     ['patch not object', { type: 'UPDATE_SETTINGS', patch: 'enabled' }],
     ['patch unknown key', { type: 'UPDATE_SETTINGS', patch: { contentMode: 'anime' } }],
@@ -215,15 +213,12 @@ describe('isExtensionMessage', () => {
     expect(isExtensionMessage(m)).toBe(false);
   });
 
-  it('distinguishes requests, broadcasts and responses', () => {
+  it('distinguishes requests and responses', () => {
     expect(isRequestMessage({ type: 'PING' })).toBe(true);
     expect(isRequestMessage({ type: 'GET_TAB_STATE', tabId: 1 })).toBe(true);
     expect(isRequestMessage({ type: 'GET_FRAME_CONTEXT' })).toBe(true);
     expect(isRequestMessage({ type: 'FRAME_CONTEXT', topHost: null })).toBe(false);
     expect(isRequestMessage({ type: 'PONG', version: '1', context: 'content' })).toBe(false);
-    expect(isRequestMessage({ type: 'SETTINGS_CHANGED', settings: defaultSettings() })).toBe(false);
-    expect(isSettingsChangedMessage({ type: 'SETTINGS_CHANGED', settings: defaultSettings() })).toBe(true);
-    expect(isSettingsChangedMessage({ type: 'SETTINGS_CHANGED', settings: {} })).toBe(false);
   });
 
   it('isResponseFor pairs each request with its response type', () => {

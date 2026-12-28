@@ -24,7 +24,7 @@ const buildOptions = {
   sourcemap: isWatch ? 'inline' : false,
   logLevel: 'info',
   loader: { '.wgsl': 'text', '.json': 'json' },
-  target: isSafari ? ['safari26', 'es2022'] : ['chrome128', 'es2022'],
+  target: isSafari ? ['safari26', 'es2022'] : ['chrome135', 'es2022'],
 };
 
 const entries = [
@@ -64,6 +64,10 @@ function safariManifest(chromeManifest) {
   delete manifest.minimum_chrome_version;
   manifest.permissions = manifest.permissions.filter((key) => key !== 'nativeMessaging' && key !== 'scripting');
   delete manifest.host_permissions;
+  // Without host_permissions, reading a tab's URL needs the tabs permission.
+  manifest.permissions.push('tabs');
+  // Safari's extension URLs are random already.
+  delete manifest.web_accessible_resources[0].use_dynamic_url;
   manifest.web_accessible_resources[0].resources = manifest.web_accessible_resources[0].resources.filter((x) => x !== 'relay.html');
   // Safari does not support match_about_blank; false is the default anyway.
   for (const script of manifest.content_scripts) {

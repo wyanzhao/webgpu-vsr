@@ -15,7 +15,6 @@
  *   LOAD_CONTENT_SCRIPT       -> ACK                     (loader -> service worker: inject content.js
  *                                                         into the sending document)
  *   PING                      -> PONG                    (any)
- * Broadcast (no response): SETTINGS_CHANGED (service worker -> every frame of every tab).
  * Any request may be answered with ERROR.
  */
 
@@ -159,7 +158,6 @@ export interface TabState {
 export type GetSettingsMessage = { type: 'GET_SETTINGS' };
 export type GetSettingsResponseMessage = { type: 'GET_SETTINGS_RESPONSE'; settings: UserSettings };
 export type UpdateSettingsMessage = { type: 'UPDATE_SETTINGS'; patch: SettingsPatch };
-export type SettingsChangedMessage = { type: 'SETTINGS_CHANGED'; settings: UserSettings };
 export type TelemetryUpdateMessage = { type: 'TELEMETRY_UPDATE'; host: string; url: string; videos: VideoReport[] };
 export type GetTabStateMessage = { type: 'GET_TAB_STATE'; tabId: number };
 export type TabStateMessage = { type: 'TAB_STATE'; state: TabState; settings: UserSettings };
@@ -184,7 +182,7 @@ export type RequestMessage =
 
 export type ResponseMessage = GetSettingsResponseMessage | TabStateMessage | FrameContextMessage | PongMessage | AckMessage | ErrorMessage;
 
-export type ExtensionMessage = RequestMessage | ResponseMessage | SettingsChangedMessage;
+export type ExtensionMessage = RequestMessage | ResponseMessage;
 
 export type MessageType = ExtensionMessage['type'];
 
@@ -394,7 +392,6 @@ export function isExtensionMessage(v: unknown): v is ExtensionMessage {
     case 'FRAME_CONTEXT':
       return v.topHost === null || (isShortString(v.topHost, 253) && v.topHost.length > 0);
     case 'GET_SETTINGS_RESPONSE':
-    case 'SETTINGS_CHANGED':
       return isUserSettings(v.settings);
     case 'UPDATE_SETTINGS': {
       if (!isRecord(v.patch)) return false;
@@ -442,10 +439,6 @@ const REQUEST_TYPES: ReadonlySet<string> = new Set(['GET_SETTINGS', 'UPDATE_SETT
 
 export function isRequestMessage(v: unknown): v is RequestMessage {
   return isExtensionMessage(v) && REQUEST_TYPES.has(v.type);
-}
-
-export function isSettingsChangedMessage(v: unknown): v is SettingsChangedMessage {
-  return isExtensionMessage(v) && v.type === 'SETTINGS_CHANGED';
 }
 
 /** Checks that `v` is the expected successful response to a request of type `type`. */

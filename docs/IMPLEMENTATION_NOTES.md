@@ -246,11 +246,18 @@ tests `tests/unit/{timing,session}.test.ts`, `tests/e2e/{video_overlay,playback_
   then stops; a failed request is retried at the next discovery scan. Until a video appears, the
   top frame's loader reports an empty video list so the popup recognises the page. The Safari build
   injects `content.js` statically.
+- Web-accessible files use `use_dynamic_url`, so a page cannot detect the extension or read the
+  weights through its fixed ID. `chrome.runtime.getURL()` returns the per-session origin only for a
+  path that matches a pattern in the manifest: build a URL from a file, never from a directory. A
+  message sender's URL keeps the fixed origin. The extension does not ask for `tabs`; host access
+  already exposes the URLs of http(s) tabs. The Safari manifest keeps `tabs` and drops
+  `use_dynamic_url`.
+- Every 2 s the controller checks for an orphaned script with a call that does not reach the service
+  worker, so a paused video lets the worker go idle.
 - Bootstrap installs storage-change and message listeners before its first asynchronous read.
-  `chrome.storage.local` is the authoritative settings source; content scripts ignore unversioned
-  `SETTINGS_CHANGED` broadcast payloads, so out-of-order broadcasts cannot undo a newer storage
-  change. Storage changes take effect immediately, including changes buffered during initialisation
-  and applied before discovery starts.
+  `chrome.storage.local` is the only settings source; the service worker sends no settings to tabs.
+  Storage changes take effect immediately; those that arrive during initialisation are buffered and
+  applied before discovery starts.
 - `bootstrapContentScript()` always installs `GpuSessionFactory` (an injected factory replaces it).
   The controller requires a factory. A video is `eligible` from passing the gate until its session presents the first frame (the HUD header
   reads `ELIGIBLE · starting`).

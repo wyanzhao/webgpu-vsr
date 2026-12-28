@@ -86,10 +86,14 @@ export interface VsrPipelineOptions {
   compactResidual?: Size;
 }
 
-/** Base URL of the bundled weights: the extension origin when running inside Chrome. */
+/**
+ * Base URL of the bundled weights: the extension origin when running inside Chrome. It is taken from
+ * the URL of a file, because `use_dynamic_url` applies only to paths that match the manifest's
+ * web-accessible patterns, which the bare directory does not.
+ */
 export function defaultWeightsBaseUrl(): string {
   const rt = (globalThis as { chrome?: { runtime?: { getURL?: (p: string) => string } } }).chrome?.runtime;
-  return rt?.getURL ? rt.getURL('weights/') : '/weights/';
+  return rt?.getURL ? new URL('.', rt.getURL('weights/manifest.json')).href : '/weights/';
 }
 
 function sourceResource(source: FrameSource): GPUBindingResource {

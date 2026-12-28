@@ -41,7 +41,7 @@ const dest = mkdtempSync(join(tmpdir(), 'vsr-display-'));
 cpSync(join(root, 'dist'), dest, {recursive: true});
 await build({
   entryPoints: [join(root, 'src/content/index.ts')], bundle: true, minify: true,
-  loader: {'.wgsl': 'text'}, target: 'chrome128', outfile: join(dest, 'content.js'),
+  loader: {'.wgsl': 'text'}, target: 'chrome135', outfile: join(dest, 'content.js'),
   plugins: [{
     name: 'display-probe',
     setup(builder) {

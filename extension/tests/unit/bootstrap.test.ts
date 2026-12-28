@@ -10,7 +10,7 @@ afterEach(() => {
 });
 
 describe('content bootstrap', () => {
-  it.each(['storage', 'out-of-order broadcasts'] as const)('applies %s disable during a delayed site-rule fetch before discovery', async (channel) => {
+  it('applies a settings change during a delayed site-rule fetch before discovery', async () => {
     vi.useFakeTimers();
     const fx = new FakeEnv();
     const parent = new FakeNode();
@@ -69,14 +69,6 @@ describe('content bootstrap', () => {
       const disabled = { ...defaultSettings(), enabled: false };
       storedSettings = disabled;
       for (const listener of storageListeners) listener({ settings: { newValue: disabled } }, 'local');
-      if (channel === 'out-of-order broadcasts') {
-        // Storage ends disabled; independently awaited broadcasts finish false, then stale true.
-        for (const enabled of [false, true]) {
-          for (const listener of messageListeners) {
-            listener({ type: 'SETTINGS_CHANGED', settings: { ...disabled, enabled } }, {}, () => undefined);
-          }
-        }
-      }
       release({ ok: true, json: async () => defaultSiteRule() });
       controller = await pending;
       expect(controller?.currentSettings.enabled).toBe(false);
