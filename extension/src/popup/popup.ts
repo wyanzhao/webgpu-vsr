@@ -2,8 +2,8 @@
  * Action popup: settings controls and the active tab's live session readout.
  *
  * Writes go through UPDATE_SETTINGS (the service worker serialises read-modify-write of
- * chrome.storage.local); content scripts pick changes up via storage.onChanged and the
- * SETTINGS_CHANGED broadcast. The tab readout polls GET_TAB_STATE once per second.
+ * chrome.storage.local); content scripts pick changes up via storage.onChanged. The tab readout
+ * polls GET_TAB_STATE once per second.
  *
  * The target tab is the active tab of the current window, or `?tabId=<id>` when the popup page is
  * opened directly (e.g. in its own tab for inspection).
@@ -215,12 +215,17 @@ function renderStatus(videos: VideoReport[], settings: UserSettings | null): voi
     text = 'No video';
   }
   ui.status.dataset.state = state;
-  ui.status.textContent = text;
+  setText(ui.status, text);
+}
+
+/** The popup renders every second; writing equal text again would make live regions repeat it. */
+function setText(el: HTMLElement, text: string): void {
+  if (el.textContent !== text) el.textContent = text;
 }
 
 function syncRange(input: HTMLInputElement, output: HTMLOutputElement, value: number, format: (v: number) => string): void {
   if (document.activeElement !== input) input.value = String(value);
-  output.value = format(Number(input.value));
+  setText(output, format(Number(input.value)));
 }
 
 /** Both flags are needed: WebNN itself, and Core ML honouring deviceType 'npu'. */
@@ -368,7 +373,10 @@ function renderControls(settings: UserSettings | null, videos: VideoReport[]): v
       items.push(li);
     }
   }
-  ui.videos.replaceChildren(...items);
+  // Rebuilding an equal list would move a screen reader's cursor out of it.
+  const next = ui.videos.cloneNode() as HTMLUListElement;
+  next.append(...items);
+  if (!next.isEqualNode(ui.videos)) ui.videos.replaceChildren(...items);
 }
 
 async function update(patch: SettingsPatch): Promise<void> {

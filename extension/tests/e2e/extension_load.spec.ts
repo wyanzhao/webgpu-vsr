@@ -230,6 +230,17 @@ test.describe('extension load', () => {
     await expect(popup.locator('#videos li')).toHaveCount(4);
     await expect(popup.locator('#videos')).toContainText('Not applied (check 3 of 8)');
     await expect(popup.locator('#videos')).toContainText('Video is smaller than 128 x 128 CSS px');
+    // The popup renders every second; live regions with equal text must not change again.
+    const changes = await popup.evaluate(async () => {
+      let count = 0;
+      const observer = new MutationObserver((records) => { count += records.length; });
+      for (const el of document.querySelectorAll('[aria-live], [role="status"], [role="alert"], output')) {
+        observer.observe(el, { childList: true, characterData: true, subtree: true });
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2500));
+      return count;
+    });
+    expect(changes).toBe(0);
 
     // Removing the main video: it leaves the tab state at once (detached videos are not
     // reported) and its HUD is hidden, but the session is only destroyed after the 5 s grace period.
