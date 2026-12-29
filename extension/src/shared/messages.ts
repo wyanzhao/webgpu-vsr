@@ -30,6 +30,7 @@ import {
   TRUEHDR_MIDDLE_GRAY_MIN,
   TRUEHDR_SATURATION_MAX,
   TRUEHDR_SATURATION_MIN,
+  isAnePrecision,
   normalizeHostname,
   sanitizeSettingsPatch,
   sanitizeSettings,
@@ -269,6 +270,7 @@ export function isUserSettings(v: unknown): v is UserSettings {
     typeof v.hudEnabled !== 'boolean' ||
     typeof v.fastFp16 !== 'boolean' ||
     typeof v.vsrOnAne !== 'boolean' ||
+    !isAnePrecision(v.anePrecision) ||
     typeof v.trueHdrEnabled !== 'boolean' ||
     typeof v.trueHdrDebanding !== 'boolean' ||
     typeof v.vfgEnabled !== 'boolean' ||

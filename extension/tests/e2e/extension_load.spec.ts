@@ -126,6 +126,7 @@ test.describe('extension load', () => {
         hudEnabled: false,
         fastFp16: false,
         vsrOnAne: false,
+        anePrecision: 'int8',
         qualityLock: false,
         autoAne: false,
         profiles: {},

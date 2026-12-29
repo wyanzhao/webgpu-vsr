@@ -827,6 +827,22 @@ and not the networks, so it does not change. The power of CPU and GPU is about t
 High (`VSR_QUALITY=3`) keeps up with 1080p30, also with VFG and Auto HDR, and with 720p60. At 1080p60
 it reached 54 frames/s and dropped 20 frames in 8 s.
 
+**FP16 in the popup.** The FP16 choice runs the "before" networks of VSR with the shorter exchange and
+the `fastPrediction` form. `bench_native_playback.mjs` with `VSR_PRECISION=int8` and `fp16`, 6 s per run,
+while another program used 13 to 14 CPU cores:
+
+| Source | Features | Network | Host round trip ms: INT8 | FP16 | Frames/s: INT8 | FP16 |
+|---|---|---|---:|---:|---:|---:|
+| 1080p30 | VSR | Streaming Medium | 14 | 20–25 | 30 | 29–31 |
+| 1080p60 | VSR | Streaming Medium | 16 | 23–24 | 58 | 59–60 |
+| 1080p30 | VSR, Auto HDR, VFG | Streaming Medium | 21 | 27–28 | 60 | 60 |
+| 1080p30 | VSR | High | 34 | 129 | 31 | 22 |
+| 720p30 | VSR | High | | 21 | | 29 |
+| 720p60 | VSR | High | | 48 | | 50 |
+
+High with FP16 at 1080p is therefore not installed: it dropped 45 frames in 6 s, and the system takes
+minutes to specialize each of its networks above 1280x736.
+
 **Load limit.** High, flow and debander fill 67 % of a 1080p30 frame interval. On an idle Mac they ran
 on the Neural Engine without a dropped frame, so the limit of 70 % stays. While another program used
 13 cores, predictions took a third to a half longer and the flow ran on the GPU, at 56.5 to 60.5

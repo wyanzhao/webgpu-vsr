@@ -15,7 +15,7 @@
  * chrome://flags/#webnn-coreml-explicit-gpu-or-npu is enabled; {@link probeNeuralEngine} checks
  * this once per page lifetime.
  */
-import { isUnfoldedModel, type ModelId } from './types';
+import { isUnfoldedModel, type AnePrecision, type ModelId } from './types';
 import { MODEL_CHANNELS, UNFOLDED_HEAD_OUT, type LayerName, type TensorOp, type WeightBundle } from '../weights/types';
 import type { Size } from './geometry';
 
@@ -194,6 +194,8 @@ export interface CompactPart extends Size {
 /** What the native host may run for one source: VSR at `source` size and the other networks. */
 export interface CompactRequest {
   source: Size;
+  /** Of the VSR network. */
+  precision: AnePrecision;
   flow?: CompactPart;
   deband?: CompactPart;
 }

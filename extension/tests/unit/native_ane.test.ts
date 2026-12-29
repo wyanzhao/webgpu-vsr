@@ -2,11 +2,13 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { connectCoreML } from '../../src/pipeline/native_ane';
 import { CODED_SEGMENT, CODED_STRIDE, HOST_PROTOCOL, type AneNetwork, type CompactRequest } from '../../src/pipeline/ane_backend';
+import type { AnePrecision } from '../../src/pipeline/types';
 import type { WeightBundle } from '../../src/weights/types';
 
 const bundle = { model: 'streaming-low', manifest: { bundle_sha256: 'd'.repeat(64) } } as unknown as WeightBundle;
 const request: CompactRequest = {
   source: { width: 60, height: 34 },
+  precision: 'int8',
   flow: { width: 32, height: 32, digest: 'f'.repeat(64) },
   deband: { width: 32, height: 16, digest: 'b'.repeat(64) },
 };
@@ -27,12 +29,13 @@ describe('connectCoreML', () => {
   let requests: { slot: number; input: ArrayBuffer }[];
   let disconnect: ReturnType<typeof vi.fn>;
   let net: AneNetwork;
-  let connect: (parts: unknown, version?: number) => Promise<AneNetwork>;
+  let connect: (parts: unknown, version?: number, precision?: AnePrecision, error?: string) => Promise<AneNetwork>;
   const ALL = [[64, 64, 3], [32, 32, 5], [32, 16, 1]];
 
   beforeEach(async () => {
     let parts: unknown;
     let version: number | undefined;
+    let failure: string | undefined;
     requests = [];
     disconnect = vi.fn();
     let onMessage!: (msg: unknown) => void;
@@ -43,7 +46,7 @@ describe('connectCoreML', () => {
         connect: () => ({
           onDisconnect: { addListener: () => {} },
           onMessage: { addListener: (f: typeof onMessage) => { onMessage = f; } },
-          postMessage: (msg: Record<string, unknown>) => { setup = msg; onMessage({ ticket: 't', version, parts }); },
+          postMessage: (msg: Record<string, unknown>) => { setup = msg; onMessage(failure ? { error: failure } : { ticket: 't', version, parts }); },
           disconnect,
         }),
       },
@@ -61,10 +64,11 @@ describe('connectCoreML', () => {
       },
     };
     vi.stubGlobal('document', { createElement: () => frame, documentElement: { appendChild: () => load() } });
-    connect = (reply, hostVersion = HOST_PROTOCOL) => {
+    connect = (reply, hostVersion = HOST_PROTOCOL, precision = 'int8', error) => {
       parts = reply;
       version = hostVersion;
-      return connectCoreML(bundle, request);
+      failure = error;
+      return connectCoreML(bundle, { ...request, precision });
     };
     net = await connect(ALL);
   });
@@ -107,6 +111,22 @@ describe('connectCoreML', () => {
     ['no list', undefined],
   ])('rejects a host that answers with %s', async (_, parts) => {
     await expect(connect(parts)).rejects.toThrow('Bad Core ML endpoint');
+  });
+
+  it('asks for the FP16 network and says what to do if the host has none', async () => {
+    const fp16 = await connect(ALL, HOST_PROTOCOL, 'fp16');
+    expect((setup.parts as { model: string }[]).map((part) => part.model)).toEqual(['streaming-low-fp16', 'flow', 'deband']);
+    fp16.destroy();
+    // A host from before the FP16 networks does not know the name.
+    for (const error of ['model not installed', 'bad configuration']) {
+      await expect(connect(ALL, HOST_PROTOCOL, 'fp16', error)).rejects.toThrow('FP16 networks not installed');
+      await expect(connect(ALL, HOST_PROTOCOL, 'int8', error)).rejects.toThrow(error);
+    }
+    // High has FP16 networks for small sources only.
+    const high = { ...bundle, model: 'high' } as WeightBundle;
+    const at = (width: number, height: number) => connectCoreML(high, { ...request, precision: 'fp16', source: { width, height } });
+    await expect(at(1920, 1080)).rejects.toThrow('up to 720p');
+    await expect(at(1280, 720)).rejects.toThrow('not installed');
   });
 
   it('refuses a host with other messages before any frame is sent', async () => {

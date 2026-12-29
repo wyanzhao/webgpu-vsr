@@ -58,6 +58,7 @@ describe('defaults', () => {
       hudEnabled: false,
       fastFp16: false,
       vsrOnAne: false,
+      anePrecision: 'int8',
       qualityLock: false,
       autoAne: false,
       profiles: {},
@@ -244,6 +245,7 @@ describe('patches', () => {
     expect(settingsEqual(a, { ...a, sharpness: 0.55 })).toBe(false);
     expect(settingsEqual(a, { ...a, vsrEnabled: false })).toBe(false);
     expect(settingsEqual(a, { ...a, vsrOnAne: true })).toBe(false);
+    expect(settingsEqual(a, { ...a, anePrecision: 'fp16' })).toBe(false);
     expect(settingsEqual(a, { ...a, trueHdrEnabled: true })).toBe(false);
     expect(settingsEqual(a, { ...a, trueHdrLuminance: 1000 })).toBe(false);
     expect(settingsEqual(a, { ...a, trueHdrContrast: 110 })).toBe(false);
@@ -364,6 +366,16 @@ describe('storage helpers', () => {
     stop();
     expect(listeners.size).toBe(0);
   });
+});
+
+it('accepts the two Neural Engine precisions and keeps profiles from before there was a choice', () => {
+  const chosen = applySettingsPatch(defaultSettings(), { anePrecision: 'fp16' });
+  expect(chosen.anePrecision).toBe('fp16');
+  expect(applySettingsPatch(chosen, { anePrecision: 'int4' }).anePrecision).toBe('fp16');
+  expect(sanitizeSettings({ anePrecision: 'int4' }).anePrecision).toBe('int8');
+  const { anePrecision, ...old } = captureProfile({ ...chosen, qualityLevel: 2 });
+  expect(anePrecision).toBe('fp16');
+  expect(sanitizeSettings({ profiles: { 'site:example.org': old } }).profiles).toEqual({ 'site:example.org': { ...old, anePrecision: 'int8' } });
 });
 
 it('keeps site and screen snapshots independent, rejects malformed profiles and restores inherited settings', () => {

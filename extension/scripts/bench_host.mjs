@@ -1,5 +1,6 @@
 // Socket round trips of a 1080p frame through the native host, from a page without the extension or
-// the GPU. VSR_HOST selects another host binary with its models next to it.
+// the GPU. VSR_HOST selects another host binary with its models next to it, VSR_PRECISION=fp16 the
+// FP16 form of the VSR network.
 import { spawn } from 'node:child_process';
 import { readFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -8,7 +9,7 @@ import { join } from 'node:path';
 
 const digest = (file) => JSON.parse(readFileSync(`public/weights/${file}.json`)).bundle_sha256;
 const parts = [
-  { model: 'streaming-medium', width: 1920, height: 1088, digest: digest('streaming-medium_manifest') },
+  { model: `streaming-medium${process.env.VSR_PRECISION === 'fp16' ? '-fp16' : ''}`, width: 1920, height: 1088, digest: digest('streaming-medium_manifest') },
   { model: 'flow', width: 960, height: 544, digest: digest('vfg-small') },
   { model: 'deband', width: 960, height: 544, digest: digest('truehdr-deband') },
 ];

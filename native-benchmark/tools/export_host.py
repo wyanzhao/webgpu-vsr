@@ -16,6 +16,7 @@ installed network that contains it. YCbCr is BT.709 full range and only a transp
 
     make host-models                     every size below
     make host-models ARGS="--sizes 1920x1080 --models streaming-medium --parts vsr"
+    make host-models ARGS="--precisions int8"       without the FP16 form of the VSR networks
 """
 import argparse
 import hashlib
@@ -42,6 +43,9 @@ SIZES = ['640x360', '854x480', '960x540', '1280x720', '1920x1080',
          '480x360', '640x480', '960x720', '1440x1080',
          '1280x544', '1920x816', '1280x640', '1920x960',
          '360x640', '480x854', '720x1280', '1080x1920']
+# Above this many pixels High with FP16 is too slow for 30 fps and takes minutes to specialize.
+# HIGH_FP16_PIXELS in native_ane.ts repeats the limit for its error text.
+HIGH_FP16_LIMIT = 1280 * 736
 DEBAND_SIZES = ['960x544', '736x544', '1280x544', '1088x544', '544x960']
 FLOW_SIZES = ['960x544', '864x480', '640x368', '720x544', '544x960']
 half = np.float16
@@ -86,7 +90,71 @@ def pad(n):
 
 # --- VSR -----------------------------------------------------------------------------------------
 
-def vsr(bundle, width, height):
+def vsr_fp16(bundle, width, height):
+    """The network of the bundle as it is, in FP16."""
+    info = bundle.info
+    tensors = {(t['layer'], t['kind'], t['op']): t for t in info['tensors'].values()}
+    unfolded = info['model'] == 'high'
+    h, w = height // 2, width // 2
+
+    def conv(x, layer, op, elu=True, bias=True, channels=None):
+        weight = bundle.read(tensors[layer, 'weight', op], 'physical_shape').transpose(0, 3, 1, 2)
+        if channels:
+            weight = weight[:, channels]
+        extra = {'bias': bundle.read(tensors[layer, 'bias', op], 'physical_shape').reshape(-1)} if bias else {}
+        y = mb.conv(x=x, weight=np.ascontiguousarray(weight), **pad(weight.shape[2] // 2), **extra)
+        return mb.elu(x=y, alpha=1.0) if elu else y
+
+    def block(x, layer, channels=None):
+        y = conv(conv(x, layer, '3x3_0', channels=channels), layer, '3x3_1')
+        return mb.add(x=y, y=conv(x, layer, '1x1', elu=False, bias=False, channels=channels))
+
+    @program((1, 6, h, w))
+    def net(ycc):
+        # RGB in [-1, 1]: interleaved per phase for the folded models, per colour for High.
+        weight, offset = np.zeros((12, 6, 1, 1)), np.zeros(12)
+        for phase in range(4):
+            for c in range(3):
+                k = c * 4 + phase if unfolded else phase * 3 + c
+                weight[k, phase] = TO_RGB[c, 0] * 2 / 255
+                weight[k, 4:, 0, 0] = TO_RGB[c, 1:] * 2 / 255
+                offset[k] = TO_RGB[c, 0] * 2 * 128 / 255 - 1
+        x = mb.dequantize(input=ycc, scale=half(1))
+        x = mb.conv(x=x, weight=weight.astype(half), bias=offset.astype(half))
+        if unfolded:
+            x = mb.pixel_shuffle(x=x, upscale_factor=2)
+        # The fourth channel of each source pixel is always zero.
+        first = [0, 1, 2] if unfolded else [i for i in range(16) if i % 4 != 3]
+        skips = []
+        for i in range(4):
+            skips.append(block(x, f'rb{i}', first if i == 0 else None))
+            x = mb.avg_pool(x=skips[-1], kernel_sizes=[2, 2], strides=[2, 2], pad_type='valid')
+        x = block(x, 'rb4')
+        for j in range(4):
+            x = mb.upsample_nearest_neighbor(x=x, scale_factor_height=2, scale_factor_width=2)
+            x = block(mb.concat(values=[conv(x, f'tb{j}', '3x3_u'), skips[3 - j]], axis=1), f'tb{j}')
+        # The head adds T - 0.5 = tanh(z) / 2 to the baseline.
+        x = mb.tanh(x=conv(conv(x, 'sr', '3x3'), 'sr', '1x1', elu=False))
+        if unfolded:
+            x = mb.pixel_unshuffle(x=x, downscale_factor=np.uint32(2))
+
+        def index(c, y, x):
+            return (c * 4 + (y & 1) * 2 + (x & 1)) * 4 + (y >> 1) * 2 + (x >> 1) if unfolded else c * 16 + y * 4 + x
+        weight = np.zeros((24, 48, 1, 1))
+        for y4 in range(4):
+            for x4 in range(4):
+                for c in range(3):
+                    k = index(c, y4, x4)
+                    weight[y4 * 4 + x4, k] = TO_YCC[0, c]
+                    for a in (1, 2):
+                        weight[12 + a * 4 + (y4 >> 1) * 2 + (x4 >> 1), k] = TO_YCC[a, c] / 4
+        x = mb.conv(x=x, weight=(weight * 127.5).astype(half))
+        return mb.quantize(input=x, scale=half(1), output_dtype='int8', name='residual')
+
+    return convert(net, [('residual', np.int8)])
+
+
+def vsr_int8(bundle, width, height):
     """The network with 8-bit weights and activations, which takes about half of the FP16 time.
     tools/int8/train_int8.py fits its parameters to the FP16 network. The first block, the head and the
     terms of all additions stay in FP16: that costs a fifth of the time and takes away a third of the error.
@@ -369,7 +437,8 @@ def flow(bundle, width, height):
 # -------------------------------------------------------------------------------------------------
 
 PARTS = {
-    'vsr': (vsr, lambda name: (f'{name}_manifest.json', f'{name}.bin')),
+    'vsr-int8': (vsr_int8, lambda name: (f'{name}_manifest.json', f'{name}.bin')),
+    'vsr-fp16': (vsr_fp16, lambda name: (f'{name}_manifest.json', f'{name}.bin')),
     'deband': (deband, lambda name: ('truehdr-deband.json', 'truehdr-deband.bin')),
     'flow': (flow, lambda name: ('vfg-small.json', 'vfg-small.bin')),
 }
@@ -379,11 +448,11 @@ def export(job):
     part, name, width, height = job
     build, files = PARTS[part]
     bundle = Bundle(*files(name))
-    stem = f'{FORMAT}-{name}_{width}x{height}_{bundle.digest}'
+    stem = f'{FORMAT}-{name}{"-fp16" * (part == "vsr-fp16")}_{width}x{height}_{bundle.digest}'
     compiled, fitted = OUT / f'{stem}.mlmodelc', INT8 / f'{name}.npz'
     if compiled.is_dir():
         # The name holds the digest of the bundle, but not that of the 8-bit parameters.
-        if not fitted.exists() or fitted.stat().st_mtime < compiled.stat().st_mtime:
+        if part != 'vsr-int8' or fitted.stat().st_mtime < compiled.stat().st_mtime:
             return f'{stem} is up to date'
         shutil.rmtree(compiled)
     package = OUT / f'{stem}.mlpackage'
@@ -397,6 +466,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--sizes', default=','.join(SIZES), help='source sizes of the VSR networks')
     parser.add_argument('--models', default=','.join(MODELS))
+    parser.add_argument('--precisions', default='int8,fp16', help='of the VSR networks')
     parser.add_argument('--parts', default='vsr,deband,flow')
     parser.add_argument('--jobs', type=int, default=6)
     args = parser.parse_args()
@@ -406,7 +476,9 @@ def main():
         for name in args.models.split(','):
             for size in args.sizes.split(','):
                 width, height = ((int(n) + 31) // 32 * 32 for n in size.split('x'))
-                jobs.append(('vsr', name, width, height))
+                for precision in args.precisions.split(','):
+                    if (name, precision) != ('high', 'fp16') or width * height <= HIGH_FP16_LIMIT:
+                        jobs.append((f'vsr-{precision}', name, width, height))
     for part, sizes in (('deband', DEBAND_SIZES), ('flow', FLOW_SIZES)):
         if part in parts:
             jobs += [(part, part, *map(int, size.split('x'))) for size in sizes]

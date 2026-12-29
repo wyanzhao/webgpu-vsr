@@ -57,6 +57,9 @@ const ui = {
   aneRow: $<HTMLDivElement>('ane-row'),
   aneSub: $<HTMLSpanElement>('ane-sub'),
   vsrOnAne: $<HTMLInputElement>('vsr-on-ane'),
+  anePrecisionRow: $<HTMLDivElement>('ane-precision-row'),
+  anePrecision: $<HTMLSelectElement>('ane-precision'),
+  anePrecisionSub: $<HTMLSpanElement>('ane-precision-sub'),
   aneFlagsRow: $<HTMLDivElement>('ane-flags-row'),
   aneFlags: $<HTMLButtonElement>('ane-flags'),
   sharpness: $<HTMLInputElement>('sharpness'),
@@ -241,6 +244,12 @@ function renderAne(s: UserSettings, videos: VideoReport[]): void {
   const chromium = isChromium();
   ui.aneRow.hidden = !chromium;
   $('auto-row').hidden = !chromium;
+  // Only the host has both kinds of networks.
+  ui.anePrecisionRow.hidden = !chromium || !nativeHost;
+  ui.anePrecision.value = s.anePrecision;
+  ui.anePrecisionSub.textContent = s.anePrecision === 'fp16'
+    ? `The original network, about half as fast${s.qualityLevel === 3 ? ', up to 720p' : ''}`
+    : 'About twice as fast, close to the original';
   $<HTMLInputElement>('auto-ane').checked = s.autoAne;
   $<HTMLInputElement>('auto-ane').disabled = !('ml' in navigator) && !nativeHost && !s.autoAne;
   if (!chromium) {
@@ -265,10 +274,8 @@ function renderAne(s: UserSettings, videos: VideoReport[]): void {
     ui.aneSub.textContent = executionLabels[execution] + (!vfg.length ? '' : vfg.every((v) => v.telemetry?.aneFlow) ? ' · with Frame Gen' : ' · GPU Frame Gen');
   } else if (s.autoAne) {
     ui.aneSub.textContent = 'Automatic selection · WebGPU for standalone Low';
-  } else if (webnn) {
-    ui.aneSub.textContent = 'Experimental: VSR on the ANE via WebNN';
   } else {
-    ui.aneSub.textContent = 'Experimental: Low and Medium on the ANE via the Core ML host';
+    ui.aneSub.textContent = `Experimental: VSR on the ANE via ${nativeHost ? 'the Core ML host' : 'WebNN'}`;
   }
   ui.aneFlagsRow.hidden = available && !(fallback && /flags/.test(fallback));
 }
@@ -491,6 +498,7 @@ function bind(): void {
   ui.vsrEnabled.addEventListener('change', () => void update({ vsrEnabled: ui.vsrEnabled.checked }));
   ui.fastFp16.addEventListener('change', () => void update({ fastFp16: ui.fastFp16.checked }));
   ui.vsrOnAne.addEventListener('change', () => void update({ vsrOnAne: ui.vsrOnAne.checked }));
+  ui.anePrecision.addEventListener('change', () => void update({ anePrecision: ui.anePrecision.value as UserSettings['anePrecision'] }));
   ui.aneFlags.addEventListener('click', () => {
     const url = 'ml' in navigator ? ANE_FLAG_URL : WEBNN_FLAG_URL;
     chrome.tabs.create({ url }).catch((err: unknown) => {
@@ -576,7 +584,7 @@ function bind(): void {
 
 /** The host answers an empty setup with an error and exits; Chrome rejects if none is registered. */
 async function probeNativeHost(): Promise<void> {
-  if (!isChromium() || 'ml' in navigator || !chrome.runtime.sendNativeMessage) return;
+  if (!isChromium() || !chrome.runtime.sendNativeMessage) return;
   try {
     await chrome.runtime.sendNativeMessage(CORE_ML_HOST, {});
     nativeHost = true;

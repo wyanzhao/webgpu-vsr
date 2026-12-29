@@ -7,7 +7,7 @@
  * every read goes through {@link sanitizeSettings}.
  */
 
-import type { ModelId } from '../pipeline/types';
+import type { AnePrecision, ModelId } from '../pipeline/types';
 
 /** 1 = RTX VSR Low, 2 = RTX VSR Medium, 3 = RTX VSR High (unfolded). Stored quality 0 migrates to Low. */
 export type QualityLevel = 1 | 2 | 3;
@@ -42,6 +42,7 @@ export const SETTINGS_PATCH_KEYS = [
   'hudEnabled',
   'fastFp16',
   'vsrOnAne',
+  'anePrecision',
   'trueHdrEnabled',
   'trueHdrLuminance',
   'trueHdrContrast',
@@ -73,6 +74,7 @@ export interface UserSettings {
    * #webnn-coreml-explicit-gpu-or-npu; otherwise the session reports an error (only autoAne falls back to WebGPU).
    */
   vsrOnAne: boolean;
+  anePrecision: AnePrecision;
   /** Enable RTX Video Auto HDR (TrueHDR SDR-to-HDR). */
   trueHdrEnabled: boolean;
   /** Target HDR display peak luminance in nits (400..2000, default 650). */
@@ -112,6 +114,7 @@ export interface SettingsPatch {
   hudEnabled?: boolean;
   fastFp16?: boolean;
   vsrOnAne?: boolean;
+  anePrecision?: AnePrecision;
   trueHdrEnabled?: boolean;
   trueHdrLuminance?: number;
   trueHdrContrast?: number;
@@ -137,6 +140,7 @@ export const DEFAULT_SETTINGS: Readonly<UserSettings> = Object.freeze({
   hudEnabled: false,
   fastFp16: false,
   vsrOnAne: false,
+  anePrecision: 'int8',
   trueHdrEnabled: false,
   trueHdrLuminance: 650,
   trueHdrContrast: 100,
@@ -259,7 +263,7 @@ function sanitizeOverrides(raw: unknown): Record<string, boolean> {
 
 // Store only rendering parameters. Site blocking, master switch and HUD stay global.
 const PROFILE_FIELDS = [
-  'qualityLevel', 'modelProfile', 'sharpness', 'fastFp16', 'vsrOnAne', 'autoAne', 'qualityLock',
+  'qualityLevel', 'modelProfile', 'sharpness', 'fastFp16', 'vsrOnAne', 'anePrecision', 'autoAne', 'qualityLock',
   'trueHdrEnabled', 'trueHdrDebanding', 'trueHdrLuminance', 'trueHdrContrast',
   'trueHdrSaturation', 'trueHdrMiddleGray', 'vfgEnabled', 'vfgShotCutDetection',
 ] as const;
@@ -297,12 +301,17 @@ function readProfiles(raw: unknown, patch: boolean): Record<string, PlaybackProf
     else if (isRecord(value)) {
       // Never recurse into a nested profiles dictionary.
       const clean = captureProfile(sanitizeSettings({ ...value, profiles: undefined, siteOverrides: undefined }));
-      if (!PROFILE_FIELDS.every(k => clean[k] === value[k])) continue;
+      // Profiles saved before the precision could be chosen have no value for it.
+      if (!PROFILE_FIELDS.every(k => clean[k] === value[k] || (k === 'anePrecision' && value[k] === undefined))) continue;
       result[key] = clean;
     } else continue;
     count++;
   }
   return result;
+}
+
+export function isAnePrecision(v: unknown): v is AnePrecision {
+  return v === 'int8' || v === 'fp16';
 }
 
 /** Turns any stored value into valid settings, falling back to the default per field. */
@@ -318,6 +327,7 @@ export function sanitizeSettings(raw: unknown): UserSettings {
     hudEnabled: typeof raw.hudEnabled === 'boolean' ? raw.hudEnabled : base.hudEnabled,
     fastFp16: typeof raw.fastFp16 === 'boolean' ? raw.fastFp16 : base.fastFp16,
     vsrOnAne: typeof raw.vsrOnAne === 'boolean' ? raw.vsrOnAne : base.vsrOnAne,
+    anePrecision: isAnePrecision(raw.anePrecision) ? raw.anePrecision : base.anePrecision,
     trueHdrEnabled: typeof raw.trueHdrEnabled === 'boolean' ? raw.trueHdrEnabled : base.trueHdrEnabled,
     trueHdrLuminance: coerceTrueHdrLuminance(raw.trueHdrLuminance) ?? base.trueHdrLuminance,
     trueHdrContrast: coerceTrueHdrContrast(raw.trueHdrContrast) ?? base.trueHdrContrast,
@@ -351,6 +361,7 @@ export function sanitizeSettingsPatch(raw: unknown): SettingsPatch | null {
   if (typeof raw.hudEnabled === 'boolean') patch.hudEnabled = raw.hudEnabled;
   if (typeof raw.fastFp16 === 'boolean') patch.fastFp16 = raw.fastFp16;
   if (typeof raw.vsrOnAne === 'boolean') patch.vsrOnAne = raw.vsrOnAne;
+  if (isAnePrecision(raw.anePrecision)) patch.anePrecision = raw.anePrecision;
   if (typeof raw.trueHdrEnabled === 'boolean') patch.trueHdrEnabled = raw.trueHdrEnabled;
   const lum = coerceTrueHdrLuminance(raw.trueHdrLuminance);
   if (lum !== null) patch.trueHdrLuminance = lum;
@@ -416,6 +427,7 @@ export function settingsEqual(a: UserSettings, b: UserSettings): boolean {
     a.hudEnabled !== b.hudEnabled ||
     a.fastFp16 !== b.fastFp16 ||
     a.vsrOnAne !== b.vsrOnAne ||
+    a.anePrecision !== b.anePrecision ||
     a.trueHdrEnabled !== b.trueHdrEnabled ||
     a.trueHdrLuminance !== b.trueHdrLuminance ||
     a.trueHdrContrast !== b.trueHdrContrast ||

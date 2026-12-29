@@ -40,6 +40,8 @@ const INPUT_CHUNK_BYTES = 256 * 1024;
 
 /** A frame message starts with this many bytes. Byte i is 1 if the frame uses part i. */
 const HEADER_BYTES = 256;
+/** The largest source that has an FP16 network of High, as HIGH_FP16_LIMIT in export_host.py. */
+const HIGH_FP16_PIXELS = 1280 * 736;
 
 function layoutOf(request: CompactRequest, names: readonly ('vsr' | 'flow' | 'deband')[], parts: Endpoint['parts']): CompactLayout {
   const sizes: Record<string, Size | null> = {};
@@ -98,7 +100,12 @@ export async function connectCoreML(bundle: WeightBundle, request: CompactReques
       port.onMessage.addListener(msg => {
         clearTimeout(timer);
         if (typeof msg.ticket !== 'string') {
-          reject(Error(msg.error || 'Bad Core ML endpoint'));
+          // A host without these networks, or one from before they existed.
+          const missing = request.precision === 'fp16' && /^(model not installed|bad configuration)$/.test(msg.error);
+          const { width, height } = request.source;
+          reject(Error(!missing ? msg.error || 'Bad Core ML endpoint'
+            : bundle.model === 'high' && width * height > HIGH_FP16_PIXELS ? 'High with FP16 weights takes sources up to 720p, choose INT8 or Medium'
+              : 'FP16 networks not installed, rebuild the host and its networks'));
         } else if (msg.version !== HOST_PROTOCOL) {
           reject(Error('Core ML host is out of date, rebuild it'));
         } else resolve(msg);
@@ -108,7 +115,7 @@ export async function connectCoreML(bundle: WeightBundle, request: CompactReques
         version: HOST_PROTOCOL,
         chunk: OUTPUT_CHUNK_BYTES,
         parts: names.map((name) => name === 'vsr'
-          ? part(bundle.model, { ...request.source, digest: bundle.manifest.bundle_sha256 })
+          ? part(bundle.model + (request.precision === 'fp16' ? '-fp16' : ''), { ...request.source, digest: bundle.manifest.bundle_sha256 })
           : part(name, request[name]!)),
       });
     });

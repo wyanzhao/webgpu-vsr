@@ -298,6 +298,17 @@ async function checkParts(path) {
   host.stop();
   assert.equal(await host.exited, 0);
 
+  // The FP16 form of a network has the same tensors. Its picture is close, but not equal.
+  const fp16 = await launch(path, [{ ...vsr(600, 330), model: 'streaming-low-fp16' }]);
+  assert.deepEqual(fp16.parts[0], [w, h]);
+  const exact = await new Client(fp16.port).ready(fp16.token);
+  exact.socket.write(input([1, 0, 0]));
+  const original = await exact.residual(sizes[0]);
+  const difference = original.reduce((sum, v, i) => sum + Math.abs((v << 24 >> 24) - (all[0][i] << 24 >> 24)), 0) / original.length;
+  assert.ok(difference > 0 && difference < 4, `INT8 and FP16 differ by ${difference} on average`);
+  fp16.stop();
+  await fp16.exited;
+
   // Only the first network is required.
   const partial = await launch(path, [vsr(640, 360), { ...flow, width: 16 }]);
   assert.equal(partial.parts[1], null);

@@ -31,7 +31,7 @@ import {
   TrueHdrPipeline,
   type TrueHdrParams,
 } from './truehdr_pipeline';
-import { isUnfoldedModel, modelSizeOf, type CanvasMode, type FrameSource, type GpuContext, type ModelId } from './types';
+import { isUnfoldedModel, modelSizeOf, type AnePrecision, type CanvasMode, type FrameSource, type GpuContext, type ModelId } from './types';
 import { VfgPipeline } from './vfg_pipeline';
 import { defaultWeightsBaseUrl, VsrPipeline } from './vsr_pipeline';
 import {
@@ -104,6 +104,8 @@ export interface ComposedPipelineConfig {
    * VFG and TrueHDR; see ane_backend.ts). Absent or null = WebGPU.
    */
   aneNetwork?: AneNetworkFactory | null;
+  /** Weights of the VSR network on the Core ML host (default 'int8'). */
+  anePrecision?: AnePrecision;
   /** Reserve one result for display while two predictions overlap. */
   paceAne?: boolean;
 }
@@ -299,6 +301,7 @@ export class ComposedPipeline {
   private readonly paceAne: boolean;
   private readonly stagedOutputs: GPUTexture[] = [];
   private readonly aneFactory: AneNetworkFactory | null;
+  private readonly anePrecision: AnePrecision;
   private aneNet: AneNetwork | null = null;
   private aneNetKey = '';
   /** Conversions to and from the 8-bit messages of a 'compact' network, with their parameters. */
@@ -362,6 +365,7 @@ export class ComposedPipeline {
     this.vfgWeightsArg = config.vfgWeights;
     this.paceAne = !!config.paceAne;
     this.aneFactory = config.vsr ? (config.aneNetwork ?? null) : null;
+    this.anePrecision = config.anePrecision ?? 'int8';
   }
 
   /** True when the VSR U-Net body runs on the Neural Engine (aneIngest / aneRunNetwork / aneEncodePresent). */
@@ -399,7 +403,7 @@ export class ComposedPipeline {
   /** Telemetry / HUD model identifier for the active feature combination. */
   activeModelLabel(): string {
     if (this.features.vsr) {
-      return `rtx-vsr-${this.vsrModel}${this.vsrFastFp16 ? '-fp16' : ''}${this.aneNet?.native ? '-coreml-ane' : this.aneMode ? '-ane' : ''}`;
+      return `rtx-vsr-${this.vsrModel}${this.vsrFastFp16 ? '-fp16' : ''}${this.aneNet?.native ? `-coreml-${this.anePrecision}-ane` : this.aneMode ? '-ane' : ''}`;
     }
     if (this.features.vfg && this.features.trueHdr) return 'vfg+truehdr';
     if (this.features.trueHdr) return 'truehdr';
@@ -1300,7 +1304,7 @@ export class ComposedPipeline {
     const bundle = await this.resolveVsrBundle();
     const unfolded = isUnfoldedModel(this.vsrModel);
     const level0 = levelSizes(inW, inH, unfolded ? 1 : 2, unfolded ? 16 : undefined)[0]!;
-    const request: CompactRequest = { source: { width: inW, height: inH } };
+    const request: CompactRequest = { source: { width: inW, height: inH }, precision: this.anePrecision };
     if (vfg) {
       const { padW, padH } = computeVfgGeometry(inW, inH, this.vfgTargetHeight);
       request.flow = { width: padW, height: padH, digest: vfg.manifest.bundle_sha256 };

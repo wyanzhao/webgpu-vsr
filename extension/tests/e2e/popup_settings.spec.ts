@@ -47,6 +47,7 @@ const EXPECTED = {
   hudEnabled: true,
   fastFp16: true,
   vsrOnAne: false,
+  anePrecision: 'int8',
   qualityLock: false,
   autoAne: false,
   profiles: {},
@@ -291,12 +292,13 @@ test('two profile edits made before the first write returns are both kept', asyn
 });
 
 test('a registered Core ML host enables the Neural Engine switches without WebNN', async ({ userDataDir }) => {
-  const { context, extensionId } = await launch(userDataDir);
+  const { context, worker, extensionId } = await launch(userDataDir);
   try {
     const without = await openPopup(context, extensionId);
     expect(await without.evaluate(() => 'ml' in navigator)).toBe(false);
     await expect(without.locator('#vsr-on-ane')).toBeDisabled();
     await expect(without.locator('#ane-flags-row')).toBeVisible();
+    await expect(without.locator('#ane-precision-row')).toBeHidden();
 
     // Stands in for native-benchmark/Host: a length-prefixed error reply to an empty setup.
     const host = join(userDataDir, 'host.sh');
@@ -311,6 +313,11 @@ test('a registered Core ML host enables the Neural Engine switches without WebNN
     await expect(popup.locator('#auto-ane')).toBeEnabled();
     await expect(popup.locator('#ane-sub')).toContainText('Core ML host');
     await expect(popup.locator('#ane-flags-row')).toBeHidden();
+    await expect(popup.locator('#ane-precision')).toHaveValue('int8');
+    await popup.locator('#ane-precision').selectOption('fp16');
+    await expect.poll(async () => ((await storedSettings(worker)) as { anePrecision: string }).anePrecision).toBe('fp16');
+    await expect(popup.locator('#ane-precision-sub')).toContainText('original network');
+    await expectPopupFits(popup);
   } finally {
     await context.close();
   }

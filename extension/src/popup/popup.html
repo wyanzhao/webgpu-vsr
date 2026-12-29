@@ -89,7 +89,7 @@
           <div class="row">
             <label class="row-label" for="fast-fp16">
               <span class="row-title">Fast FP16</span>
-              <span class="row-sub">Faster native FP16 compute</span>
+              <span class="row-sub">Faster native FP16 compute on WebGPU</span>
             </label>
             <input id="fast-fp16" class="switch" type="checkbox" role="switch" />
           </div>
@@ -99,6 +99,16 @@
               <span id="ane-sub" class="row-sub">Experimental: VSR on the ANE via WebNN</span>
             </label>
             <input id="vsr-on-ane" class="switch" type="checkbox" role="switch" />
+          </div>
+          <div id="ane-precision-row" class="row column" hidden>
+            <div class="row-head">
+              <label class="row-title" for="ane-precision">Neural Engine weights</label>
+              <select id="ane-precision" class="select">
+                <option value="int8">INT8</option>
+                <option value="fp16">FP16</option>
+              </select>
+            </div>
+            <span id="ane-precision-sub" class="row-sub">About twice as fast, close to the original</span>
           </div>
           <div id="ane-flags-row" class="row reset-row" hidden>
             <button id="ane-flags" class="btn-secondary" type="button">Open WebNN flags</button>

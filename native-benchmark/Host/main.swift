@@ -72,6 +72,7 @@ final class Tensor {
 final class Network {
     /// Part of every model file name. Change it together with FORMAT in tools/export_host.py.
     static let format = "c3"
+    /// With the suffix -fp16 the network runs in FP16 instead of 8 bits.
     static let vsr: Set = ["low", "medium", "streaming-low", "streaming-medium", "highbitrate-low", "highbitrate-medium", "high"]
     /// One instance per lane of the engine, because a synchronous prediction is not thread safe.
     private var models: [MLModel]
@@ -87,7 +88,7 @@ final class Network {
     /// A source may be padded up to the size of a VSR network, so the smallest one that contains it
     /// will do. The other networks take resampled pictures of one exact size.
     init(_ part: Part) throws {
-        let padded = Network.vsr.contains(part.model)
+        let padded = Network.vsr.contains(part.model.hasSuffix("-fp16") ? String(part.model.dropLast(5)) : part.model)
         guard padded || part.model == "deband" || part.model == "flow",
               part.digest.count == 64, part.digest.allSatisfy(\.isHexDigit),
               (16...4096).contains(part.width), (16...4096).contains(part.height) else { throw HostError("bad configuration") }
@@ -605,6 +606,7 @@ if let at = CommandLine.arguments.firstIndex(of: "--prepare") {
         print("no such \(Network.format) network in \(directory.path)")
         exit(1)
     }
+    setlinebuf(stdout)
     for name in names.sorted() {
         let start = DispatchTime.now().uptimeNanoseconds
         do {

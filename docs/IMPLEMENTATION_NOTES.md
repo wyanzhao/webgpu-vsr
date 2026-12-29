@@ -792,11 +792,17 @@ documents the tensors.
 - **Order:** the host runs all networks of a frame before those of the next frame. Alternating would
   leave the Neural Engine idle, because both frames would end together. Two threads predict, each with
   a model instance of its own, so that the next prediction is queued before the current one ends.
-- **8-bit networks:** VSR runs with 8-bit weights and activations. The first block, the head and the
+- **8-bit networks:** by default VSR runs with 8-bit weights and activations. The first block, the head and the
   terms of additions stay in FP16. `tools/int8/train_int8.py` fits the parameters in `Host/int8` to
   the FP16 network, and `export_host.py` refuses parameters that belong to another weight bundle. The
   output is close to the FP16 network, not equal. The flow and the debander are FP16. WebGPU results
   are not affected.
+- **Choice of precision (`anePrecision`, default `'int8'`):** `'fp16'` asks for `<model>-fp16`, the
+  original network with the same 8-bit tensors at its ends. Only the host has the choice. A change
+  builds the new networks while the current ones keep drawing, and it retries the Neural Engine after
+  a failure. Without the Neural Engine it rebuilds nothing. If the FP16 network is missing, the
+  session does not take the 8-bit one instead: it goes on to WebNN or reports an error. High has FP16
+  networks up to 1280x736 only (`HIGH_FP16_LIMIT`).
 - **Specialization:** the host loads each network at once in its default form and replaces it in the
   background by the `fastPrediction` form, which gives the same bytes. The system creates that form
   once per network and macOS build. `make host-models` does so in advance with `--prepare`. A session

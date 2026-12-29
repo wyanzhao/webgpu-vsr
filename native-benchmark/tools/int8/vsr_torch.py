@@ -89,7 +89,7 @@ def convolution(weights):
 
 
 def network(x, conv, high, quantized=lambda x, name: x, folded=False):
-    """The residual before it is rounded to 8 bits. `folded` is the form of the 8-bit network, see vsr() there."""
+    """The residual before it is rounded to 8 bits. `folded` is the form of the 8-bit network, see vsr_int8() there."""
     to_rgb, offset, to_ycc = COLOR[high]
     def ce(x, layer, op):
         return quantized(elu(conv(x, layer, op)), f'{layer}.{op}')

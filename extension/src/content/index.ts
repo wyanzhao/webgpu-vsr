@@ -371,6 +371,7 @@ export class ContentController {
       next.fastFp16 !== previous.fastFp16 ||
       next.autoAne !== previous.autoAne ||
       next.vsrOnAne !== previous.vsrOnAne ||
+      next.anePrecision !== previous.anePrecision ||
       next.vsrEnabled !== previous.vsrEnabled ||
       next.trueHdrEnabled !== previous.trueHdrEnabled ||
       next.vfgEnabled !== previous.vfgEnabled ||

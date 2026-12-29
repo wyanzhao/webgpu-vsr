@@ -7,6 +7,12 @@
 
 export type ModelSize = 'low' | 'medium' | 'high';
 
+/**
+ * Weights of the VSR networks on the Neural Engine host: 'int8' takes about half the time, 'fp16'
+ * returns the picture of the original network. WebGPU and WebNN always use the original weights.
+ */
+export type AnePrecision = 'int8' | 'fp16';
+
 export type ModelId =
   | 'low'
   | 'medium'

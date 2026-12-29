@@ -72,5 +72,6 @@ setting.
 - **Precision.** The GPU path is exact. The Neural Engine path is not: the exchange and most of the
   VSR network use 8 bits, which halves the time. Its pictures match the FP16 network with 49 to 54 dB
   PSNR on average, and small text differs most. See
-  [8-bit VSR networks](BENCHMARKS.md#8-bit-vsr-networks-and-shorter-host-exchange).
+  [8-bit VSR networks](BENCHMARKS.md#8-bit-vsr-networks-and-shorter-host-exchange). The popup offers
+  the FP16 network as well, for those who prefer its picture to the shorter time.
 - **Debander input.** On the Neural Engine it sees the source picture instead of the VSR output.

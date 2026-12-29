@@ -4,6 +4,7 @@
 //   VSR_HOST     other host binary, with its models next to it
 //   VSR_CASES    comma-separated WIDTHxHEIGHT@FPSxRATE list (default 1920x1080@30x2)
 //   VSR_QUALITY  1 for Low, 2 for Medium (default)
+//   VSR_PRECISION  int8 (default) or fp16 networks
 //   VSR_SECONDS  measured time per case (default 10)
 //   VSR_VFG=1    with 2x frame generation
 //   VSR_HDR=1    with Auto HDR, in a forced HDR color profile
@@ -105,7 +106,7 @@ try {
   await sleep(500);
   await evaluate(`(async () => { const { settings } = await chrome.storage.local.get('settings');
     await chrome.storage.local.set({ settings: { ...settings, qualityLevel: ${quality}, qualityLock: true, fastFp16: false,
-      vfgEnabled: ${flag('VSR_VFG')}, trueHdrEnabled: ${flag('VSR_HDR')}, vsrOnAne: ${!flag('VSR_GPU')}, autoAne: false } }); })()`);
+      vfgEnabled: ${flag('VSR_VFG')}, trueHdrEnabled: ${flag('VSR_HDR')}, vsrOnAne: ${!flag('VSR_GPU')}, anePrecision: '${process.env.VSR_PRECISION || 'int8'}', autoAne: false } }); })()`);
   for (const [index, { name, fps, rate }] of cases.entries()) {
     const url = origin + index;
     const { targetId } = await send('Target.createTarget', { url });

@@ -45,7 +45,7 @@ import { RollingWindow, TimingTracker } from '../pipeline/timing';
 import type { TrueHdrParams } from '../pipeline/truehdr_pipeline';
 import { defaultAneNetworkFactory, type AneNetworkFactory } from '../pipeline/ane_backend';
 import { withNativeAne } from '../pipeline/native_ane';
-import { modelSizeOf, type CanvasMode, type FrameTiming, type GpuContext, type ModelId, type QualityTier, type SRComputePipeline } from '../pipeline/types';
+import { modelSizeOf, type AnePrecision, type CanvasMode, type FrameTiming, type GpuContext, type ModelId, type QualityTier, type SRComputePipeline } from '../pipeline/types';
 import { VsrPipeline, defaultWeightsBaseUrl } from '../pipeline/vsr_pipeline';
 import { loadWeightBundle } from '../weights/loader';
 import { loadTrueHdrBundle, type TrueHdrBundle } from '../weights/truehdr_loader';
@@ -493,6 +493,8 @@ interface PipelineSpec {
   vfg: boolean;
   /** VSR U-Net body on the Neural Engine. */
   ane: boolean;
+  /** Of the Neural Engine networks, always 'int8' without them, so that a change rebuilds nothing. */
+  anePrecision: AnePrecision;
   paceAne: boolean;
   tier: QualityTier;
   fastFp16: boolean;
@@ -600,7 +602,7 @@ function sameSpec(a: PipelineSpec, b: PipelineSpec): boolean {
     a.vsr === b.vsr &&
     a.trueHdr === b.trueHdr &&
     a.vfg === b.vfg &&
-    a.ane === b.ane && a.paceAne === b.paceAne &&
+    a.ane === b.ane && a.anePrecision === b.anePrecision && a.paceAne === b.paceAne &&
     a.tier === b.tier &&
     a.fastFp16 === b.fastFp16 &&
     a.inWidth === b.inWidth &&
@@ -611,7 +613,7 @@ function sameSpec(a: PipelineSpec, b: PipelineSpec): boolean {
 }
 
 function sameFeatureShape(a: PipelineSpec, b: PipelineSpec): boolean {
-  return a.vsr === b.vsr && a.trueHdr === b.trueHdr && a.vfg === b.vfg && a.ane === b.ane && a.paceAne === b.paceAne && a.tier === b.tier && a.fastFp16 === b.fastFp16;
+  return a.vsr === b.vsr && a.trueHdr === b.trueHdr && a.vfg === b.vfg && a.ane === b.ane && a.anePrecision === b.anePrecision && a.paceAne === b.paceAne && a.tier === b.tier && a.fastFp16 === b.fastFp16;
 }
 
 function errorMessage(err: unknown): string {
@@ -870,7 +872,10 @@ export class VideoSRSession implements VideoSessionHandle {
       settings.qualityLevel !== previous.qualityLevel ||
       settings.modelProfile !== previous.modelProfile ||
       settings.fastFp16 !== previous.fastFp16 ||
-      settings.autoAne !== previous.autoAne || settings.vsrOnAne !== previous.vsrOnAne;
+      settings.autoAne !== previous.autoAne || settings.vsrOnAne !== previous.vsrOnAne ||
+      settings.anePrecision !== previous.anePrecision;
+    // The FP16 networks may be missing where the others are installed.
+    if (settings.anePrecision !== previous.anePrecision) this.aneDisabledReason = null;
     if (settings.autoAne !== previous.autoAne || settings.vsrOnAne !== previous.vsrOnAne) {
       // Choosing the backend again is the user's cue to retry the Neural Engine.
       this.aneDisabledReason = null;
@@ -906,7 +911,8 @@ export class VideoSRSession implements VideoSessionHandle {
           this.pendingSpec.vsr !== desired.vsr ||
           this.pendingSpec.trueHdr !== desired.trueHdr ||
           this.pendingSpec.vfg !== desired.vfg ||
-          this.pendingSpec.ane !== this.wantsAne(desired)
+          this.pendingSpec.ane !== this.wantsAne(desired) ||
+          (this.pendingSpec.ane && this.pendingSpec.anePrecision !== settings.anePrecision)
         ) {
           this.cancelPipelineBuild();
         }
@@ -1503,6 +1509,7 @@ export class VideoSRSession implements VideoSessionHandle {
         trueHdr: desired.trueHdr,
         vfg: desired.vfg,
         ane: wantedAne,
+        anePrecision: wantedAne ? this.settings.anePrecision : 'int8',
         paceAne: wantedAne && !desired.vfg && this.video.playbackRate >= 1.75,
         tier: wanted,
         fastFp16: wantedFastFp16,
@@ -1531,7 +1538,7 @@ export class VideoSRSession implements VideoSessionHandle {
         this.requestPipeline(wantedSpec);
         return;
       }
-      if (active.tier !== wanted || active.fastFp16 !== wantedFastFp16 || active.paceAne !== wantedSpec.paceAne) {
+      if (active.tier !== wanted || active.fastFp16 !== wantedFastFp16 || active.anePrecision !== wantedSpec.anePrecision || active.paceAne !== wantedSpec.paceAne) {
         // Quality or precision mode change: build the new pipeline while the current one keeps drawing.
         this.requestPipeline(wantedSpec);
       }
@@ -2489,6 +2496,7 @@ export class VideoSRSession implements VideoSessionHandle {
             vfgShotCutDetection: this.settings.vfgShotCutDetection,
             paceAne: spec.paceAne,
             aneNetwork: spec.ane ? this.services.aneNetwork : null,
+            anePrecision: spec.anePrecision,
           },
           gpu,
         );

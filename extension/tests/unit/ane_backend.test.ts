@@ -1702,6 +1702,51 @@ describe('VideoSRSession ANE scheduler', () => {
     r.session.destroy();
   });
 
+  it('changes the precision of the networks while the current ones keep drawing', async () => {
+    const r = aneSessionRig({ initial: { qualityLevel: 2 } });
+    const change = async (patch: Partial<UserSettings>) => {
+      r.settings.current = { ...r.settings.current, ...patch };
+      r.session.updateSettings(r.settings.current);
+      r.frame();
+      await flush();
+    };
+    r.session.attach();
+    await flush();
+    expect(r.created.map((c) => c.config.anePrecision)).toEqual(['int8']);
+    const before = r.created[0]!.ingestedSlots.length;
+    await change({ anePrecision: 'fp16' });
+    expect(r.created.map((c) => c.config.anePrecision)).toEqual(['int8', 'fp16']);
+    expect(r.created[0]!.ingestedSlots.length).toBeGreaterThan(before);
+    r.frame();
+    await flush();
+    expect(r.created[0]!.destroyed).toBe(true);
+    expect(r.calls.errors).toEqual([]);
+
+    // On WebGPU the choice has no effect, so nothing is built again.
+    await change({ vsrOnAne: false });
+    const count = r.created.length;
+    await change({ anePrecision: 'int8' });
+    expect(r.created).toHaveLength(count);
+    r.session.destroy();
+  });
+
+  it('tries the Neural Engine again when the precision changes', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const r = aneSessionRig({ failAneInit: true, initial: { autoAne: true, qualityLevel: 2, anePrecision: 'fp16' } });
+    r.session.attach();
+    await flush();
+    const count = r.created.length;
+    expect(r.created[count - 1]!.config.aneNetwork).toBeNull();
+    r.settings.current = { ...r.settings.current, anePrecision: 'int8' };
+    r.session.updateSettings(r.settings.current);
+    r.frame();
+    await flush();
+    expect(r.created[count]!.config).toMatchObject({ anePrecision: 'int8' });
+    expect(r.created[count]!.config.aneNetwork).toBeTruthy();
+    r.session.destroy();
+    warn.mockRestore();
+  });
+
   it('falls back to WebGPU when ANE init fails, reports aneFallback, and retries when toggled', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     const r = aneSessionRig({ failAneInit: true, initial: { autoAne: true, qualityLevel: 2 } });
@@ -1914,6 +1959,7 @@ describe('VideoSRSession ANE scheduler', () => {
   it('validates settings/telemetry schema and formats HUD lines for ANE and fallback', () => {
     expect(isUserSettings(defaultSettings())).toBe(true);
     expect(isUserSettings({ ...defaultSettings(), vsrOnAne: 'yes' })).toBe(false);
+    expect(isUserSettings({ ...defaultSettings(), anePrecision: 'fp32' })).toBe(false);
 
     const base: SessionTelemetry = {
       inputWidth: 960,

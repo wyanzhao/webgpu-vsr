@@ -247,6 +247,10 @@ GPU completion after the video callback. Display scanout and decoder time are ou
     no longer means that those frames were missed. For a 60 Hz display and a 60 fps source
     at 2×, expect the player to discard about half of the 120 source frames per second.
     See [measurement details](docs/IMPLEMENTATION_NOTES.md#display-paced-ane-playback).
+  - **Neural Engine weights** (only with the Core ML host, `INT8` by default): `INT8` is about twice
+    as fast. `FP16` runs the original weights, which keeps small text closer to the WebGPU picture.
+    High with FP16 takes sources up to 720p.
+    A change takes effect during playback. WebGPU and WebNN always use the original weights.
 - **Auto HDR (TrueHDR)** (off by default; requires an HDR/XDR display):
   - Live zero-rebuild sliders for **Peak Luminance** (`400–2000` nits, default `650`),
     **Contrast** (`0–200`, default `100`), **Saturation** (`0–200`, default `100`),
@@ -288,7 +292,9 @@ python3 native-benchmark/Host/install.py EXTENSION_ID
 
 Then reload the extension and turn on **Run VSR on Neural Engine**. Rebuild the host and its
 networks after every update of the extension. `install.py EXTENSION_ID --remove` unregisters it.
-High runs there too. At 1080p it is fast enough for 30 fps sources, not for 60.
+`host-models` installs the INT8 and the FP16 form of each VSR network. To leave one out, pass for
+example `ARGS="--precisions int8"`.
+High runs there too. At 1080p its INT8 form is fast enough for 30 fps sources, not for 60.
 
 ## How it works
 
