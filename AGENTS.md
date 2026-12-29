@@ -28,7 +28,7 @@ VSR networks (plus high and ultra) natively. The project is for personal use; se
 | `extension/tests/reference/`, `extension/tests/harness/` | CPU reference networks (VSR, TrueHDR, VFG) and the GPU test harness |
 | `extension/scripts/` | `real_site_check.mjs`: loads the build into installed Chrome and prints per-video reports from real sites |
 | `safari/` | Xcode project of the Safari container app (references `extension/dist-safari`), `build.sh` |
-| `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile; `Host/` and `tools/export_host.py`: optional native Core ML host (VSR, VFG flow and debander on the Neural Engine) |
+| `native-benchmark/` | Swift CLI `vsr-bench`, Metal kernels, Makefile; `Host/` and `tools/export_host.py`: optional native Core ML host (VSR, VFG flow and debander on the Neural Engine); `tools/int8/` fits the 8-bit VSR parameters in `Host/int8/` |
 | `tools/` | Weight conversion/extraction (`convert_weights.py`, `verify_weights.py`, `extract_videofx_weights.py`, `extract_truehdr_weights.py`, `extract_vfg_weights.py`) and fixture generation; `make_quality_set.sh` for `vsr-bench --quality` |
 | `docs/` | `ARCHITECTURE.md` (design and backend selection), `IMPLEMENTATION_NOTES.md` (binding contracts), `BENCHMARKS.md`, `NATIVE_BENCHMARK.md`, `VALIDATION.md` |
 

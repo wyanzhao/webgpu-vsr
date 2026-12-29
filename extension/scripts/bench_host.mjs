@@ -19,7 +19,7 @@ const bytes = parts.map(({ width: w, height: h }, i) => [
   [w * h * 3, w * h * 2],
 ][i]);
 const host = spawn(process.env.VSR_HOST || '../native-benchmark/build/host/metal-vsr-host', [], { stdio: ['pipe', 'pipe', 'inherit'] });
-const payload = Buffer.from(JSON.stringify({ parts, chunk: 2 << 20 }));
+const payload = Buffer.from(JSON.stringify({ version: 2, parts, chunk: 512 << 10 }));
 const header = Buffer.alloc(4);
 header.writeUInt32LE(payload.length);
 host.stdin.write(Buffer.concat([header, payload]));
@@ -35,42 +35,53 @@ if (setup.error || setup.parts.some((part) => !part)) throw Error(setup.error ??
 console.log('Prediction ms:', Object.fromEntries(parts.map((part, i) => [part.model, setup.parts[i][2]])));
 const benchmark = async ({ port, token, bytes }) => {
   const HEADER = 256;
+  const SEGMENT = 512 << 10, INPUT_CHUNK = 256 << 10;
   const sockets = await Promise.all([0, 1, 2].map(() => new Promise((resolve, reject) => {
     const ws = new WebSocket('ws://127.0.0.1:' + port + '/');
     ws.binaryType = 'arraybuffer';
     ws.onerror = reject;
     ws.onopen = () => ws.send(token);
-    ws.onmessage = () => resolve(ws);
+    ws.onmessage = () => {
+      const messages = [], waiting = [];
+      ws.onmessage = ({ data }) => { if (waiting.length) waiting.shift()(data); else messages.push(data); };
+      const receive = async () => messages.shift() ?? new Promise((r) => { waiting.push(r); });
+      resolve({ ws, receive });
+    };
   })));
   const results = [];
   for (const used of [[0], [0, 2], [0, 1, 2]]) {
-    const input = new Uint8Array(HEADER + bytes.reduce((sum, [n]) => sum + n, 0)).fill(20, HEADER);
+    const input = new Uint8Array(HEADER + used.reduce((sum, i) => sum + bytes[i][0], 0));
+    // Waves with noise. The outputs of a flat picture would be coded in far fewer bytes than those of a real one.
+    for (let i = HEADER, seed = 1; i < input.length; i++) {
+      seed = Math.imul(seed, 1664525) + 1013904223 | 0;
+      input[i] = 40 * Math.sin(i / 25) + (seed >> 28);
+    }
     for (const i of used) input[i] = 1;
-    const expected = used.reduce((sum, i) => sum + bytes[i][1], 0);
+    // The VSR output arrives as one coded message per segment, the others as they are.
+    const segments = Math.ceil(bytes[0][1] / SEGMENT);
+    const rest = used.slice(1).reduce((sum, i) => sum + bytes[i][1], 0);
     for (const depth of [1, 2, 3]) {
       const times = [];
-      const run = async (ws, n) => {
+      let coded = 0;
+      const run = async ({ ws, receive }, n) => {
         for (let i = 0; i < n; i++) {
           const t = performance.now();
-          await new Promise((resolve, reject) => {
-            let received = 0;
-            ws.onclose = () => reject(Error('Disconnected'));
-            ws.onmessage = (e) => {
-              received += e.data.byteLength;
-              if (received >= expected) resolve();
-            };
-            ws.send(input);
-          });
+          for (let at = 0; at < input.length; at += INPUT_CHUNK) ws.send(input.subarray(at, at + INPUT_CHUNK));
+          for (let k = 0; k < segments; k++) {
+            const { byteLength } = await receive();
+            coded += byteLength;
+          }
+          for (let left = rest; left > 0;) left -= (await receive()).byteLength;
           times.push(performance.now() - t);
         }
       };
-      const batch = (n) => Promise.all(sockets.slice(0, depth).map((ws) => run(ws, n / depth)));
+      const batch = (n) => Promise.all(sockets.slice(0, depth).map((socket) => run(socket, n / depth)));
       await batch(6);
       times.length = 0;
       const start = performance.now();
       await batch(60);
       results.push({ networks: used.map((i) => ['vsr', 'flow', 'deband'][i]).join('+'), inFlight: depth,
-        msPerFrame: +((performance.now() - start) / 60).toFixed(1), medianMs: +times.sort((a, b) => a - b)[30].toFixed(1) });
+        msPerFrame: +((performance.now() - start) / 60).toFixed(1), codedMB: +(coded / 66e6).toFixed(1), medianMs: +times.sort((a, b) => a - b)[30].toFixed(1) });
     }
   }
   return results;

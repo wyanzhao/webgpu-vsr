@@ -784,10 +784,25 @@ the TrueHDR debander. `tools/export_host.py` builds them from the bundled weight
 documents the tensors.
 
 - **One exchange per frame.** The request holds a 256-byte header, whose byte `i` says whether the
-  frame uses part `i`, and the inputs of all installed parts. The reply holds only the outputs of
-  the parts used. `CompactLayout` gives the offsets. Tensors are 8-bit except for the FP16 flow.
+  frame uses part `i`, and the inputs of the parts used (`inputParts`). The reply holds the outputs of
+  the same parts. `CompactLayout` gives the offsets. Tensors are 8-bit except for the FP16 flow. A
+  network starts as soon as its own inputs have arrived.
+- **Residual code:** the VSR residual travels in a lossless block code (`Host/pack.h`), which
+  `UNPACK_VSR` in `ane_compact.wgsl` decodes on the GPU. The host codes it while the next network runs.
 - **Order:** the host runs all networks of a frame before those of the next frame. Alternating would
-  leave the Neural Engine idle, because both frames would end together.
+  leave the Neural Engine idle, because both frames would end together. Two threads predict, each with
+  a model instance of its own, so that the next prediction is queued before the current one ends.
+- **8-bit networks:** VSR runs with 8-bit weights and activations. The first block, the head and the
+  terms of additions stay in FP16. `tools/int8/train_int8.py` fits the parameters in `Host/int8` to
+  the FP16 network, and `export_host.py` refuses parameters that belong to another weight bundle. The
+  output is close to the FP16 network, not equal. The flow and the debander are FP16. WebGPU results
+  are not affected.
+- **Specialization:** the host loads each network at once in its default form and replaces it in the
+  background by the `fastPrediction` form, which gives the same bytes. The system creates that form
+  once per network and macOS build. `make host-models` does so in advance with `--prepare`. A session
+  waits up to 1 s for these forms and then reports the prediction times it has. On a busy Mac, or
+  after a macOS update, these can be the longer times of the default form, which only matters if the
+  flow then exceeds the load limit and stays on the GPU for that session.
 - **VSR** reads and returns YCbCr 4:2:0: 4 luma phases, Cb and Cr of the source, and the residual
   `T - 0.5` as 16 luma, 4 Cb and 4 Cr phases (`COMPACT_T` in `sr_head_unfolded.wgsl`, for every
   model). The FP16 baseline of the head is unchanged.
@@ -797,10 +812,12 @@ documents the tensors.
   requested networks fill at most 70 % of the frame interval. Transfer takes part of the rest. The host measures them at start-up.
 - **Sizes:** the host pads a source into the smallest installed VSR network that contains it.
   Debander and flow need their exact size. A missing optional part stays on the GPU. A missing VSR
-  network, for example High above 1280x736, leads to WebNN or an error.
+  network, for example for a source above 1920x1088, leads to WebNN or an error.
 - **Compatibility:** host, models and extension must come from the same revision. The format tag
-  (`c2`) is part of every model name.
+  (`c3`) is part of every model name, and both sides send the protocol version (`HOST_PROTOCOL`) and
+  refuse another one.
 - **Tests:** `make -C native-benchmark host-test` for the protocol and each network,
+  `tools/int8/check_int8.py` for the pictures of the 8-bit networks on clips they were not fitted to,
   `tests/unit/ane_compact.test.ts` for the conversions on a real GPU, `native_ane.test.ts` for the
   client.
 
@@ -931,11 +948,13 @@ extension. Repeat with `--remove` to unregister. A registered host is tried firs
 enables its switches even without WebNN. The host needs macOS 26 for its 8-bit tensors. A compiled
 package must match the model and weight digest. Setup travels over native messaging. The extension
 frame redeems a single-use ticket and sends the tensors via three authenticated loopback sockets.
-Each socket owns the input and output IOSurfaces of one frame. The host reads the socket into the input and writes the output to the socket
-without intermediate copies, and only the predictions are serialized, so one frame can be
-transferred while the Neural Engine works on another. The output of a network leaves while the
-next network of the frame runs. The extension asks for output messages of
-at most 2 MiB (`chunk` in the setup message) and copies each part into the mapped GPU upload
-buffer as it arrives. It accepts any division of an output. `make -C native-benchmark host-test` checks
+Each socket owns the input and output IOSurfaces of one frame. The host reads the socket straight into
+the input, and one frame can be transferred while the Neural Engine works on another. The output of a
+network leaves while the next network of the frame runs. The VSR residual is coded into a buffer of
+its own and always travels as one message per 512 KiB of the tensor, which the client places at
+multiples of `CODED_STRIDE`. The flow and the mask are sent without a copy in messages of at most
+512 KiB (`chunk` in the setup message), and the client accepts any division of these two. It writes
+every message into the mapped GPU upload buffer as it arrives. Once the first network of a frame is
+queued, its other inputs must arrive within 1 s, because the host's threads wait for them. `make -C native-benchmark host-test` checks
 framing, limits and tensor isolation of the built host. This path adds process transfers and
 does not provide hardware verification. Safari omits the native messaging permission and relay.

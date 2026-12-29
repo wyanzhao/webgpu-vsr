@@ -247,7 +247,7 @@ chrome.runtime.onConnect?.addListener(client => {
       return;
     }
     tickets.set(ticket, { tabId: client.sender!.tab!.id!, endpoint: reply });
-    client.postMessage({ ticket, parts: reply.parts });
+    client.postMessage({ ticket, version: reply.version, parts: reply.parts });
   });
   host.onDisconnect.addListener(() => {
     tickets.delete(ticket);

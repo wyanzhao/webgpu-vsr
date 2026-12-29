@@ -4,6 +4,7 @@
 //   PACK_VSR     source texture  -> 4 luma phases, Cb, Cr            at half the network size
 //   PACK_DEBAND  source texture  -> 12 folded RGB planes             at half the debander size
 //   PACK_FLOW    VFG input pair  -> 6 RGB planes                     at the size of the pair
+//   UNPACK_VSR   coded messages  -> the 24 planes as 8-bit values    (code: native-benchmark/Host/pack.h)
 //   UNPACK_MASK  radius, weight  -> MASK_BUF of truehdr_drtm.wgsl
 //   UNPACK_FLOW  FP16 planes     -> flow_mask_4x of vfg_warp.wgsl
 //
@@ -145,6 +146,45 @@ fn main(@builtin(global_invocation_id) g: vec3<u32>) {
     }
     FLOW[to + k] = a;
     FLOW[to + 3u + k] = b;
+  }
+}
+#endif
+
+#if UNPACK_VSR
+@group(0) @binding(1) var<storage, read> MSG: array<u32>;
+@group(0) @binding(2) var<storage, read_write> OUT: array<u32>;
+
+const SEGMENT = 1024u;                     // groups in a message, CODED_SEGMENT / 512
+const STRIDE = SEGMENT * (128u + 3u);      // CODED_STRIDE in words
+
+// Every invocation decodes one block of 32 values, which hold `w` bits each and take `w` words.
+@compute @workgroup_size(64)
+fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  let groups = P.w * P.h * 24u / 512u;
+  let group = g.x / 16u;
+  if (group >= groups) { return; }
+  let block = g.x % 16u;
+  let base = group / SEGMENT * STRIDE;
+  let head = base + 3u * (group % SEGMENT);
+  let widths = vec2<u32>(MSG[head + 1u], MSG[head + 2u]);
+  // The widths of the blocks before this one say where it starts.
+  let part = (1u << (4u * (block % 8u))) - 1u;
+  let before = widths & select(vec2<u32>(part, 0u), vec2<u32>(0xffffffffu, part), block >= 8u);
+  let pairs = (before & vec2<u32>(0x0f0f0f0fu)) + ((before >> vec2<u32>(4u)) & vec2<u32>(0x0f0f0f0fu));
+  let sums = (pairs * 0x01010101u) >> vec2<u32>(24u);
+  let start = base + 3u * min(SEGMENT, groups - group / SEGMENT * SEGMENT) + MSG[head] + sums.x + sums.y;
+  let w = (widths[block / 8u] >> (4u * (block % 8u))) & 15u;
+  let to = P.offset + 8u * g.x;
+  let bias = select(0u, 0x01010101u << (max(w, 1u) - 1u), w > 0u);
+  for (var j = 0u; j < 8u; j++) {
+    var at = start;
+    var u = 0u;
+    if (w == 8u) { u = MSG[at + j]; }
+    if ((w & 4u) != 0u) { u = (MSG[at + j / 2u] >> (4u * (j & 1u))) & 0x0f0f0f0fu; at += 4u; }
+    if ((w & 2u) != 0u) { u |= ((MSG[at + j / 4u] >> (2u * (j & 3u))) & 0x03030303u) << (w & 4u); at += 2u; }
+    if ((w & 1u) != 0u) { u |= ((MSG[at] >> j) & 0x01010101u) << (w & 6u); }
+    // Subtracts the bias from four bytes. Only 8-bit values use the top bit.
+    OUT[to + j] = select(((u | 0x80808080u) - bias) ^ 0x80808080u, u ^ 0x80808080u, w == 8u);
   }
 }
 #endif

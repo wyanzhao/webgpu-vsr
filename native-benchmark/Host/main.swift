@@ -9,6 +9,10 @@ import IOSurface
 // setup travels over stdio. Raw tensors use a capability-authenticated loopback socket.
 struct Part: Decodable { let model: String; let width: Int; let height: Int; let digest: String }
 struct Setup: Decodable {
+    /// Version of the messages between extension and host. Change it together with HOST_PROTOCOL in
+    /// extension/src/pipeline/ane_backend.ts, so that an old build of one is refused by the other.
+    static let version = 2
+    let version: Int?
     /// Networks that every frame may use, in the order they run. The first one is required.
     let parts: [Part]
     /// Largest output message in bytes. Without it each output is a single message.
@@ -27,7 +31,8 @@ func exact(_ n: Int) throws -> Data {
 func reply(_ body: [String: Any]) {
     let data = try! JSONSerialization.data(withJSONObject: body)
     var len = UInt32(data.count).littleEndian
-    FileHandle.standardOutput.write(Data(bytes: &len, count: 4) + data)
+    // Chrome closes the pipe when it no longer needs the host.
+    do { try FileHandle.standardOutput.write(contentsOf: Data(bytes: &len, count: 4) + data) } catch { exit(0) }
 }
 /// One NCHW tensor on an IOSurface, which the Neural Engine reads and writes in place.
 final class Tensor {
@@ -66,12 +71,17 @@ final class Tensor {
 /// One Core ML network and the size it was exported for.
 final class Network {
     /// Part of every model file name. Change it together with FORMAT in tools/export_host.py.
-    static let format = "c2"
+    static let format = "c3"
     static let vsr: Set = ["low", "medium", "streaming-low", "streaming-medium", "highbitrate-low", "highbitrate-medium", "high"]
-    let model: MLModel
+    /// One instance per lane of the engine, because a synchronous prediction is not thread safe.
+    private var models: [MLModel]
+    private let lock = NSLock()
+    let url: URL
+    let description: MLModelDescription
     let width: Int, height: Int
     /// Time of one prediction. The extension uses it to see how much work fits between two frames.
-    private(set) var milliseconds = 0.0
+    var milliseconds: Double { lock.withLock { time } }
+    private var time = 0.0
     let inputs: [String], outputs: [String]
 
     /// A source may be padded up to the size of a VSR network, so the smallest one that contains it
@@ -92,20 +102,39 @@ final class Network {
         }
         guard let best = sizes.min(by: { $0.0 * $0.1 < $1.0 * $1.1 }) else { throw HostError("model not installed") }
         (width, height) = best
-        let config = MLModelConfiguration()
-        config.computeUnits = .cpuAndNeuralEngine
-        model = try MLModel(contentsOf: directory.appendingPathComponent("\(prefix)\(width)x\(height)\(suffix)"), configuration: config)
+        url = directory.appendingPathComponent("\(prefix)\(width)x\(height)\(suffix)")
+        models = try Network.load(url, .default)
+        description = models[0].modelDescription
         // Larger tensors come first on the wire.
         func order(_ features: [String: MLFeatureDescription]) -> [String] {
             func count(_ name: String) -> Int { features[name]?.multiArrayConstraint?.shape.reduce(1) { $0 * $1.intValue } ?? 0 }
             return features.keys.sorted { count($0) > count($1) }
         }
-        inputs = order(model.modelDescription.inputDescriptionsByName)
-        outputs = order(model.modelDescription.outputDescriptionsByName)
-        // The first predictions are slow. Run them before the first video frame.
+        inputs = order(description.inputDescriptionsByName)
+        outputs = order(description.outputDescriptionsByName)
+        time = try warm(models)
+    }
+    /// Changes to the specialization for fast predictions, which returns the same bytes in 10 to 40 %
+    /// less time. The system needs up to 15 s per network to create it once, see `--prepare`. Frames
+    /// may run meanwhile, because this predicts on tensors of its own.
+    func accelerate() throws {
+        let fast = try Network.load(url, .fastPrediction)
+        let best = try warm(fast)
+        lock.withLock { models = fast; time = min(time, best) }
+    }
+    func model(_ lane: Int) -> MLModel { lock.withLock { models[lane] } }
+
+    static func load(_ url: URL, _ strategy: MLOptimizationHints.SpecializationStrategy) throws -> [MLModel] {
+        let config = MLModelConfiguration()
+        config.computeUnits = .cpuAndNeuralEngine
+        config.optimizationHints.specializationStrategy = strategy
+        return try (0..<Engine.lanes).map { _ in try MLModel(contentsOf: url, configuration: config) }
+    }
+    /// The first predictions are slow. Runs them before the first video frame and returns the time of the fastest.
+    private func warm(_ models: [MLModel]) throws -> Double {
         let slot = try Slot(self)
         for tensor in slot.inputs { tensor.fill { for s in $0 { memset(s.baseAddress!, 0, s.count) } } }
-        milliseconds = try (0..<4).map { _ in
+        return try models.flatMap { Array(repeating: $0, count: 4) }.map { model in
             let start = DispatchTime.now().uptimeNanoseconds
             try autoreleasepool { _ = try model.prediction(from: slot.provider, options: slot.options) }
             return Double(DispatchTime.now().uptimeNanoseconds - start) / 1e6
@@ -121,7 +150,7 @@ final class Slot {
     let options = MLPredictionOptions()
     init(_ network: Network) throws {
         self.network = network
-        let description = network.model.modelDescription
+        let description = network.description
         func tensors(_ names: [String], _ features: [String: MLFeatureDescription]) throws -> [Tensor] {
             try names.map {
                 guard let constraint = features[$0]?.multiArrayConstraint else { throw HostError("unexpected tensor") }
@@ -141,29 +170,87 @@ final class Engine {
     /// nil for an optional network that is not installed.
     let networks: [Network?]
     let chunk: Int
-    private let queue = DispatchQueue(label: "vsr.coreml", qos: .userInteractive)
+    /// Predictions given to Core ML at once: one runs and one waits, so that the Neural Engine has no
+    /// pause between them. A third one gains nothing.
+    static let lanes = 2
+    private final class Job {
+        let slot: Slot
+        let ready: (Slot) throws -> Void
+        let finished = DispatchSemaphore(value: 0)
+        var error: Error?
+        init(_ slot: Slot, _ ready: @escaping (Slot) throws -> Void) { self.slot = slot; self.ready = ready }
+    }
+    private var jobs: [Job] = []
+    private let lock = NSLock()
+    private let pending = DispatchSemaphore(value: 0)
+    /// Held by the lane that takes the next job until it has submitted it.
+    private let turn = NSLock()
+    private var submitted: UInt64 = 0
     init(_ s: Setup) throws {
+        guard s.version == Setup.version else { throw HostError("host and extension differ, rebuild both") }
         guard (1...3).contains(s.parts.count), s.chunk ?? 65536 >= 65536 else { throw HostError("bad configuration") }
         chunk = s.chunk ?? .max
         networks = try s.parts.enumerated().map { i, part in
             do { return try Network(part) } catch { if i == 0 { throw error }; return nil }
         }
+        // Specializations that the system has cached load at once. Others arrive while frames already run.
+        let accelerated = DispatchGroup()
+        let networks = networks
+        // Not at a lower priority: the system compiles for one client at a time, so a compilation that
+        // gets no CPU would hold up every other load.
+        DispatchQueue.global(qos: .userInitiated).async(group: accelerated) {
+            for case let network? in networks { try? network.accelerate() }
+        }
+        _ = accelerated.wait(timeout: .now() + 1)
+        for lane in 0..<Engine.lanes {
+            let thread = Thread { [unowned self] in serve(lane) }
+            thread.qualityOfService = .userInteractive
+            thread.start()
+        }
+    }
+    /// Submits jobs in order. The engine lives as long as the process.
+    private func serve(_ lane: Int) {
+        while true {
+            turn.lock()
+            pending.wait()
+            let job = lock.withLock { jobs.removeFirst() }
+            do {
+                try job.ready(job.slot)
+                // Two predictions submitted at the same moment could run in either order.
+                let next = submitted + 1_000_000, now = DispatchTime.now().uptimeNanoseconds
+                if next > now { usleep(UInt32((next - now) / 1000)) }
+                submitted = DispatchTime.now().uptimeNanoseconds
+                turn.unlock()
+            } catch {
+                turn.unlock()
+                job.error = error
+                job.finished.signal()
+                continue
+            }
+            do { try predict(job.slot, lane) } catch { job.error = error }
+            job.finished.signal()
+        }
     }
     func slots() throws -> [Slot?] { try networks.map { try $0.map(Slot.init) } }
     /// Runs the networks of one frame without another frame in between. If two frames took turns,
-    /// both would end together and the Neural Engine would wait for the next one to arrive. Socket
-    /// reads and writes stay outside.
-    func run(_ slots: [Slot], done: (Slot) -> Void) throws {
-        try queue.sync {
-            for slot in slots {
-                try predict(slot)
-                done(slot)
-            }
+    /// both would end together and the Neural Engine would wait for the next one to arrive. Calls
+    /// `ready`, which waits for the input of a network, and `done` in the order of the networks.
+    /// Socket reads and writes stay outside.
+    func run(_ slots: [Slot], ready: @escaping (Slot) throws -> Void, done: (Slot) -> Void) throws {
+        let frame = slots.map { Job($0, ready) }
+        lock.withLock { jobs += frame }
+        for _ in frame { pending.signal() }
+        var failure: Error?
+        for job in frame {
+            job.finished.wait()
+            failure = failure ?? job.error
+            if failure == nil { done(job.slot) }
         }
+        if let failure { throw failure }
     }
-    func predict(_ slot: Slot) throws {
+    func predict(_ slot: Slot, _ lane: Int = 0) throws {
         try autoreleasepool {
-            let result = try slot.network.model.prediction(from: slot.provider, options: slot.options)
+            let result = try slot.network.model(lane).prediction(from: slot.provider, options: slot.options)
             for (name, tensor) in zip(slot.network.outputs, slot.outputs) {
                 guard result.featureValue(for: name)?.multiArrayValue === tensor.array
                 else { throw HostError("output backing not used") }
@@ -171,22 +258,20 @@ final class Engine {
         }
     }
 }
-/// Calls `body` with the spans of all tensors in wire order.
-func fill(_ tensors: ArraySlice<Tensor>, _ spans: [UnsafeMutableRawBufferPointer], _ body: ([UnsafeMutableRawBufferPointer]) throws -> Void) rethrows {
-    guard let first = tensors.first else { return try body(spans) }
-    try first.fill { try fill(tensors.dropFirst(), spans + $0, body) }
-}
-
 // The server half of RFC 6455 for binary messages, on a blocking socket. Payloads move straight
 // between the socket and the tensors.
 final class Socket {
     static let maxHeader = 4096
+    private let writing = NSLock()
+    /// What is still to come of the current frame from the client, and how to unmask it.
+    private var left = 0, phase = 0, mask = [UInt8](repeating: 0, count: 4)
     private let fd: Int32
     /// Limits all reads together until the client is authenticated, so that a slow one cannot
     /// hold its connection.
     var deadline: DispatchTime?
     init(_ fd: Int32) { self.fd = fd }
     deinit { close(fd) }
+    func shut() { shutdown(fd, SHUT_RDWR) }
 
     func option(_ level: Int32, _ name: Int32, _ value: Int32) {
         var v = value
@@ -234,6 +319,9 @@ final class Socket {
     }
     func send(opcode: UInt8 = 2, _ payload: [UnsafeMutableRawBufferPointer]) throws {
         let n = payload.reduce(0) { $0 + $1.count }
+        // A pong may meet an output.
+        writing.lock()
+        defer { writing.unlock() }
         var header: [UInt8] = [0x80 | opcode]
         if n < 126 { header.append(UInt8(n)) }
         else if n < 65536 { header += [126, UInt8(n >> 8), UInt8(n & 255)] }
@@ -268,13 +356,34 @@ final class Socket {
         try answer.withUnsafeMutableBytes { try write([$0]) }
     }
 
-    /// Receives one message of exactly the size of `spans`, unmasking it in place. The token
-    /// arrives as text (opcode 1), tensors as binary (opcode 2).
-    func receive(opcode expected: UInt8 = 2, into spans: [UnsafeMutableRawBufferPointer]) throws {
-        let total = spans.reduce(0) { $0 + $1.count }
-        var span = 0, offset = 0, done = 0
-        var started = false
-        while true {
+    /// Receives the token, which arrives as text.
+    func authenticate() throws {
+        try nextFrame(1)
+        guard left == token.utf8.count else { throw HostError("bad token") }
+        var text = [UInt8](repeating: 0, count: left)
+        try text.withUnsafeMutableBytes { try receive(into: $0) }
+        guard text.elementsEqual(token.utf8) else { throw HostError("bad token") }
+    }
+    /// Fills `span` with the payload of the next binary messages, unmasking it in place. The client
+    /// may divide a frame into messages as it likes.
+    func receive(into span: UnsafeMutableRawBufferPointer) throws {
+        var offset = 0
+        while offset < span.count {
+            if left == 0 { try nextFrame(2); continue }
+            // Chunks stay within the L2 cache between the copy from the kernel and the unmask.
+            let p = span.baseAddress! + offset
+            let got = try readSome(p, min(left, span.count - offset, 1 << 19))
+            unmask(p, got, mask, phase)
+            phase = (phase + got) & 3
+            offset += got
+            left -= got
+        }
+    }
+    /// A frame of tensors ends with a message.
+    func endOfFrame() throws { guard left == 0 else { throw HostError("bad frame") } }
+    /// Reads up to the payload of the next data frame.
+    private func nextFrame(_ expected: UInt8) throws {
+        while left == 0 {
             let h = try bytes(2)
             let opcode = h[0] & 15
             var length = Int(h[1] & 127)
@@ -285,7 +394,7 @@ final class Socket {
                 guard ext.count == 2 || ext[0] < 128 else { throw HostError("bad frame") }
                 length = ext.reduce(0) { $0 << 8 | Int($1) }
             }
-            let mask = try bytes(4)
+            mask = try bytes(4)
             if opcode >= 8 {
                 guard h[0] & 128 != 0, length < 126 else { throw HostError("bad frame") }
                 var body = try bytes(length)
@@ -294,26 +403,13 @@ final class Socket {
                 else if opcode == 8 { try? send(opcode: 8, Array(body.prefix(2))); throw HostError("closed") }
                 continue
             }
-            guard opcode == (started ? 0 : expected), length <= total - done else { throw HostError("bad frame") }
-            started = true
-            done += length
-            var phase = 0
-            while length > 0 {
-                if offset == spans[span].count { span += 1; offset = 0 }
-                // Chunks stay within the L2 cache between the copy from the kernel and the unmask.
-                let p = spans[span].baseAddress! + offset
-                let got = try readSome(p, min(length, spans[span].count - offset, 1 << 19))
-                unmask(p, got, mask, phase)
-                phase = (phase + got) & 3
-                offset += got
-                length -= got
-            }
-            if h[0] & 128 != 0 {
-                guard done == total else { throw HostError("bad frame") }
-                return
-            }
+            guard opcode == (continued ? 0 : expected) else { throw HostError("bad frame") }
+            continued = h[0] & 128 == 0
+            (left, phase) = (length, 0)
         }
     }
+    /// The next data frame continues a fragmented message.
+    private var continued = false
 }
 func unmask(_ p: UnsafeMutableRawPointer, _ n: Int, _ mask: [UInt8], _ phase: Int) {
     var key: UInt32 = 0
@@ -349,48 +445,120 @@ func split(_ spans: [UnsafeMutableRawBufferPointer], _ limit: Int) -> [[UnsafeMu
     return parts
 }
 
+/// Codes the residual (pack.h) and sends it. Each segment of the tensor is one message.
+final class Coder {
+    /// The extension knows this size, see CODED_SEGMENT in pipeline/ane_backend.ts.
+    static let segment = 1 << 19
+    private let helper = DispatchQueue(label: "vsr.code", qos: .userInteractive)
+    private let stride = pack_bound(segment)
+    private let buffer: UnsafeMutableRawPointer
+    private let sizes: UnsafeMutablePointer<Int>
+    init(_ bytes: Int) {
+        let count = (bytes + Coder.segment - 1) / Coder.segment
+        buffer = .allocate(byteCount: count * stride, alignment: 16)
+        sizes = .allocate(capacity: count)
+    }
+    deinit { buffer.deallocate(); sizes.deallocate() }
+
+    func send(_ spans: [UnsafeMutableRawBufferPointer], to socket: Socket) throws {
+        let total = spans.reduce(0) { $0 + $1.count }, row = spans[0].count
+        let count = (total + Coder.segment - 1) / Coder.segment
+        func code(_ i: Int) {
+            let n = min(Coder.segment, total - i * Coder.segment)
+            let out = (buffer + i * stride).assumingMemoryBound(to: UInt8.self)
+            if spans.count == 1 {
+                sizes[i] = pack_segment((spans[0].baseAddress! + i * Coder.segment).assumingMemoryBound(to: Int8.self), n, out)
+                return
+            }
+            // Rows are padded. Take the padding out first.
+            withUnsafeTemporaryAllocation(byteCount: n, alignment: 16) { dense in
+                var at = i * Coder.segment, done = 0
+                while done < n {
+                    let part = min(row - at % row, n - done)
+                    memcpy(dense.baseAddress! + done, spans[at / row].baseAddress! + at % row, part)
+                    at += part
+                    done += part
+                }
+                sizes[i] = pack_segment(dense.baseAddress!.assumingMemoryBound(to: Int8.self), n, out)
+            }
+        }
+        // The helper takes every second segment.
+        let coded = DispatchSemaphore(value: 0)
+        helper.async { for i in Swift.stride(from: 1, to: count, by: 2) { code(i); coded.signal() } }
+        defer { helper.sync {} }
+        for i in 0..<count {
+            if i % 2 == 0 { code(i) } else { coded.wait() }
+            try socket.send([UnsafeMutableRawBufferPointer(start: buffer + i * stride, count: sizes[i])])
+        }
+    }
+}
+
 let token = UUID().uuidString + UUID().uuidString
 let clients = DispatchSemaphore(value: 6)
 func serve(_ socket: Socket, _ engine: Engine) throws {
     socket.option(IPPROTO_TCP, TCP_NODELAY, 1)
-    socket.option(SOL_SOCKET, SO_NOSIGPIPE, 1)
     socket.option(SOL_SOCKET, SO_SNDBUF, 4 << 20)
     socket.option(SOL_SOCKET, SO_RCVBUF, 4 << 20)
     socket.deadline = .now() + 4
     try socket.handshake()
-    var given = [UInt8](repeating: 0, count: token.utf8.count)
-    try given.withUnsafeMutableBytes { try socket.receive(opcode: 1, into: [$0]) }
-    guard given.elementsEqual(token.utf8) else { throw HostError("bad token") }
+    try socket.authenticate()
     socket.deadline = nil
     let slots = try engine.slots()
     try socket.send([1])
-    let inputs = slots.compactMap { $0 }.flatMap(\.inputs)
     let header = UnsafeMutableRawBufferPointer.allocate(byteCount: Engine.header, alignment: 16)
+    let coder = Coder(slots[0]!.outputs[0].count)
+    let receiver = DispatchQueue(label: "vsr.receive", qos: .userInteractive)
     let sender = DispatchQueue(label: "vsr.send", qos: .userInteractive)
-    // The tensors and the header must outlive a send that is still under way after an error.
-    defer { sender.sync {}; header.deallocate() }
+    // The tensors and the header must outlive a transfer that is still under way after an error.
+    defer { receiver.sync {}; sender.sync {}; header.deallocate() }
+    // Ends reads and writes of the other threads, which the line above waits for.
+    defer { socket.shut() }
     while true {
-        try fill(inputs[...], [header]) { try socket.receive(into: $0) }
+        try socket.receive(into: header)
         guard header[0] == 1 else { throw HostError("bad frame") }
         let used = try slots.enumerated().filter { header[$0.offset] == 1 }.map { _, slot -> Slot in
             guard let slot else { throw HostError("bad frame") }
             return slot
         }
+        func receive(_ slot: Slot) throws {
+            for tensor in slot.inputs { try tensor.fill { for span in $0 { try socket.receive(into: span) } } }
+            if slot === used.last { try socket.endOfFrame() }
+        }
+        // The first network starts while the inputs of the others still arrive.
+        try receive(used[0])
+        let arrived = DispatchSemaphore(value: 0), state = NSLock()
+        var lost: Error?, unsent: Error?
+        if used.count > 1 {
+            // The lane that waits for an input holds up the frames of all clients.
+            socket.deadline = .now() + 1
+            receiver.async {
+                for slot in used.dropFirst() {
+                    if state.withLock({ lost == nil }) { do { try receive(slot) } catch { state.withLock { lost = error } } }
+                    arrived.signal()
+                }
+            }
+        }
         // One output leaves while the next network runs.
-        var failure: Error?
-        try engine.run(used) { slot in
+        try engine.run(used, ready: { slot in
+            if slot !== used[0] { arrived.wait() }
+            if let lost = state.withLock({ lost }) { throw lost }
+        }, done: { slot in
             sender.async {
+                guard unsent == nil else { return }
                 do {
-                    for output in slot.outputs {
-                        try output.read { spans in
+                    if slot === used[0] { return try slot.outputs[0].read { try coder.send($0, to: socket) } }
+                    for tensor in slot.outputs {
+                        try tensor.read { spans in
                             for part in split(spans, engine.chunk) { try socket.send(part) }
                         }
                     }
-                } catch { failure = failure ?? error }
+                } catch { unsent = error }
             }
-        }
+        })
+        receiver.sync {}
+        socket.deadline = nil
         sender.sync {}
-        if let failure { throw failure }
+        if let unsent { throw unsent }
     }
 }
 func start(_ engine: Engine) throws {
@@ -422,9 +590,67 @@ func start(_ engine: Engine) throws {
         }
     }
     acceptor.start()
-    reply(["port": port, "token": token,
+    reply(["port": port, "token": token, "version": Setup.version,
            "parts": engine.networks.map { $0.map { [Double($0.width), Double($0.height), $0.milliseconds] as Any } ?? NSNull() }])
 }
+/// `--prepare [text ...]` specializes the installed networks whose file name contains one of the texts,
+/// so that no video has to wait for it. The system keeps the result for this executable name until its
+/// next update.
+if let at = CommandLine.arguments.firstIndex(of: "--prepare") {
+    let directory = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent(), wanted = CommandLine.arguments[(at + 1)...]
+    let names = ((try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []).filter { name in
+        name.hasPrefix(Network.format + "-") && name.hasSuffix(".mlmodelc") && (wanted.isEmpty || wanted.contains { name.contains($0) })
+    }
+    guard !names.isEmpty else {
+        print("no such \(Network.format) network in \(directory.path)")
+        exit(1)
+    }
+    for name in names.sorted() {
+        let start = DispatchTime.now().uptimeNanoseconds
+        do {
+            for strategy in [.default, .fastPrediction] as [MLOptimizationHints.SpecializationStrategy] {
+                _ = try Network.load(directory.appendingPathComponent(name), strategy)
+            }
+        } catch {
+            print(name, error)
+            exit(1)
+        }
+        print(name.split(separator: "_").dropLast().joined(separator: " "), String(format: "%.1f s", Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9))
+    }
+    exit(0)
+}
+/// `--predict MODEL.mlmodelc FILE ...` runs a network with one input on raw tensors for tools/int8/check_int8.py
+/// and writes FILE.out.
+if let at = CommandLine.arguments.firstIndex(of: "--predict"), CommandLine.arguments.count > at + 1 {
+    let name = URL(fileURLWithPath: CommandLine.arguments[at + 1]).deletingPathExtension().lastPathComponent.split(separator: "_")
+    let size = name.count == 3 ? name[1].split(separator: "x").compactMap { Int($0) } : []
+    guard size.count == 2 else { exit(1) }
+    do {
+        let network = try Network(Part(model: String(name[0].dropFirst(Network.format.count + 1)), width: size[0], height: size[1], digest: String(name[2])))
+        guard network.url.standardizedFileURL.path == URL(fileURLWithPath: CommandLine.arguments[at + 1]).standardizedFileURL.path
+        else { throw HostError("not a network of this host") }
+        try network.accelerate()
+        let slot = try Slot(network)
+        for file in CommandLine.arguments[(at + 2)...] {
+            let data = try Data(contentsOf: URL(fileURLWithPath: file))
+            guard slot.inputs.count == 1, data.count == slot.inputs[0].count else { throw HostError("wrong input size") }
+            slot.inputs[0].fill { spans in
+                var start = 0
+                for span in spans { data.copyBytes(to: span, from: start..<(start + span.count)); start += span.count }
+            }
+            _ = try network.model(0).prediction(from: slot.provider, options: slot.options)
+            var out = Data()
+            slot.outputs[0].read { for span in $0 { out.append(contentsOf: span) } }
+            try out.write(to: URL(fileURLWithPath: file + ".out"))
+        }
+    } catch {
+        print(error)
+        exit(1)
+    }
+    exit(0)
+}
+// A client may close its socket before the host answers, which must not end the process.
+signal(SIGPIPE, SIG_IGN)
 do {
     let length = Int(try exact(4).withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) })
     guard length > 0 && length < 1024 else { exit(1) }
@@ -432,7 +658,7 @@ do {
     let engine = try Engine(setup)
     if CommandLine.arguments.contains("--bench") {
         for case let slot? in try engine.slots() {
-            fill(slot.inputs[...], []) { for s in $0 { memset(s.baseAddress!, 52, s.count) } }
+            for tensor in slot.inputs { tensor.fill { for s in $0 { memset(s.baseAddress!, 52, s.count) } } }
             var times = [Double]()
             for i in 0..<45 {
                 let t = DispatchTime.now().uptimeNanoseconds

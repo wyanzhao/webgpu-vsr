@@ -772,7 +772,94 @@ Chrome 162 test with two seeks, the 60 Hz screen capture recorded 43.41 distinct
 timestamps/s with this cut versus 57.26 with the default. Keep these experiments separate
 from the shipping pipeline. GPU completion and display composition need separate measurements.
 
+### 8-bit VSR networks and shorter host exchange
+
+M5 Max, macOS 27.3, installed Chrome 159.0.8154.113. "Before" is commit `da6dd37` with its FP16
+networks (`c2`), "after" the 8-bit VSR networks and faster FP16 flow and debander (`c3`).
+
+**Prediction** in ms, 1080p sources for VSR and 960x544 for the other two, medians on an idle Mac.
+`node scripts/bench_host.mjs` prints them for Streaming Medium, the flow and the debander, and the
+`--bench` mode of the host for any setup message:
+
+| Network | Before | After |
+|---|---:|---:|
+| Streaming Low, Low, High-Bitrate Low | 6.9 | 2.9 |
+| Streaming Medium, Medium, High-Bitrate Medium | 11.6 | 5.8 |
+| High | not offered | 17.1 |
+| High at 1280x736 | 15.4 | 8.1 |
+| Flow | 8.5 | 4.3 |
+| Debander | 0.9 | 0.8 |
+
+The flow at the other sizes takes 3.6 (864x480), 3.1 (720x544), 1.8 (640x368) and 4.5 ms (544x960),
+51 to 56 % of the time before. The `fastPrediction` specialization alone brings the FP16 forms of
+Streaming Low and Streaming Medium to 4.2 and 10.1 ms, 8 bits do the rest. `make host-models` creates
+the specialization for all 129 networks in advance, which took 7 minutes.
+
+**Transfer.** `node scripts/bench_host.mjs`, a 1080p frame in ms per frame:
+
+| Networks | 1 in flight: before | after | 2 in flight: before | after | 3 in flight: before | after |
+|---|---:|---:|---:|---:|---:|---:|
+| VSR | 20.1 | 10.6 | 12.2 | 6.2 | 12.1 | 6.1 |
+| VSR, debander | 20.4 | 10.8 | 13.0 | 6.6 | 13.1 | 6.8 |
+| VSR, flow, debander | 26.7 | 13.3 | 21.5 | 10.7 | 21.5 | 11.0 |
+
+**Playback.** `bench_native_playback.mjs` as in the next section, Streaming Medium, 6 to 8 s per run,
+3 to 6 runs of each build in turns. The ranges cover all runs. Another program used up to 13 CPU cores
+during some of them, for both builds alike:
+
+| Source | Features | Host round trip ms: before | after | Delay ms: before | after |
+|---|---|---:|---:|---:|---:|
+| 480p30 | VSR | 7–9 | 4–7 | 14–18 | 9–15 |
+| 720p60 | VSR | 10–11 | 6–8 | 15–18 | 13–16 |
+| 1080p30 | VSR | 20–26 | 13–18 | 29–37 | 23–29 |
+| 1080p60 | VSR | 22–30 | 11–15 | 30–43 | 19–28 |
+| 480p30 | VSR, VFG | 14–19 | 10–14 | 53–70 | 48–70 |
+| 720p30 | VSR, VFG | 20–24 | 10–12 | 52–71 | 52–72 |
+| 1080p24 | VSR, VFG | 31–32 | 15–18 | 77–85 | 71 |
+| 1080p30 | VSR, VFG | 25–30 | 14–18 | 78–86 | 59–71 |
+| 1080p30 | VSR, Auto HDR, VFG | 32–34 | 16–17 | 84–88 | 62–73 |
+
+Both builds reach the full rate in all these cases. At 1080p30 with double speed one of six runs of the
+old build reached only 46 frames/s, and the delay varies too much to compare the builds. With VFG up to 720p the delay follows the timeline
+and not the networks, so it does not change. The power of CPU and GPU is about the same at 1080p60. At
+1080p30 with VFG the CPU takes 1.6 instead of 2.4 W on an idle Mac.
+
+High (`VSR_QUALITY=3`) keeps up with 1080p30, also with VFG and Auto HDR, and with 720p60. At 1080p60
+it reached 54 frames/s and dropped 20 frames in 8 s.
+
+**Load limit.** High, flow and debander fill 67 % of a 1080p30 frame interval. On an idle Mac they ran
+on the Neural Engine without a dropped frame, so the limit of 70 % stays. While another program used
+13 cores, predictions took a third to a half longer and the flow ran on the GPU, at 56.5 to 60.5
+frames/s.
+
+**Quality.** The 8-bit networks do not return the same picture as the FP16 networks. `check_int8.py`
+compares them on 12 clips they were not fitted to, 540p H.264 to 1080p, three frames each. Its
+description contains the commands. The change of the PSNR to the original is the average of a clip:
+
+| Network | PSNR to FP16: mean | worst clip | PSNR to the original: mean change | worst clip |
+|---|---:|---:|---:|---:|
+| Streaming Low | 49.0 dB | 47.0 | +0.04 dB | −0.04 |
+| Streaming Medium | 50.3 dB | 47.1 | −0.03 dB | −0.55 |
+| Low | 50.4 dB | 47.3 | 0.00 dB | −0.06 |
+| Medium | 50.4 dB | 48.5 | 0.00 dB | −0.05 |
+| High-Bitrate Low | 53.5 dB | 51.1 | 0.00 dB | −0.01 |
+| High-Bitrate Medium | 51.2 dB | 47.9 | 0.00 dB | −0.02 |
+| High | 51.2 dB | 50.2 | 0.00 dB | −0.01 |
+
+The goal was a loss of at most 0.03 dB on the worst clip. Streaming Medium, Low, Medium and Streaming
+Low miss it. The worst clip is the same for the first three, `dinner`, a rendered scene with soft
+gradients: the streaming networks draw stripes and rings around its lights, and the 8-bit form draws
+them slightly stronger. Differences are largest on small text. There Streaming Medium falls to 37 dB to
+the FP16 picture, and dark letters on white can turn out paler. On still parts of four clips the
+picture changes from frame to frame by 0.6 to 1.7 levels instead of 0.5 to 1.5. The figures for text
+and still parts are single checks without a script in the repository.
+
+Keeping the terms of the additions in FP16 costs about a tenth of the time and brings the networks 2 to
+4 dB closer to FP16. An 8-bit flow network would save only another 9 % with large errors, and is not used.
+
 ### One enhancement per frame and the compact host protocol
+
+The host rows, flow times and transfer times are from commit `da6dd37`. The section above replaces them.
 
 M5 Max, macOS 27.3, installed Chrome 159.0.8154.113 with its sandbox, headless at 60 Hz, Streaming
 Medium with double output size unless noted, synthetic VP9 clips, 4 to 6 s per case. Run from
@@ -810,8 +897,8 @@ in the browser, with either backend. The host rows with VFG use the `c2` flow ne
 **Load limit.** The limit of 70 % was set with the earlier flow network (`c1`), when the Medium
 networks predicted for 25 ms of every 33 ms at 1080p30. With 80 % the flow started on the Neural
 Engine, and 4 frames were dropped before it moved to the GPU, in both of two runs. With 70 % it
-started on the GPU, with 0 and 1 dropped frames. The networks now take 21 ms and stay on the Neural
-Engine.
+started on the GPU, with 0 and 1 dropped frames. With `c2` the networks take 21 ms and stay on the
+Neural Engine.
 
 **Flow network.** `c2` computes the same function as `c1`, with less data movement in the window
 attention. Prediction times in ms, median of 40:

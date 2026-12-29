@@ -288,7 +288,7 @@ python3 native-benchmark/Host/install.py EXTENSION_ID
 
 Then reload the extension and turn on **Run VSR on Neural Engine**. Rebuild the host and its
 networks after every update of the extension. `install.py EXTENSION_ID --remove` unregisters it.
-High runs there for sources up to 1280x720.
+High runs there too. At 1080p it is fast enough for 30 fps sources, not for 60.
 
 ## How it works
 
@@ -365,7 +365,7 @@ canvas, GPU timestamps, 200 frames after 40 warm-up frames; `tests/e2e/gpu_bench
 
 A midpoint warps two finished frames, so it costs about the same with and without VSR and Auto
 HDR. A source frame and its midpoint together take 8.5 ms (Exact F32) or 7.2 ms (Fast FP16) at
-1080p → 4K. [Playback with the Neural Engine](docs/BENCHMARKS.md#one-enhancement-per-frame-and-the-compact-host-protocol)
+1080p → 4K. [Playback with the Neural Engine](docs/BENCHMARKS.md#8-bit-vsr-networks-and-shorter-host-exchange)
 is measured separately.
 
 ### Apple M6 base (12-core GPU)

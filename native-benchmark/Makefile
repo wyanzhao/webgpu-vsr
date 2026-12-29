@@ -71,15 +71,19 @@ coreml: all
 .PHONY: host host-models host-test
 host: $(BUILD)/host/metal-vsr-host
 
-$(BUILD)/host/metal-vsr-host: Host/main.swift
+$(BUILD)/host/metal-vsr-host: Host/main.swift Host/pack.h
 	@mkdir -p $(BUILD)/host
-	$(SWIFTC) -O -swift-version 5 $< -o $@ -framework CoreML
+	$(SWIFTC) -O -swift-version 5 -import-objc-header Host/pack.h $< -o $@ -framework CoreML
 
-# ARGS selects a subset, for example ARGS="--sizes 1920x1080 --models streaming-medium".
-host-models:
+# ARGS selects a subset, for example ARGS="--sizes 1920x1080 --models streaming-medium". The last step
+# has the system create the fast form of every network, which it keeps until the next macOS update.
+host-models: host
 	$(COREML_PY) tools/export_host.py $(ARGS)
+	$(BUILD)/host/metal-vsr-host --prepare
 
 # Wire protocol and tensor checks on the built host. Needs Streaming Low at 640x360 and 854x480 and
 # the flow and debander networks.
 host-test: host
+	xcrun clang -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all Host/test_pack.c -o $(BUILD)/host-test-pack
+	$(BUILD)/host-test-pack
 	node Host/test_host.mjs

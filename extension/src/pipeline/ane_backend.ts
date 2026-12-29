@@ -216,9 +216,22 @@ export interface CompactLayout {
   deband: Size | null;
   input: { vsr: number; flow: number; flowSmall: number; deband: number; bytes: number };
   output: { vsr: number; flow: number; deband: number; bytes: number };
+  /**
+   * Buffer that a frame's reply is received in. The VSR output arrives in the block code of
+   * native-benchmark/Host/pack.h: every {@link CODED_SEGMENT} bytes of the tensor are one message,
+   * and message i starts at i * {@link CODED_STRIDE}. The other outputs follow as they are.
+   */
+  reply: { flow: number; deband: number; bytes: number };
   /** Time of one prediction of each network, measured by the host. */
   ms: { vsr: number; flow: number; deband: number };
 }
+
+/** Version of the messages between extension and host. Change it together with Setup.version in Host/main.swift. */
+export const HOST_PROTOCOL = 2;
+
+/** Bytes of the VSR output that one coded message holds, and the most it can take: 12 more per 512. */
+export const CODED_SEGMENT = 512 * 1024;
+export const CODED_STRIDE = CODED_SEGMENT + (CODED_SEGMENT / 512) * 12;
 
 export function compactLayout(
   vsr: Size,
@@ -233,11 +246,21 @@ export function compactLayout(
   const inDeband = inSmall + (f / 16) * 6;
   const outFlow = (v / 4) * 24;
   const outDeband = outFlow + (f / 16) * 12 * 2;
+  const coded = Math.ceil(outFlow / CODED_SEGMENT) * CODED_STRIDE;
   return {
     vsr, flow, deband, ms,
     input: { vsr: 0, flow: inFlow, flowSmall: inSmall, deband: inDeband, bytes: inDeband + d * 3 },
     output: { vsr: 0, flow: outFlow, deband: outDeband, bytes: outDeband + d * 2 },
+    reply: { flow: coded, deband: coded + outDeband - outFlow, bytes: coded + outDeband - outFlow + d * 2 },
   };
+}
+
+/** Byte ranges of {@link CompactLayout.input} that a frame needs, in the order of the message. */
+export function inputParts({ input }: CompactLayout, use?: CompactUse): [start: number, end: number][] {
+  const parts: [number, number][] = [[input.vsr, input.flow]];
+  if (use?.flow) parts.push([input.flow, input.deband]);
+  if (use?.deband) parts.push([input.deband, input.bytes]);
+  return parts;
 }
 
 export function aneStripChannels(model: ModelId): readonly number[] {
@@ -278,7 +301,10 @@ export interface AneNetwork {
   readonly outputChannels: number;
   /** Output tensor semantics (defaults to 'd3' when omitted). */
   readonly outputKind?: AneOutputKind;
-  /** Tensor layout of a 'compact' network. */
+  /**
+   * Tensor layout of a 'compact' network. Its run() takes the inputs of the networks in use without
+   * a gap and fills a {@link CompactLayout.reply}.
+   */
   readonly compact?: CompactLayout;
   /** Number of concurrent in-flight slots supported (3 for pipelined WebNN ring, 1 for simple mocks). */
   readonly maxConcurrency?: number;

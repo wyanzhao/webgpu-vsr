@@ -1,5 +1,9 @@
 import {
+  CODED_SEGMENT,
+  CODED_STRIDE,
   compactLayout,
+  HOST_PROTOCOL,
+  inputParts,
   type AneNetwork,
   type AneNetworkFactory,
   type CompactLayout,
@@ -11,6 +15,7 @@ import type { Size } from './geometry';
 
 interface Endpoint {
   ticket: string;
+  version?: number;
   /** Width, height and prediction time of each requested network, null if it is not installed. */
   parts: ([number, number, number] | null)[];
 }
@@ -20,15 +25,18 @@ interface Pending {
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
   target: Uint8Array;
-  /** Byte ranges of the target that are still to come, in the order the host sends them. */
+  /** Coded messages of the VSR output that are still to come. */
+  coded: number;
+  /** Byte ranges of the target that come after them, in the order the host sends them. */
   rest: [start: number, end: number][];
 }
 
 /**
- * Asks the host to divide each output into messages of this size. A part then crosses the socket,
- * the relay frame and the copy into GPU memory while the next one is still on its way.
+ * Messages of at most this size. A part then crosses the socket, the relay frame and the copy into
+ * GPU memory while the next one is still on its way.
  */
-const OUTPUT_CHUNK_BYTES = 2 * 1024 * 1024;
+const OUTPUT_CHUNK_BYTES = 512 * 1024;
+const INPUT_CHUNK_BYTES = 256 * 1024;
 
 /** A frame message starts with this many bytes. Byte i is 1 if the frame uses part i. */
 const HEADER_BYTES = 256;
@@ -91,10 +99,13 @@ export async function connectCoreML(bundle: WeightBundle, request: CompactReques
         clearTimeout(timer);
         if (typeof msg.ticket !== 'string') {
           reject(Error(msg.error || 'Bad Core ML endpoint'));
+        } else if (msg.version !== HOST_PROTOCOL) {
+          reject(Error('Core ML host is out of date, rebuild it'));
         } else resolve(msg);
       });
       const part = (model: string, { width, height, digest }: CompactPart) => ({ model, width, height, digest });
       port.postMessage({
+        version: HOST_PROTOCOL,
         chunk: OUTPUT_CHUNK_BYTES,
         parts: names.map((name) => name === 'vsr'
           ? part(bundle.model, { ...request.source, digest: bundle.manifest.bundle_sha256 })
@@ -102,15 +113,18 @@ export async function connectCoreML(bundle: WeightBundle, request: CompactReques
       });
     });
     const layout = layoutOf(request, names, endpoint.parts);
-    const outputBytes = layout.output.bytes;
+    const outputBytes = layout.reply.bytes;
+    const segments = Math.ceil(layout.output.flow / CODED_SEGMENT);
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(Error('Core ML relay timeout')), 5000);
       channel.onmessage = ({data: message}) => {
         clearTimeout(timer);
         if (message === 'ready') { resolve(); return; }
         const job = pending[message?.slot];
-        const range = job?.rest[0];
-        // A message never spans two outputs, but any division of one is accepted.
+        const segment = job ? segments - job.coded : 0;
+        const coded = segment < segments;
+        const range = coded ? [segment * CODED_STRIDE, (segment + 1) * CODED_STRIDE] as [number, number] : job?.rest[0];
+        // A message never spans two outputs. Any division of an output that is not coded is accepted.
         const data: unknown = message?.data;
         if (!job || !range || !(data instanceof ArrayBuffer) || data.byteLength === 0 || range[0] + data.byteLength > range[1]) {
           reject(Error('Core ML relay failed'));
@@ -120,10 +134,13 @@ export async function connectCoreML(bundle: WeightBundle, request: CompactReques
         // Destroying the GPU buffer detaches its mapped range. The rest of the output still has
         // to be received before the slot can take another frame.
         if (job.target.byteLength === outputBytes) job.target.set(new Uint8Array(data), range[0]);
-        range[0] += data.byteLength;
-        if (range[0] < range[1]) return;
-        job.rest.shift();
-        if (job.rest.length) return;
+        if (coded) job.coded--;
+        else {
+          range[0] += data.byteLength;
+          if (range[0] < range[1]) return;
+          job.rest.shift();
+        }
+        if (job.coded || job.rest.length) return;
         clearTimeout(job.timer);
         pending[message.slot] = undefined;
         if (job.target.byteLength === outputBytes) job.resolve(job.target);
@@ -139,28 +156,34 @@ export async function connectCoreML(bundle: WeightBundle, request: CompactReques
       native: true, compact: layout, outputKind: 'compact', inputChannels: 6, outputChannels: 24,
       level0: { width: layout.vsr.width / 2, height: layout.vsr.height / 2 }, maxConcurrency: 3, synchronousWrite: true,
       run(input, slot = 0, outputTarget, use) {
-        if (closed || pending[slot] || !Number.isInteger(slot) || slot < 0 || slot > 2 || input.byteLength !== layout.input.bytes ||
-            (use?.flow && !layout.flow) || (use?.deband && !layout.deband)) {
+        if (closed || pending[slot] || !Number.isInteger(slot) || slot < 0 || slot > 2 ||
+            (use?.flow && !layout.flow) || (use?.deband && !layout.deband) ||
+            input.byteLength !== inputParts(layout, use).reduce((sum, [start, end]) => sum + end - start, 0)) {
           return Promise.reject(Error('Invalid Core ML request'));
         }
         if (outputTarget && outputTarget.byteLength !== outputBytes) return Promise.reject(Error('Invalid Core ML output'));
         const target = outputTarget instanceof Uint8Array ? outputTarget
           : outputTarget ? new Uint8Array(outputTarget.buffer, outputTarget.byteOffset, outputTarget.byteLength)
           : new Uint8Array(outputBytes);
-        const { output } = layout;
-        const rest: Pending['rest'] = [[output.vsr, output.flow]];
-        if (use?.flow) rest.push([output.flow, output.deband]);
-        if (use?.deband) rest.push([output.deband, output.bytes]);
+        const { reply } = layout;
+        const rest: Pending['rest'] = [];
+        if (use?.flow) rest.push([reply.flow, reply.deband]);
+        if (use?.deband) rest.push([reply.deband, reply.bytes]);
         return new Promise<ArrayBufferView>((resolve, reject) => {
           const timer = setTimeout(destroy, 5000);
-          pending[slot] = { resolve: () => resolve(outputTarget ?? target), reject, timer, target, rest };
+          pending[slot] = { resolve: () => resolve(outputTarget ?? target), reject, timer, target, coded: segments, rest };
           try {
             // GPU mapped ranges are non-transferable. Snapshot before the caller unmaps.
-            const bytes = new Uint8Array(HEADER_BYTES + input.byteLength);
-            names.forEach((name, i) => { bytes[i] = name === 'vsr' || use?.[name] ? 1 : 0; });
-            bytes.set(input instanceof ArrayBuffer ? new Uint8Array(input)
-              : new Uint8Array(input.buffer, input.byteOffset, input.byteLength), HEADER_BYTES);
-            channel.postMessage({slot, input: bytes.buffer}, [bytes.buffer]);
+            const source = input instanceof ArrayBuffer ? new Uint8Array(input)
+              : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+            for (let at = -HEADER_BYTES; at < source.length;) {
+              const end = Math.min(at + INPUT_CHUNK_BYTES, source.length);
+              const bytes = new Uint8Array(end - at);
+              if (at < 0) names.forEach((name, i) => { bytes[i] = name === 'vsr' || use?.[name] ? 1 : 0; });
+              bytes.set(source.subarray(Math.max(at, 0), end), Math.max(-at, 0));
+              channel.postMessage({slot, input: bytes.buffer}, [bytes.buffer]);
+              at = end;
+            }
           } catch { destroy(); }
         });
       },

@@ -39,10 +39,10 @@ describe('service worker', () => {
   it('redeems a Core ML ticket once, and only for the relay frame of the same tab', () => {
     const client = { name: 'vsr-coreml', sender: { id: 'static-id', tab: { id: 7 } }, onMessage: event(), onDisconnect: event(), postMessage: vi.fn(), disconnect: vi.fn() };
     runtime.onConnect.fire(client);
-    const endpoint = { port: 1234, token: 'secret', parts: [] };
+    const endpoint = { port: 1234, token: 'secret', version: 2, parts: [] };
     host.onMessage.fire(endpoint);
     const { ticket } = client.postMessage.mock.calls[0]![0] as { ticket: string };
-    expect(client.postMessage).toHaveBeenCalledWith({ ticket, parts: [] });
+    expect(client.postMessage).toHaveBeenCalledWith({ ticket, version: 2, parts: [] });
 
     const claim = (url: string, tab: number) => {
       const reply = vi.fn();

@@ -33,7 +33,7 @@ VideoFrame ─ ingest ─► source[N] ──► VSR ──► TrueHDR ──►
 
 | Part | WebGPU | Native Core ML host | WebNN |
 |---|---|---|---|
-| VSR network | all models | all models, High up to 1280x736 | all models |
+| VSR network | all models | all models | all models |
 | VFG flow | yes | if the frame time allows | GPU |
 | TrueHDR debander | yes | yes | GPU |
 | VSR head, sharpening, tone mapping, warp, copies | yes | GPU | GPU |
@@ -48,26 +48,29 @@ dropped anyway, the flow moves to the GPU first. Only then does VFG pause.
 
 ## Common video sizes
 
-Prediction times on an M5 Max, Streaming Medium: VSR 11.6 ms at 1080p, flow 8.4 ms at 960x544,
-debander 0.9 ms. That gives for 16:9 1080p sources:
+Prediction times on an M5 Max, Streaming Medium: VSR 5.8 ms at 1080p, flow 4.3 ms at 960x544,
+debander 0.8 ms. That gives for 16:9 1080p sources:
 
 | Source rate | Networks on the Neural Engine | On a 60 Hz display | On a 120 Hz display |
 |---|---|---|---|
 | 24, 25 fps | VSR, debander, flow | 48, 50 fps | 48, 50 fps |
 | 30 fps | VSR, debander, flow | 60 fps | 60 fps |
-| 50, 60 fps | VSR, debander; flow on the GPU | VFG off, 50, 60 fps | 100, 120 fps |
+| 50, 60 fps | VSR, debander, flow | VFG off, 50, 60 fps | 100, 120 fps |
 
 The 60 Hz column was measured up to 1080p30 with VFG and 1080p60 without. The 120 Hz column is the
 design target and was not measured.
 
 Smaller sources need less time for VSR, but the flow network has nearly the same size from 540p
-up. At 720p60, Low leaves room for the flow on the Neural Engine and Medium does not. Slower chips
-reach the 70 % limit earlier, which moves the flow to the GPU without a setting.
+up. High takes 17.1 ms at 1080p, which is enough for 30 fps with all networks, but not for 60 fps.
+Slower chips and a busy Mac reach the 70 % limit earlier, which moves the flow to the GPU without a
+setting.
 
 ## Trade-offs
 
 - **Delay.** Frame generation needs the following frame, so the picture lags the sound by about
   one frame interval plus the processing time. The Neural Engine adds the exchange to that.
-- **Precision.** The GPU path is exact. The 8-bit exchange is not: on 18 decoded H.264 frames its
-  output was as close to the original as the exact output (28.84 dB PSNR for both).
+- **Precision.** The GPU path is exact. The Neural Engine path is not: the exchange and most of the
+  VSR network use 8 bits, which halves the time. Its pictures match the FP16 network with 49 to 54 dB
+  PSNR on average, and small text differs most. See
+  [8-bit VSR networks](BENCHMARKS.md#8-bit-vsr-networks-and-shorter-host-exchange).
 - **Debander input.** On the Neural Engine it sees the source picture instead of the VSR output.

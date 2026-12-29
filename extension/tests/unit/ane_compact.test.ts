@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { compactLayout, type AneNetwork, type CompactLayout, type CompactUse } from '../../src/pipeline/ane_backend';
+import { CODED_STRIDE, compactLayout, inputParts, type AneNetwork, type CompactLayout, type CompactUse } from '../../src/pipeline/ane_backend';
 import { ComposedPipeline, type AneFrameOptions, type ComposedPipelineConfig } from '../../src/pipeline/composed_pipeline';
 import type { GpuContext } from '../../src/pipeline/types';
 import type { VfgPipeline } from '../../src/pipeline/vfg_pipeline';
@@ -12,6 +12,7 @@ import { createTrueHdrBundle, type TrueHdrBundle, type TrueHdrManifest } from '.
 import { createVfgWeightBundle, type VfgWeightBundle, type VfgWeightManifest } from '../../src/weights/vfg_loader';
 import type { WeightBundle } from '../../src/weights/types';
 import { nodeBundle, nodeGpuContext, readBack } from '../harness/node_gpu';
+import { encodeReply } from '../harness/block_code';
 import { halfBits, halfFromBits } from '../reference/half';
 
 const WEIGHTS = join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'public', 'weights');
@@ -73,25 +74,31 @@ describe('compact Neural Engine messages on Dawn', () => {
     /** Message bytes and requested networks of each run. */
     runs: { input: Int8Array; use?: CompactUse }[];
     /** Ingests both pictures and runs the network of the second one. */
-    run(frame?: AneFrameOptions): Promise<void>;
+    /** `deferred` leaves the reply in the mapped buffer until the next present, as the session does. */
+    run(frame?: AneFrameOptions, deferred?: boolean): Promise<void>;
     present(interp?: boolean): Promise<Uint8Array>;
   }
-  async function rig(output: (layout: CompactLayout) => Int8Array, cfg: Partial<ComposedPipelineConfig> = {}, ms = 1): Promise<Rig> {
+  async function rig(output: (layout: CompactLayout) => Int8Array, cfg: Partial<ComposedPipelineConfig> = {}, ms = 1, net = { width: NET_W, height: NET_H }): Promise<Rig> {
     const runs: Rig['runs'] = [];
     let layout!: CompactLayout;
+    let mapped = false;
     const config = { ...base, ...cfg };
     const pipe = new ComposedPipeline({
       ...config,
       aneNetwork: async (_bundle, _level0, _depth, request): Promise<AneNetwork> => {
         expect(request!.source).toEqual({ width: W, height: H });
-        layout = compactLayout({ width: NET_W, height: NET_H }, request!.flow ?? null, request!.deband ?? null, { vsr: ms, flow: ms, deband: ms });
+        layout = compactLayout(net, request!.flow ?? null, request!.deband ?? null, { vsr: ms, flow: ms, deband: ms });
         return {
           native: true, compact: layout, outputKind: 'compact', inputChannels: 6, outputChannels: 24, maxConcurrency: 3,
-          level0: { width: NET_W / 2, height: NET_H / 2 },
-          run: async (x0, _slot, _target, use) => {
+          level0: { width: net.width / 2, height: net.height / 2 },
+          synchronousWrite: true,
+          run: async (x0, _slot, target, use) => {
             const bytes = x0 instanceof ArrayBuffer ? new Uint8Array(x0) : new Uint8Array(x0.buffer, x0.byteOffset, x0.byteLength);
             runs.push({ input: new Int8Array(bytes.slice().buffer), use: { ...use } });
-            return output(layout).buffer as ArrayBuffer;
+            const reply = encodeReply(layout, output(layout), use);
+            if (!target || !mapped) return reply;
+            (target as Uint8Array).set(reply);
+            return target;
           },
           destroy: () => undefined,
         };
@@ -100,11 +107,12 @@ describe('compact Neural Engine messages on Dawn', () => {
     await pipe.initialize(ctx, W, H, 2 * W, 2 * H);
     return {
       pipe, layout, runs,
-      run: async (frame) => {
+      run: async (frame, deferred = false) => {
+        mapped = deferred;
         const enc = ctx.device.createCommandEncoder();
         sources.forEach(({ view }, i) => pipe.encodeIngestTexture2d(enc, view, i as 0 | 1));
         ctx.device.queue.submit([enc.finish()]);
-        await pipe.aneRunNetwork(1, 1, false, false, frame);
+        await pipe.aneRunNetwork(1, 1, false, deferred, frame);
       },
       present: async (interp = false) => {
         const format = config.trueHdr ? 'rgba16float' : ctx.storageFormat;
@@ -120,6 +128,7 @@ describe('compact Neural Engine messages on Dawn', () => {
         const buffer = ctx.device.createBuffer({ size: bpr * 2 * H, usage: GPUBufferUsage.COPY_SRC | GPUBufferUsage.COPY_DST });
         enc.copyTextureToBuffer({ texture: canvas }, { buffer, bytesPerRow: bpr }, [2 * W, 2 * H]);
         ctx.device.queue.submit([enc.finish()]);
+        pipe.anePresented(1);
         const padded = await readBack(ctx.device, buffer);
         const row = 2 * W * (config.trueHdr ? 8 : 4);
         const out = new Uint8Array(row * 2 * H);
@@ -163,7 +172,7 @@ describe('compact Neural Engine messages on Dawn', () => {
       }
     }
     const { input, use } = runs[0]!;
-    expect(input.length).toBe(layout.input.bytes);
+    expect(input.length).toBe(inputParts(layout, use).reduce((sum, [start, end]) => sum + end - start, 0));
     // Ties of the last bit may fall either way in f32.
     expect(maxDiff(input.subarray(0, vsr.length), vsr)).toBeLessThanOrEqual(1);
     expect(input.subarray(0, vsr.length).filter((v, i) => v !== vsr[i]).length).toBeLessThan(0.01 * vsr.length);
@@ -178,7 +187,66 @@ describe('compact Neural Engine messages on Dawn', () => {
         c.forEach((v, j) => { deband[((3 * phase + j) * dh + (y >> 1)) * dw + (x >> 1)] = toInt8(v); });
       }
     }
-    expect(maxDiff(input.subarray(layout.input.deband), deband)).toBeLessThanOrEqual(1);
+    expect(maxDiff(input.subarray(layout.input.flow), deband)).toBeLessThanOrEqual(1);
+    pipe.destroy();
+  });
+
+  it('decodes every width of the block code over several messages', async () => {
+    const size = { width: 1024, height: 576 };
+    const tensors = new Int8Array(size.width * size.height * 6);
+    for (let i = 0, seed = 1; i < tensors.length; i++) {
+      seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
+      // Blocks of 0 to 8 bits in an order that no group repeats.
+      const w = ((i >> 5) * 7 + (i >> 14)) % 9;
+      tensors[i] = w && (seed >> (32 - w));
+    }
+    tensors.fill(-1, 32, 64);
+    tensors.fill(-128, 64, 96);
+    tensors.fill(127, 96, 128);
+    const { pipe, layout, run } = await rig((l) => {
+      const out = zeros(l);
+      out.set(tensors);
+      return out;
+    }, { trueHdr: false }, 1, size);
+    expect(layout.reply.bytes).toBeGreaterThan(6 * CODED_STRIDE);
+    await run();
+    const { d3 } = (pipe as unknown as { aneBuffers: { d3: GPUBuffer[] } }).aneBuffers;
+    const actual = new Int8Array((await readBack(ctx.device, d3[1]!)).slice().buffer, 0, tensors.length);
+    expect(maxDiff(actual, tensors)).toBe(0);
+    pipe.destroy();
+  });
+
+  it('uploads only the outputs of the networks each frame used', async () => {
+    let run = 0;
+    const tensors = (layout: CompactLayout): Int8Array => {
+      const out = zeros(layout);
+      out.fill(run, 0, layout.output.flow);
+      new Uint16Array(out.buffer, layout.output.flow, (layout.output.deband - layout.output.flow) / 2).fill(halfBits(run));
+      out.fill(run % 19, layout.output.deband, layout.output.bytes);
+      return out;
+    };
+    const rigged = await rig(tensors);
+    const { layout, pipe } = rigged;
+    const { d3 } = (pipe as unknown as { aneBuffers: { d3: GPUBuffer[] } }).aneBuffers;
+    const expected = zeros(layout);
+    const frame = (flow: boolean, deband: boolean): AneFrameOptions => ({ skipDeband: !deband, ...(flow ? { prev: 0, fps: 30 } : {}) });
+    for (const [flow, deband] of [[true, true], [false, false], [true, false], [false, true], [true, true]] as const) {
+      // The first result is discarded, as after a seek, and the next one takes its place.
+      run++;
+      await rigged.run(frame(true, true), true);
+      run++;
+      await rigged.run(frame(flow, deband), true);
+      expect(rigged.runs.at(-1)!.use).toMatchObject({ flow, deband });
+      await rigged.present(flow);
+      if (flow) await rigged.present();
+      const values = tensors(layout);
+      const { output } = layout;
+      expected.set(values.subarray(0, output.flow));
+      if (flow) expected.set(values.subarray(output.flow, output.deband), output.flow);
+      if (deband) expected.set(values.subarray(output.deband), output.deband);
+      const actual = new Int8Array((await readBack(ctx.device, d3[1]!)).slice().buffer, 0, expected.length);
+      expect(maxDiff(actual, expected)).toBe(0);
+    }
     pipe.destroy();
   });
 

@@ -42,6 +42,7 @@ import {
   type AneNetwork,
   type AneNetworkFactory,
   type AneOutputKind,
+  inputParts,
   type CompactRequest,
   type CompactUse,
 } from './ane_backend';
@@ -160,7 +161,7 @@ type AuxKernelKind =
   | { kind: 'ane_fold_pack_unfolded' }
   | { kind: CompactKernel };
 
-const COMPACT_KERNELS = ['pack_vsr', 'pack_deband', 'pack_flow', 'unpack_mask', 'unpack_flow'] as const;
+const COMPACT_KERNELS = ['pack_vsr', 'pack_deband', 'pack_flow', 'unpack_vsr', 'unpack_mask', 'unpack_flow'] as const;
 type CompactKernel = (typeof COMPACT_KERNELS)[number];
 
 export function buildIngestBlitShader(spec: AuxKernelKind): string {
@@ -175,6 +176,7 @@ export function buildIngestBlitShader(spec: AuxKernelKind): string {
     case 'pack_vsr':
     case 'pack_deband':
     case 'pack_flow':
+    case 'unpack_vsr':
     case 'unpack_mask':
     case 'unpack_flow': {
       const defines = Object.fromEntries(COMPACT_KERNELS.map((k) => [k.toUpperCase(), k === spec.kind]));
@@ -312,8 +314,12 @@ export class ComposedPipeline {
     readback: GPUBuffer[];
     upload: GPUBuffer[];
     d3: GPUBuffer[];
+    /** Coded VSR output of a 'compact' network. */
+    coded: GPUBuffer[];
   } | null = null;
   private aneBufferBytes = 0;
+  /** Bytes of the input that each ring slot sends. */
+  private readonly aneInputBytes = [0, 0, 0];
   private aneFoldPackGroups: Map<string, GPUBindGroup> | null = null;
   private aneLevel0: Size | null = null;
   private aneSlotBusy: [boolean, boolean, boolean] = [false, false, false];
@@ -912,7 +918,34 @@ export class ComposedPipeline {
     const buffers = this.aneBuffers!;
     const x0Buf = buffers.x0[d3Slot]!;
     this.encodePack(encoder, source, d3Slot, frame);
-    encoder.copyBufferToBuffer(x0Buf, 0, buffers.readback[d3Slot]!, 0, x0Buf.size);
+    this.encodeReadback(encoder, x0Buf, buffers.readback[d3Slot]!, d3Slot);
+  }
+
+  /** Copies the network input for the CPU: of a 'compact' message only the parts that the frame uses. */
+  private encodeReadback(encoder: GPUCommandEncoder, x0: GPUBuffer, readback: GPUBuffer, slot: AnePipeSlot): void {
+    const layout = this.aneNet!.compact;
+    let bytes = 0;
+    for (const [start, end] of layout ? inputParts(layout, this.aneUse[slot]) : [[0, x0.size] as const]) {
+      encoder.copyBufferToBuffer(x0, start, readback, bytes, end - start);
+      bytes += end - start;
+    }
+    this.aneInputBytes[slot] = bytes;
+  }
+
+  /** Moves a reply from its staging buffer to `d3` and decodes the VSR output of a 'compact' one. */
+  private encodeUpload(encoder: GPUCommandEncoder, slot: AnePipeSlot): void {
+    const { upload, d3, coded } = this.aneBuffers!;
+    const layout = this.aneNet!.compact;
+    if (!layout) {
+      encoder.copyBufferToBuffer(upload[slot]!, 0, d3[slot]!, 0, d3[slot]!.size);
+      return;
+    }
+    const { output, reply } = layout;
+    const use = this.aneUse[slot]!;
+    encoder.copyBufferToBuffer(upload[slot]!, 0, coded[slot]!, 0, reply.flow);
+    if (use.flow) encoder.copyBufferToBuffer(upload[slot]!, reply.flow, d3[slot]!, output.flow, output.deband - output.flow);
+    if (use.deband) encoder.copyBufferToBuffer(upload[slot]!, reply.deband, d3[slot]!, output.deband, output.bytes - output.deband);
+    this.encodeCompact(encoder, 'unpack_vsr', coded[slot]!, d3[slot]!);
   }
 
   /** Converts a source slot into the network input of a ring slot. */
@@ -959,8 +992,10 @@ export class ComposedPipeline {
     const pass = encoder.beginComputePass({ label: `composed-ane-${kind}` });
     pass.setPipeline(pipeline);
     pass.setBindGroup(0, group);
+    // 512 bytes of the VSR output are 16 blocks, and a workgroup decodes 64.
+    if (kind === 'unpack_vsr') pass.dispatchWorkgroups(ceilDiv(size.width * size.height * 24, 2048));
     // One word is four bytes or two halves.
-    pass.dispatchWorkgroups(ceilDiv(size.width, kind === 'unpack_flow' ? 16 : 32), ceilDiv(size.height, 8));
+    else pass.dispatchWorkgroups(ceilDiv(size.width, kind === 'unpack_flow' ? 16 : 32), ceilDiv(size.height, 8));
     pass.end();
   }
 
@@ -1000,15 +1035,16 @@ export class ComposedPipeline {
         if (validateFold) device.pushErrorScope('validation');
         const encoder = device.createCommandEncoder({ label: `composed-ane-fold-pack-${d3Slot}` });
         this.encodePack(encoder, source, d3Slot, frame);
-        encoder.copyBufferToBuffer(x0Buf, 0, readback, 0, x0Buf.size);
+        this.encodeReadback(encoder, x0Buf, readback, d3Slot);
         device.queue.submit([encoder.finish()]);
       }
+      const inputBytes = this.aneInputBytes[d3Slot]!;
       const mapStart = performance.now();
       const waitUpload = this.aneUploadReady[d3Slot];
       if (validateFold) {
         const [scopeError] = await Promise.all([
           device.popErrorScope(),
-          readback.mapAsync(GPUMapMode.READ),
+          readback.mapAsync(GPUMapMode.READ, 0, inputBytes),
           waitUpload,
         ]);
         if (scopeError) {
@@ -1021,9 +1057,9 @@ export class ComposedPipeline {
         }
         if (gen === this.initGen) this.aneFoldValidated = true;
       } else if (waitUpload) {
-        await Promise.all([readback.mapAsync(GPUMapMode.READ), waitUpload]);
+        await Promise.all([readback.mapAsync(GPUMapMode.READ, 0, inputBytes), waitUpload]);
       } else {
-        await readback.mapAsync(GPUMapMode.READ);
+        await readback.mapAsync(GPUMapMode.READ, 0, inputBytes);
       }
       if (gen !== this.initGen) {
         try {
@@ -1050,21 +1086,21 @@ export class ComposedPipeline {
       if (net.synchronousWrite) {
         let runPromise: Promise<ArrayBufferView | ArrayBuffer>;
         try {
-          runPromise = net.run(new Uint8Array(readback.getMappedRange()), d3Slot, uploadView, this.aneUse[d3Slot]);
+          runPromise = net.run(new Uint8Array(readback.getMappedRange(0, inputBytes)), d3Slot, uploadView, this.aneUse[d3Slot]);
         } finally {
           readback.unmap();
         }
         out = await runPromise;
       } else {
-        const x0 = readback.getMappedRange().slice(0);
+        const x0 = readback.getMappedRange(0, inputBytes).slice(0);
         readback.unmap();
         out = await net.run(x0, d3Slot, uploadView, this.aneUse[d3Slot]);
       }
       if (gen !== this.initGen) return;
       this.mapWait.push(dispatchStart - mapStart);
       this.webnnWait.push(performance.now() - dispatchStart);
-      if (out.byteLength !== d3Buf.size) {
-        throw new Error(`Neural Engine returned ${out.byteLength} bytes, expected ${d3Buf.size}`);
+      if (out.byteLength !== uploadBuf.size) {
+        throw new Error(`Neural Engine returned ${out.byteLength} bytes, expected ${uploadBuf.size}`);
       }
       // The session submits its head as soon as a paced SDR prediction arrives.
       // Encode the matching upload in that same buffer and remap after submit.
@@ -1078,9 +1114,17 @@ export class ComposedPipeline {
         uploadBuf.unmap();
         this.aneUploadMapped[d3Slot] = false;
         const copyEnc = device.createCommandEncoder({ label: `composed-ane-upload-${d3Slot}` });
-        copyEnc.copyBufferToBuffer(uploadBuf, 0, d3Buf, 0, d3Buf.size);
+        this.encodeUpload(copyEnc, d3Slot);
         device.queue.submit([copyEnc.finish()]);
         this.remapUpload(d3Slot);
+      } else if (net.compact) {
+        const bytes = ArrayBuffer.isView(out) ? new Uint8Array(out.buffer, out.byteOffset, out.byteLength) : new Uint8Array(out);
+        const { reply, output } = net.compact;
+        device.queue.writeBuffer(buffers.coded[d3Slot]!, 0, bytes, 0, reply.flow);
+        if (bytes.length > reply.flow) device.queue.writeBuffer(d3Buf, output.flow, bytes, reply.flow);
+        const encoder = device.createCommandEncoder({ label: `composed-ane-decode-${d3Slot}` });
+        this.encodeCompact(encoder, 'unpack_vsr', buffers.coded[d3Slot]!, d3Buf);
+        device.queue.submit([encoder.finish()]);
       } else if (out instanceof ArrayBuffer) {
         device.queue.writeBuffer(d3Buf, 0, out);
       } else {
@@ -1143,12 +1187,11 @@ export class ComposedPipeline {
     const bypass = this.vsrPipe!.bypassesNetwork;
     if (!bypass && this.pendingUpload[d3Slot]) {
       const upload = this.aneBuffers!.upload[d3Slot]!;
-      const dst = this.aneBuffers!.d3[d3Slot]!;
       this.pendingUpload[d3Slot] = undefined;
       this.uploadViews[d3Slot] = undefined;
       upload.unmap();
       this.aneUploadMapped[d3Slot] = false;
-      encoder.copyBufferToBuffer(upload, 0, dst, 0, dst.size);
+      this.encodeUpload(encoder, d3Slot);
       this.uploadEncoded.add(d3Slot);
     }
     const features = bypass ? undefined : this.aneBuffers!.d3[d3Slot]!;
@@ -1313,6 +1356,7 @@ export class ComposedPipeline {
       const plane = level0.width * level0.height * 2;
       const x0Bytes = layout ? layout.input.bytes : aneInputChannels(this.vsrModel) * plane;
       const d3Bytes = layout ? layout.output.bytes : aneOutputChannels(this.vsrModel) * plane;
+      const uploadBytes = layout ? layout.reply.bytes : d3Bytes;
       const ring = (label: string, size: number, usage: GPUBufferUsageFlags, mappedAtCreation = false): GPUBuffer[] =>
         Array.from({ length: this.aneDepth }, (_, i) =>
           device.createBuffer({ label: `composed-ane-${label}-${i}`, size, usage, ...(mappedAtCreation ? { mappedAtCreation } : {}) }));
@@ -1324,10 +1368,11 @@ export class ComposedPipeline {
         }),
         x0: ring('x0', x0Bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_SRC),
         readback: ring('readback', x0Bytes, GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST),
-        upload: ring('upload', d3Bytes, GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, true),
-        d3: ring('d3', d3Bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST),
+        upload: ring('upload', uploadBytes, GPUBufferUsage.MAP_WRITE | GPUBufferUsage.COPY_SRC, true),
+        coded: layout ? ring('coded', layout.reply.flow, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST) : [],
+        d3: ring('d3', d3Bytes, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC),
       };
-      this.aneBufferBytes = 16 + this.aneDepth * (2 * x0Bytes + 2 * d3Bytes);
+      this.aneBufferBytes = 16 + this.aneDepth * (2 * x0Bytes + d3Bytes + uploadBytes + (layout?.reply.flow ?? 0));
       this.aneLevel0 = { width: level0.width, height: level0.height };
       this.aneUploadMapped = [true, true, true];
       this.aneUploadReady = [null, null, null];
@@ -1352,6 +1397,7 @@ export class ComposedPipeline {
       };
       await Promise.all([
         add('pack_vsr', net.level0, input.vsr),
+        add('unpack_vsr', net.level0, output.vsr),
         ...(deband ? [add('pack_deband', half(deband), input.deband), add('unpack_mask', deband, output.deband, outW / deband.width)] : []),
         ...(flow ? [
           add('pack_flow', flow, input.flow),
@@ -1498,6 +1544,7 @@ export class ComposedPipeline {
       for (const b of this.aneBuffers.readback) b.destroy();
       for (const b of this.aneBuffers.upload) b.destroy();
       for (const b of this.aneBuffers.d3) b.destroy();
+      for (const b of this.aneBuffers.coded) b.destroy();
     }
     this.aneBuffers = null;
     this.aneBufferBytes = 0;

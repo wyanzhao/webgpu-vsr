@@ -10,14 +10,14 @@
 # OUT_DIR/h264/<clip>_<n>.png    the same downscale encoded with libx264 at 1.5 Mbit/s, decoded
 #
 # Only the first FRAMES (default 60) frames of each sequence are streamed; every 6th frame from
-# frame 6 on is kept. Needs ffmpeg with libx264.
+# frame 6 on is kept. CLIPS="NAME ..." selects other sequences. Needs ffmpeg with libx264.
 set -euo pipefail
 OUT=${1:?usage: make_quality_set.sh OUT_DIR [FRAMES]}
 FRAMES=${2:-60}
 BASE=https://media.xiph.org/video/derf/y4m
-CLIPS=(crowd_run_1080p50 park_joy_1080p50 ducks_take_off_1080p50 in_to_tree_1080p50
+CLIPS=(${=CLIPS:-crowd_run_1080p50 park_joy_1080p50 ducks_take_off_1080p50 in_to_tree_1080p50
        old_town_cross_1080p50 pedestrian_area_1080p25 sunflower_1080p25
-       riverbed_1080p25 station2_1080p25)
+       riverbed_1080p25 station2_1080p25})
 mkdir -p "$OUT"/{ref,clean,h264,src}
 # BT.709 limited range in, full-range RGB out, as a browser presents SDR video.
 RGB="scale=out_color_matrix=bt709:out_range=full:in_color_matrix=bt709:in_range=tv,format=rgb24"
