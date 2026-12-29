@@ -844,6 +844,11 @@ export class VideoSRSession implements VideoSessionHandle {
     if (settings.qualityLock !== previous.qualityLock) this.degrader.reset();
     // Live zero-rebuild parameter updates
     if (settings.sharpness !== previous.sharpness) {
+      if ((settings.sharpness === 0) !== (previous.sharpness === 0)) {
+        // The networks run at one of the two only, so frames under way have no result of their own.
+        this.flushVfg(true);
+        this.flushAne();
+      }
       this.pipeline?.impl.setSharpness(settings.sharpness);
       this.kick();
     }

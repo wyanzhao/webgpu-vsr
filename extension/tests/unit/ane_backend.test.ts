@@ -1810,6 +1810,22 @@ describe('VideoSRSession ANE scheduler', () => {
     r.session.destroy();
   });
 
+  it.each([[0.5, 0], [0, 0.5]])('shows no frame from before the sharpness went from %d to %d', async (from, to) => {
+    const r = aneSessionRig({ initial: { vfgEnabled: true, vsrOnAne: true, sharpness: from }, aneMaxConcurrency: 3 });
+    r.session.attach();
+    await flush();
+    await playVfg(r, 12);
+    const pipe = r.created[0]!;
+    const before = pipe.ingestedSlots.length;
+    r.settings.current = { ...r.settings.current, sharpness: to };
+    r.session.updateSettings(r.settings.current);
+    const shown = await playVfg(r, 12);
+    expect(shown.length).toBeGreaterThan(12);
+    expect(Math.min(...shown)).toBeGreaterThan(before);
+    r.session.destroy();
+    expect(FakeVideoFrame.live).toBe(0);
+  });
+
   it('runs one network request per source frame and shows midpoints and frames in order', async () => {
     const { r, pipe } = await vfgRig();
     await playVfg(r, 12);
