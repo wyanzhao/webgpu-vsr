@@ -27,7 +27,7 @@ make            # export model specs and weights, compile the kernels and the CL
 make validate   # run every correctness check; the exit status is non-zero on any failure
 make bench      # full benchmark table (same as ./build/vsr-bench --all)
 make clean      # remove build/
-make coreml     # optional ANE experiment (see "ANE experiment" below; needs uv)
+make coreml     # optional ANE experiment (see "ANE experiment" below; needs uv and the full Xcode)
 ```
 
 `make` (the `all` target) does three things:

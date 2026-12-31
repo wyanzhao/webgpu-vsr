@@ -951,7 +951,9 @@ The optional local Swift host is a separate path. On macOS, run
 `make -C native-benchmark host host-models` at the repository root, then
 `python3 native-benchmark/Host/install.py EXTENSION_ID` to register it for the selected Chrome
 extension. Repeat with `--remove` to unregister. A registered host is tried first, and the popup
-enables its switches even without WebNN. The host needs macOS 26 for its 8-bit tensors. A compiled
+enables its switches even without WebNN. The host needs macOS 26 for its 8-bit tensors. The Command
+Line Tools are enough to build it: `export_host.py` compiles the networks with `coremlcompiler` where
+the full Xcode provides it and otherwise with the CoreML framework through coremltools. A compiled
 package must match the model and weight digest. Setup travels over native messaging. The extension
 frame redeems a single-use ticket and sends the tensors via three authenticated loopback sockets.
 Each socket owns the input and output IOSurfaces of one frame. The host reads the socket straight into

@@ -63,7 +63,8 @@ export RTX_VSR_RESEARCH_DIR=/path/to/rtx-vsr-research   # used to export the hig
 make && make validate && make bench
 ```
 
-Native Core ML host for Chrome (from the repository root; macOS 26, needs uv):
+Native Core ML host for Chrome (from the repository root; needs macOS 26, the Xcode Command Line Tools and uv,
+and Node for `host-test`):
 
 ```sh
 make -C native-benchmark host host-models        # binary and networks, ARGS="--sizes 1920x1080" for a subset
