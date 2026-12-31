@@ -62,7 +62,8 @@ display that refreshes at twice the video's frame rate, such as 120 Hz for 60 fp
 ### Neural Engine (optional, Chrome)
 
 Super Resolution can run on the Apple Neural Engine to free up the GPU. The most reliable way is the
-native Core ML host, which needs macOS 26, Xcode and [uv](https://docs.astral.sh/uv/):
+native Core ML host, which needs macOS 26, the Xcode Command Line Tools (`xcode-select --install`,
+the full Xcode is not required) and [uv](https://docs.astral.sh/uv/):
 
 ```sh
 make -C native-benchmark host host-models
@@ -71,6 +72,10 @@ python3 native-benchmark/Host/install.py EXTENSION_ID   # the ID shown in chrome
 
 Reload the extension and turn on **Neural Engine** in the popup. Rebuild the host after each
 extension update.
+
+Without the host the extension uses Chrome's WebNN. Chrome 159 runs these networks on the CPU, which
+is too slow, so the popup reports "Chrome did not compile the network for the NPU". Install the host,
+turn **Neural Engine** off, or turn on **Auto GPU / ANE**, which falls back to WebGPU.
 
 ## Performance
 

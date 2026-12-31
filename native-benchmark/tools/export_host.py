@@ -444,6 +444,14 @@ PARTS = {
 }
 
 
+def compile_package(package, compiled):
+    """Uses the CoreML framework where coremlcompiler is missing: only the full Xcode includes it."""
+    if subprocess.run(['xcrun', '-f', 'coremlcompiler'], capture_output=True).returncode == 0:
+        subprocess.run(['xcrun', 'coremlcompiler', 'compile', str(package), str(compiled.parent)], check=True, stdout=subprocess.DEVNULL)
+    else:
+        ct.utils.compile_model(str(package), str(compiled))
+
+
 def export(job):
     part, name, width, height = job
     build, files = PARTS[part]
@@ -457,7 +465,7 @@ def export(job):
         shutil.rmtree(compiled)
     package = OUT / f'{stem}.mlpackage'
     build(bundle, width, height).save(str(package))
-    subprocess.run(['xcrun', 'coremlcompiler', 'compile', str(package), str(OUT)], check=True, stdout=subprocess.DEVNULL)
+    compile_package(package, compiled)
     shutil.rmtree(package)
     return stem
 
